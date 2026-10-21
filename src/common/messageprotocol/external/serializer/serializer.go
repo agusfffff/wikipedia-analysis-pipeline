@@ -7,6 +7,7 @@ import (
 
 const (
 	UINT32_SIZE  uint32 = 4
+	INT64_SIZE   uint32 = 8
 	BOOL_SIZE    uint32 = 1
 	FLOAT64_SIZE uint32 = 8
 )
@@ -63,3 +64,16 @@ func DeserializeFloat64(bytes []byte) float64 {
 	bits := binary.BigEndian.Uint64(bytes)
 	return math.Float64frombits(bits)
 }
+
+// encodes an int64 into 8 bytes Big-Endian.
+func SerializeInt64(value int64) []byte {
+	data := make([]byte, INT64_SIZE)
+	binary.BigEndian.PutUint64(data, uint64(value))
+	return data
+}
+
+// decodes an int64 from 8 bytes Big-Endian.
+func DeserializeInt64(bytes []byte) int64 {
+	return int64(binary.BigEndian.Uint64(bytes))
+}
+

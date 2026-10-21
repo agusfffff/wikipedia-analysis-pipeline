@@ -11,26 +11,51 @@ type Article struct {
 	Abstract     string
 }
 
-// RawArticle represents the input structure from the Kaggle Wikipedia dataset.
-type RawArticle struct {
-	URL          string
-	Name         string
-	DateModified string
-	InLanguage   string
-	Sections     string
-	ImageURL     string
-	Abstract     string
+// RawImage represents the image nested struct in the raw Wikipedia dataset.
+type RawImage struct {
+	ContentURL string `json:"content_url"`
+	Identifier int64  `json:"identifier"`
+	Width      int64  `json:"width"`
+	Height     int64  `json:"height"`
 }
 
-// ToArticle converts a raw article into a pipeline article.
+// RawLanguage represents the language nested struct in the raw Wikipedia dataset.
+type RawLanguage struct {
+	Identifier string `json:"identifier"`
+}
+
+// RawArticle represents the 19 raw fields from the Kaggle Wikipedia dataset (schema.json).
+type RawArticle struct {
+	Abstract           string      `json:"abstract"`
+	AdditionalEntities string      `json:"additional_entities"`
+	DateCreated        string      `json:"date_created"`
+	DateModified       string      `json:"date_modified"`
+	Description        string      `json:"description"`
+	Event              string      `json:"event"`
+	Identifier         int64       `json:"identifier"`
+	Image              RawImage    `json:"image"`
+	InLanguage         RawLanguage `json:"in_language"`
+	Infoboxes          string      `json:"infoboxes"`
+	IsPartOf           string      `json:"is_part_of"`
+	License            string      `json:"license"`
+	MainEntity         string      `json:"main_entity"`
+	Name               string      `json:"name"`
+	References         string      `json:"references"`
+	Sections           string      `json:"sections"`
+	Tables             string      `json:"tables"`
+	URL                string      `json:"url"`
+	Version            string      `json:"version"`
+}
+
+// ToArticle converts a raw 19-field article into a 7-field pipeline article.
 func (r *RawArticle) ToArticle() Article {
 	return Article{
 		URL:          r.URL,
 		Name:         r.Name,
 		DateModified: r.DateModified,
-		Language:     r.InLanguage,
+		Language:     r.InLanguage.Identifier,
 		Sections:     r.Sections,
-		ImageURL:     r.ImageURL,
+		ImageURL:     r.Image.ContentURL,
 		Abstract:     r.Abstract,
 	}
 }

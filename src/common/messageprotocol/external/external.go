@@ -81,6 +81,14 @@ func readUint32(reader io.Reader) (uint32, error) {
 	return serializer.DeserializeUint32(buf), nil
 }
 
+func readInt64(reader io.Reader) (int64, error) {
+	buf, err := safeio.ReadAll(reader, serializer.INT64_SIZE)
+	if err != nil {
+		return 0, err
+	}
+	return serializer.DeserializeInt64(buf), nil
+}
+
 // WriteAck sends an ACK packet.
 func WriteAck(writer io.Writer) error {
 	return writeMsgType(writer, MsgAck)
@@ -108,20 +116,95 @@ func WriteEndOfClient(writer io.Writer) error {
 	return writeMsgType(writer, MsgEndOfClient)
 }
 
-// serializeArticle packs an Article into a binary buffer.
-func serializeArticle(art *model.Article) []byte {
-	msg := serializer.SerializeString(art.URL)
-	msg = append(msg, serializer.SerializeString(art.Name)...)
+// serializeRawArticle packs a RawArticle (19 fields from schema.json) into a binary buffer.
+func serializeRawArticle(art *model.RawArticle) []byte {
+	msg := serializer.SerializeString(art.Abstract)
+	msg = append(msg, serializer.SerializeString(art.AdditionalEntities)...)
+	msg = append(msg, serializer.SerializeString(art.DateCreated)...)
 	msg = append(msg, serializer.SerializeString(art.DateModified)...)
-	msg = append(msg, serializer.SerializeString(art.Language)...)
+	msg = append(msg, serializer.SerializeString(art.Description)...)
+	msg = append(msg, serializer.SerializeString(art.Event)...)
+	msg = append(msg, serializer.SerializeInt64(art.Identifier)...)
+	msg = append(msg, serializer.SerializeString(art.Image.ContentURL)...)
+	msg = append(msg, serializer.SerializeInt64(art.Image.Identifier)...)
+	msg = append(msg, serializer.SerializeInt64(art.Image.Width)...)
+	msg = append(msg, serializer.SerializeInt64(art.Image.Height)...)
+	msg = append(msg, serializer.SerializeString(art.InLanguage.Identifier)...)
+	msg = append(msg, serializer.SerializeString(art.Infoboxes)...)
+	msg = append(msg, serializer.SerializeString(art.IsPartOf)...)
+	msg = append(msg, serializer.SerializeString(art.License)...)
+	msg = append(msg, serializer.SerializeString(art.MainEntity)...)
+	msg = append(msg, serializer.SerializeString(art.Name)...)
+	msg = append(msg, serializer.SerializeString(art.References)...)
 	msg = append(msg, serializer.SerializeString(art.Sections)...)
-	msg = append(msg, serializer.SerializeString(art.ImageURL)...)
-	msg = append(msg, serializer.SerializeString(art.Abstract)...)
+	msg = append(msg, serializer.SerializeString(art.Tables)...)
+	msg = append(msg, serializer.SerializeString(art.URL)...)
+	msg = append(msg, serializer.SerializeString(art.Version)...)
 	return msg
 }
 
-func readArticle(reader io.Reader) (*model.Article, error) {
-	url, err := readString(reader)
+func readRawArticle(reader io.Reader) (*model.RawArticle, error) {
+	abstract, err := readString(reader)
+	if err != nil {
+		return nil, err
+	}
+	addEntities, err := readString(reader)
+	if err != nil {
+		return nil, err
+	}
+	dateCreated, err := readString(reader)
+	if err != nil {
+		return nil, err
+	}
+	dateModified, err := readString(reader)
+	if err != nil {
+		return nil, err
+	}
+	description, err := readString(reader)
+	if err != nil {
+		return nil, err
+	}
+	event, err := readString(reader)
+	if err != nil {
+		return nil, err
+	}
+	id, err := readInt64(reader)
+	if err != nil {
+		return nil, err
+	}
+	imgContentURL, err := readString(reader)
+	if err != nil {
+		return nil, err
+	}
+	imgID, err := readInt64(reader)
+	if err != nil {
+		return nil, err
+	}
+	imgWidth, err := readInt64(reader)
+	if err != nil {
+		return nil, err
+	}
+	imgHeight, err := readInt64(reader)
+	if err != nil {
+		return nil, err
+	}
+	langID, err := readString(reader)
+	if err != nil {
+		return nil, err
+	}
+	infoboxes, err := readString(reader)
+	if err != nil {
+		return nil, err
+	}
+	isPartOf, err := readString(reader)
+	if err != nil {
+		return nil, err
+	}
+	license, err := readString(reader)
+	if err != nil {
+		return nil, err
+	}
+	mainEntity, err := readString(reader)
 	if err != nil {
 		return nil, err
 	}
@@ -129,58 +212,77 @@ func readArticle(reader io.Reader) (*model.Article, error) {
 	if err != nil {
 		return nil, err
 	}
-	date, err := readString(reader)
+	refs, err := readString(reader)
 	if err != nil {
 		return nil, err
 	}
-	lang, err := readString(reader)
+	sections, err := readString(reader)
 	if err != nil {
 		return nil, err
 	}
-	sec, err := readString(reader)
+	tables, err := readString(reader)
 	if err != nil {
 		return nil, err
 	}
-	imgURL, err := readString(reader)
+	url, err := readString(reader)
 	if err != nil {
 		return nil, err
 	}
-	abstract, err := readString(reader)
+	version, err := readString(reader)
 	if err != nil {
 		return nil, err
 	}
 
-	return &model.Article{
-		URL:          url,
-		Name:         name,
-		DateModified: date,
-		Language:     lang,
-		Sections:     sec,
-		ImageURL:     imgURL,
-		Abstract:     abstract,
+	return &model.RawArticle{
+		Abstract:           abstract,
+		AdditionalEntities: addEntities,
+		DateCreated:        dateCreated,
+		DateModified:       dateModified,
+		Description:        description,
+		Event:              event,
+		Identifier:         id,
+		Image: model.RawImage{
+			ContentURL: imgContentURL,
+			Identifier: imgID,
+			Width:      imgWidth,
+			Height:     imgHeight,
+		},
+		InLanguage: model.RawLanguage{
+			Identifier: langID,
+		},
+		Infoboxes:  infoboxes,
+		IsPartOf:   isPartOf,
+		License:    license,
+		MainEntity: mainEntity,
+		Name:       name,
+		References: refs,
+		Sections:   sections,
+		Tables:     tables,
+		URL:        url,
+		Version:    version,
 	}, nil
 }
 
-// WriteArticleBatch writes a batch of articles: [MsgArticleBatch][count][articles...].
-func WriteArticleBatch(writer io.Writer, articles []model.Article) error {
+// WriteArticleBatch writes a batch of raw articles: [MsgArticleBatch][count][articles...].
+func WriteArticleBatch(writer io.Writer, articles []model.RawArticle) error {
 	msg := serializer.SerializeUint32(uint32(MsgArticleBatch))
 	msg = append(msg, serializer.SerializeUint32(uint32(len(articles)))...)
 	for i := range articles {
-		msg = append(msg, serializeArticle(&articles[i])...)
+		msg = append(msg, serializeRawArticle(&articles[i])...)
 	}
 	return safeio.WriteAll(writer, msg)
 }
 
-// ReadArticleBatch reads a batch of articles from the stream.
-func ReadArticleBatch(reader io.Reader) ([]model.Article, error) {
+// ReadArticleBatch reads a batch of raw articles from the stream.
+func ReadArticleBatch(reader io.Reader) ([]model.RawArticle, error) {
 	count, err := readUint32(reader)
 	if err != nil {
 		return nil, err
 	}
 
-	articles := make([]model.Article, count)
+	articles := make([]model.RawArticle, count)
 	for i := 0; i < int(count); i++ {
-		art, err := readArticle(reader)
+		art, err := readRawArticle(reader)
 		if err != nil {
 			return nil, err
 		}
