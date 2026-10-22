@@ -76,4 +76,3 @@ func SerializeInt64(value int64) []byte {
 func DeserializeInt64(bytes []byte) int64 {
 	return int64(binary.BigEndian.Uint64(bytes))
 }
-
