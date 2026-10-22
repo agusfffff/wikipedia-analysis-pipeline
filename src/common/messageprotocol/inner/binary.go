@@ -2,13 +2,12 @@ package inner
 
 import (
 	"encoding/binary"
+	"fmt"
 	"io"
 	"math"
-)
 
-// =========================================================================
-// Binary Serialization Helpers
-// =========================================================================
+	"tp-wikimedia/common/middleware"
+)
 
 type binaryWriter struct {
 	buf []byte
@@ -55,77 +54,135 @@ func (w *binaryWriter) WriteString(s string) {
 	w.buf = append(w.buf, s...)
 }
 
+func (w *binaryWriter) WriteStringSlice(slice []string) {
+	w.WriteUint32(uint32(len(slice)))
+	for _, s := range slice {
+		w.WriteString(s)
+	}
+}
+
 func (w *binaryWriter) Bytes() []byte {
 	return w.buf
+}
+
+func (w *binaryWriter) ToMessage() *middleware.Message {
+	return &middleware.Message{Body: string(w.buf)}
 }
 
 type binaryReader struct {
 	data   []byte
 	offset int
+	err    error
 }
 
 func newBinaryReader(data []byte) *binaryReader {
 	return &binaryReader{data: data, offset: 0}
 }
 
-func (r *binaryReader) ReadByte() (byte, error) {
+func (r *binaryReader) Err() error {
+	return r.err
+}
+
+func (r *binaryReader) ExpectByte(expected byte) error {
+	b := r.ReadByte()
+	if r.err != nil {
+		return r.err
+	}
+	if b != expected {
+		r.err = fmt.Errorf("unexpected message type %02x, expected %02x", b, expected)
+		return r.err
+	}
+	return nil
+}
+
+func (r *binaryReader) ReadByte() byte {
+	if r.err != nil {
+		return 0
+	}
 	if r.offset+1 > len(r.data) {
-		return 0, io.ErrUnexpectedEOF
+		r.err = io.ErrUnexpectedEOF
+		return 0
 	}
 	b := r.data[r.offset]
 	r.offset++
-	return b, nil
+	return b
 }
 
-func (r *binaryReader) ReadUint32() (uint32, error) {
+func (r *binaryReader) ReadUint32() uint32 {
+	if r.err != nil {
+		return 0
+	}
 	if r.offset+4 > len(r.data) {
-		return 0, io.ErrUnexpectedEOF
+		r.err = io.ErrUnexpectedEOF
+		return 0
 	}
 	v := binary.BigEndian.Uint32(r.data[r.offset : r.offset+4])
 	r.offset += 4
-	return v, nil
+	return v
 }
 
-func (r *binaryReader) ReadUint64() (uint64, error) {
+func (r *binaryReader) ReadUint64() uint64 {
+	if r.err != nil {
+		return 0
+	}
 	if r.offset+8 > len(r.data) {
-		return 0, io.ErrUnexpectedEOF
+		r.err = io.ErrUnexpectedEOF
+		return 0
 	}
 	v := binary.BigEndian.Uint64(r.data[r.offset : r.offset+8])
 	r.offset += 8
-	return v, nil
+	return v
 }
 
-func (r *binaryReader) ReadInt64() (int64, error) {
-	v, err := r.ReadUint64()
-	return int64(v), err
+func (r *binaryReader) ReadInt64() int64 {
+	return int64(r.ReadUint64())
 }
 
-func (r *binaryReader) ReadFloat64() (float64, error) {
-	v, err := r.ReadUint64()
-	if err != nil {
-		return 0, err
+func (r *binaryReader) ReadFloat64() float64 {
+	return math.Float64frombits(r.ReadUint64())
+}
+
+func (r *binaryReader) ReadBool() bool {
+	if r.err != nil {
+		return false
 	}
-	return math.Float64frombits(v), nil
-}
-
-func (r *binaryReader) ReadBool() (bool, error) {
 	if r.offset+1 > len(r.data) {
-		return false, io.ErrUnexpectedEOF
+		r.err = io.ErrUnexpectedEOF
+		return false
 	}
 	v := r.data[r.offset] != 0
 	r.offset++
-	return v, nil
+	return v
 }
 
-func (r *binaryReader) ReadString() (string, error) {
-	size, err := r.ReadUint32()
-	if err != nil {
-		return "", err
+func (r *binaryReader) ReadString() string {
+	if r.err != nil {
+		return ""
+	}
+	size := r.ReadUint32()
+	if r.err != nil {
+		return ""
 	}
 	if r.offset+int(size) > len(r.data) {
-		return "", io.ErrUnexpectedEOF
+		r.err = io.ErrUnexpectedEOF
+		return ""
 	}
 	s := string(r.data[r.offset : r.offset+int(size)])
 	r.offset += int(size)
-	return s, nil
+	return s
+}
+
+func (r *binaryReader) ReadStringSlice() []string {
+	if r.err != nil {
+		return nil
+	}
+	count := r.ReadUint32()
+	if r.err != nil {
+		return nil
+	}
+	slice := make([]string, count)
+	for i := 0; i < int(count); i++ {
+		slice[i] = r.ReadString()
+	}
+	return slice
 }
