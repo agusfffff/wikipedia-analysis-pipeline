@@ -18,6 +18,9 @@ type Middleware interface {
 	StartConsuming(callbackFunc func(msg Message, ack func(), nack func())) error
 	StopConsuming() error
 	Send(msg Message) error
+	// SendWithKey publishes msg with an explicit routing key, so a single exchange
+	// middleware can reach every partition. Queues ignore the key.
+	SendWithKey(msg Message, routingKey string) error
 	Close() error
 }
 
