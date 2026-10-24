@@ -1,0 +1,300 @@
+package external
+
+import (
+	"io"
+
+	"tp-wikimedia/common/model"
+)
+
+type MsgType uint32
+
+const (
+	// Client -> Gateway
+	MsgArticleBatch MsgType = iota + 1
+	MsgAck
+	MsgEndOfRecords
+
+	// Gateway -> Client (Results)
+	MsgResultQ1
+	MsgResultQ2
+	MsgResultQ3
+	MsgResultQ4
+	MsgResultQ4Top
+	MsgResultQ5
+	MsgEndOfQuery
+	MsgEndOfClient
+)
+
+func writeMsgType(writer io.Writer, msgType MsgType) error {
+	pw := newPacketWriter()
+	pw.writeMsgType(msgType)
+	return pw.flushTo(writer)
+}
+
+// ReadMsgType reads the next message type header from the stream.
+func ReadMsgType(reader io.Reader) (MsgType, error) {
+	pr := newPacketReader(reader)
+	rawType := pr.readUint32()
+	if err := pr.err(); err != nil {
+		return 0, err
+	}
+	return MsgType(rawType), nil
+}
+
+// WriteAck sends an ACK packet.
+func WriteAck(writer io.Writer) error {
+	return writeMsgType(writer, MsgAck)
+}
+
+// WriteEndOfRecords sends an EOF packet signaling end of client records.
+func WriteEndOfRecords(writer io.Writer) error {
+	return writeMsgType(writer, MsgEndOfRecords)
+}
+
+// WriteEndOfQuery signals that a specific query (1..5) has finished sending results.
+func WriteEndOfQuery(writer io.Writer, queryID uint32) error {
+	pw := newPacketWriter()
+	pw.writeMsgType(MsgEndOfQuery)
+	pw.writeUint32(queryID)
+	return pw.flushTo(writer)
+}
+
+// ReadEndOfQuery reads the completed QueryID.
+func ReadEndOfQuery(reader io.Reader) (uint32, error) {
+	pr := newPacketReader(reader)
+	queryID := pr.readUint32()
+	return queryID, pr.err()
+}
+
+// WriteEndOfClient signals that all queries for this client are complete.
+func WriteEndOfClient(writer io.Writer) error {
+	return writeMsgType(writer, MsgEndOfClient)
+}
+
+// serializeRawArticle serializes all 19 raw article fields into the packet writer.
+func serializeRawArticle(pw *packetWriter, art *model.RawArticle) {
+	pw.writeString(art.Abstract)
+	pw.writeString(art.AdditionalEntities)
+	pw.writeString(art.DateCreated)
+	pw.writeString(art.DateModified)
+	pw.writeString(art.Description)
+	pw.writeString(art.Event)
+	pw.writeInt64(art.Identifier)
+	pw.writeString(art.Image.ContentURL)
+	pw.writeInt64(art.Image.Identifier)
+	pw.writeInt64(art.Image.Width)
+	pw.writeInt64(art.Image.Height)
+	pw.writeString(art.InLanguage.Identifier)
+	pw.writeString(art.Infoboxes)
+	pw.writeString(art.IsPartOf)
+	pw.writeString(art.License)
+	pw.writeString(art.MainEntity)
+	pw.writeString(art.Name)
+	pw.writeString(art.References)
+	pw.writeString(art.Sections)
+	pw.writeString(art.Tables)
+	pw.writeString(art.URL)
+	pw.writeString(art.Version)
+}
+
+// readRawArticle deserializes all 19 raw article fields using the sticky-error packet reader.
+func readRawArticle(pr *packetReader) model.RawArticle {
+	return model.RawArticle{
+		Abstract:           pr.readString(),
+		AdditionalEntities: pr.readString(),
+		DateCreated:        pr.readString(),
+		DateModified:       pr.readString(),
+		Description:        pr.readString(),
+		Event:              pr.readString(),
+		Identifier:         pr.readInt64(),
+		Image: model.RawImage{
+			ContentURL: pr.readString(),
+			Identifier: pr.readInt64(),
+			Width:      pr.readInt64(),
+			Height:     pr.readInt64(),
+		},
+		InLanguage: model.RawLanguage{
+			Identifier: pr.readString(),
+		},
+		Infoboxes:  pr.readString(),
+		IsPartOf:   pr.readString(),
+		License:    pr.readString(),
+		MainEntity: pr.readString(),
+		Name:       pr.readString(),
+		References: pr.readString(),
+		Sections:   pr.readString(),
+		Tables:     pr.readString(),
+		URL:        pr.readString(),
+		Version:    pr.readString(),
+	}
+}
+
+// WriteArticleBatch writes a batch of raw articles: [MsgArticleBatch][count][articles...].
+func WriteArticleBatch(writer io.Writer, articles []model.RawArticle) error {
+	pw := newPacketWriter()
+	pw.writeMsgType(MsgArticleBatch)
+	pw.writeUint32(uint32(len(articles)))
+	for i := range articles {
+		serializeRawArticle(pw, &articles[i])
+	}
+	return pw.flushTo(writer)
+}
+
+// ReadArticleBatch reads a batch of raw articles from the stream.
+func ReadArticleBatch(reader io.Reader) ([]model.RawArticle, error) {
+	pr := newPacketReader(reader)
+	count := pr.readUint32()
+	if err := pr.err(); err != nil {
+		return nil, err
+	}
+
+	articles := make([]model.RawArticle, count)
+	for i := 0; i < int(count); i++ {
+		articles[i] = readRawArticle(pr)
+	}
+	if err := pr.err(); err != nil {
+		return nil, err
+	}
+	return articles, nil
+}
+
+// WriteResultQ1 writes a Query 1 result: [MsgResultQ1][URL][DateModified].
+func WriteResultQ1(writer io.Writer, res *model.Q1Result) error {
+	pw := newPacketWriter()
+	pw.writeMsgType(MsgResultQ1)
+	pw.writeString(res.URL)
+	pw.writeString(res.DateModified)
+	return pw.flushTo(writer)
+}
+
+// ReadResultQ1 reads a Query 1 result from the stream.
+func ReadResultQ1(reader io.Reader) (*model.Q1Result, error) {
+	pr := newPacketReader(reader)
+	res := &model.Q1Result{
+		URL:          pr.readString(),
+		DateModified: pr.readString(),
+	}
+	if err := pr.err(); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+// WriteResultQ2 writes a Query 2 result: [MsgResultQ2][Name][URL][ImageBytes].
+func WriteResultQ2(writer io.Writer, res *model.Q2Result) error {
+	pw := newPacketWriter()
+	pw.writeMsgType(MsgResultQ2)
+	pw.writeString(res.Name)
+	pw.writeString(res.URL)
+	pw.writeBytes(res.ImageBytes)
+	return pw.flushTo(writer)
+}
+
+// ReadResultQ2 reads a Query 2 result from the stream.
+func ReadResultQ2(reader io.Reader) (*model.Q2Result, error) {
+	pr := newPacketReader(reader)
+	res := &model.Q2Result{
+		Name:       pr.readString(),
+		URL:        pr.readString(),
+		ImageBytes: pr.readBytes(),
+	}
+	if err := pr.err(); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+// WriteResultQ3 writes a Query 3 result: [MsgResultQ3][Word].
+func WriteResultQ3(writer io.Writer, res *model.Q3Result) error {
+	pw := newPacketWriter()
+	pw.writeMsgType(MsgResultQ3)
+	pw.writeString(res.Word)
+	return pw.flushTo(writer)
+}
+
+// ReadResultQ3 reads a Query 3 result from the stream.
+func ReadResultQ3(reader io.Reader) (*model.Q3Result, error) {
+	pr := newPacketReader(reader)
+	word := pr.readString()
+	if err := pr.err(); err != nil {
+		return nil, err
+	}
+	return &model.Q3Result{Word: word}, nil
+}
+
+// WriteResultQ4 writes a single Query 4 pair: [MsgResultQ4][Word][Count].
+func WriteResultQ4(writer io.Writer, res *model.Q4Result) error {
+	pw := newPacketWriter()
+	pw.writeMsgType(MsgResultQ4)
+	pw.writeString(res.Word)
+	pw.writeUint32(res.Count)
+	return pw.flushTo(writer)
+}
+
+// ReadResultQ4 reads a single Query 4 pair from the stream.
+func ReadResultQ4(reader io.Reader) (*model.Q4Result, error) {
+	pr := newPacketReader(reader)
+	res := &model.Q4Result{
+		Word:  pr.readString(),
+		Count: pr.readUint32(),
+	}
+	if err := pr.err(); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+// WriteResultQ4Top writes the final Top 20 list: [MsgResultQ4Top][count][(Word, Count)...].
+func WriteResultQ4Top(writer io.Writer, items []model.Q4Result) error {
+	pw := newPacketWriter()
+	pw.writeMsgType(MsgResultQ4Top)
+	pw.writeUint32(uint32(len(items)))
+	for _, item := range items {
+		pw.writeString(item.Word)
+		pw.writeUint32(item.Count)
+	}
+	return pw.flushTo(writer)
+}
+
+// ReadResultQ4Top reads the Top 20 list from the stream.
+func ReadResultQ4Top(reader io.Reader) ([]model.Q4Result, error) {
+	pr := newPacketReader(reader)
+	count := pr.readUint32()
+	if err := pr.err(); err != nil {
+		return nil, err
+	}
+
+	items := make([]model.Q4Result, count)
+	for i := 0; i < int(count); i++ {
+		items[i] = model.Q4Result{
+			Word:  pr.readString(),
+			Count: pr.readUint32(),
+		}
+	}
+	if err := pr.err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+// WriteResultQ5 writes a Query 5 result: [MsgResultQ5][URL][WordCount].
+func WriteResultQ5(writer io.Writer, res *model.Q5Result) error {
+	pw := newPacketWriter()
+	pw.writeMsgType(MsgResultQ5)
+	pw.writeString(res.URL)
+	pw.writeUint32(res.WordCount)
+	return pw.flushTo(writer)
+}
+
+// ReadResultQ5 reads a Query 5 result from the stream.
+func ReadResultQ5(reader io.Reader) (*model.Q5Result, error) {
+	pr := newPacketReader(reader)
+	res := &model.Q5Result{
+		URL:       pr.readString(),
+		WordCount: pr.readUint32(),
+	}
+	if err := pr.err(); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
