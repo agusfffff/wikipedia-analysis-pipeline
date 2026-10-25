@@ -391,12 +391,14 @@ func DeserializeTop20LocalBatch(message *middleware.Message) (string, int, []mod
 // Count Words Batch (CountWords -> 2020 / 2021 queues)
 
 // SerializeCountWordsBatch serializes word counts in binary format.
-func SerializeCountWordsBatch(clientID string, period string, items []CountWordsPair, isEOF bool) (*middleware.Message, error) {
+// expected is only meaningful when isEOF: the number of data batches sent for the client.
+func SerializeCountWordsBatch(clientID string, period string, items []CountWordsPair, isEOF bool, expected uint32) (*middleware.Message, error) {
 	w := newBinaryWriter()
 	w.WriteByte(InnerMsgCountWordsBatch)
 	w.WriteString(clientID)
 	w.WriteString(period)
 	w.WriteBool(isEOF)
+	w.WriteUint32(expected)
 	w.WriteUint32(uint32(len(items)))
 
 	for _, item := range items {
@@ -408,15 +410,16 @@ func SerializeCountWordsBatch(clientID string, period string, items []CountWords
 }
 
 // DeserializeCountWordsBatch extracts word counts from a binary middleware message.
-func DeserializeCountWordsBatch(message *middleware.Message) (string, string, []CountWordsPair, bool, error) {
+func DeserializeCountWordsBatch(message *middleware.Message) (string, string, []CountWordsPair, bool, uint32, error) {
 	r := newBinaryReader([]byte(message.Body))
 	if err := r.ExpectByte(InnerMsgCountWordsBatch); err != nil {
-		return "", "", nil, false, err
+		return "", "", nil, false, 0, err
 	}
 
 	clientID := r.ReadString()
 	period := r.ReadString()
 	isEOF := r.ReadBool()
+	expected := r.ReadUint32()
 	count := r.ReadUint32()
 
 	items := make([]CountWordsPair, count)
@@ -427,9 +430,9 @@ func DeserializeCountWordsBatch(message *middleware.Message) (string, string, []
 		}
 	}
 	if err := r.Err(); err != nil {
-		return "", "", nil, false, err
+		return "", "", nil, false, 0, err
 	}
-	return clientID, period, items, isEOF, nil
+	return clientID, period, items, isEOF, expected, nil
 }
 
 // Sum Q5 Partial (SumQ5 -> agg queue -> AverageJoiner)
@@ -529,31 +532,34 @@ func DeserializeQueryResult(message *middleware.Message) (string, model.QueryID,
 // Stage EOF / Control Synchronization
 
 // SerializeStageEOF serializes EOF coordination message in binary format.
-func SerializeStageEOF(clientID string, stage string, replicaID int, totalReplicas int) (*middleware.Message, error) {
+// It is a replica's report for a closed client: received is how many data batches the replica
+// processed and expected the total announced by the EOF. The client is done when the received
+// of all replicas add up to expected.
+func SerializeStageEOF(clientID string, replicaID int, received uint32, expected uint32) (*middleware.Message, error) {
 	w := newBinaryWriter()
 	w.WriteByte(InnerMsgStageEOF)
 	w.WriteString(clientID)
-	w.WriteString(stage)
 	w.WriteUint32(uint32(replicaID))
-	w.WriteUint32(uint32(totalReplicas))
+	w.WriteUint32(received)
+	w.WriteUint32(expected)
 
 	return w.ToMessage(), nil
 }
 
 // DeserializeStageEOF extracts stage EOF information from a binary middleware message.
-func DeserializeStageEOF(message *middleware.Message) (string, string, int, int, error) {
+func DeserializeStageEOF(message *middleware.Message) (string, int, uint32, uint32, error) {
 	r := newBinaryReader([]byte(message.Body))
 	if err := r.ExpectByte(InnerMsgStageEOF); err != nil {
-		return "", "", 0, 0, err
+		return "", 0, 0, 0, err
 	}
 
 	clientID := r.ReadString()
-	stage := r.ReadString()
 	replicaID := int(r.ReadUint32())
-	totalReplicas := int(r.ReadUint32())
+	received := r.ReadUint32()
+	expected := r.ReadUint32()
 
 	if err := r.Err(); err != nil {
-		return "", "", 0, 0, err
+		return "", 0, 0, 0, err
 	}
-	return clientID, stage, replicaID, totalReplicas, nil
+	return clientID, replicaID, received, expected, nil
 }
