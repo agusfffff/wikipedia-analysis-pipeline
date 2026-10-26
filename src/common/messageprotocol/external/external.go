@@ -23,6 +23,10 @@ const (
 	MsgResultQ5
 	MsgEndOfQuery
 	MsgEndOfClient
+
+	// Client <-> Router (Signaling / Discovery)
+	MsgRouterRequestGateway
+	MsgRouterResponseGateway
 )
 
 func writeMsgType(writer io.Writer, msgType MsgType) error {
@@ -70,6 +74,44 @@ func ReadEndOfQuery(reader io.Reader) (uint32, error) {
 func WriteEndOfClient(writer io.Writer) error {
 	return writeMsgType(writer, MsgEndOfClient)
 }
+
+// WriteRouterRequestGateway sends a request from Client to Router for an assigned Gateway.
+func WriteRouterRequestGateway(writer io.Writer, clientID string) error {
+	pw := newPacketWriter()
+	pw.writeMsgType(MsgRouterRequestGateway)
+	pw.writeString(clientID)
+	return pw.flushTo(writer)
+}
+
+// ReadRouterRequestGateway reads a client's gateway request from the stream.
+func ReadRouterRequestGateway(reader io.Reader) (string, error) {
+	pr := newPacketReader(reader)
+	clientID := pr.readString()
+	return clientID, pr.err()
+}
+
+// WriteRouterResponseGateway sends an assigned Gateway's host, port, and assigned clientID.
+func WriteRouterResponseGateway(writer io.Writer, host string, port uint32, clientID string) error {
+	pw := newPacketWriter()
+	pw.writeMsgType(MsgRouterResponseGateway)
+	pw.writeString(host)
+	pw.writeUint32(port)
+	pw.writeString(clientID)
+	return pw.flushTo(writer)
+}
+
+// ReadRouterResponseGateway reads the assigned Gateway's host, port, and assigned clientID.
+func ReadRouterResponseGateway(reader io.Reader) (string, uint32, string, error) {
+	pr := newPacketReader(reader)
+	host := pr.readString()
+	port := pr.readUint32()
+	clientID := pr.readString()
+	if err := pr.err(); err != nil {
+		return "", 0, "", err
+	}
+	return host, port, clientID, nil
+}
+
 
 // serializeRawArticle serializes all 19 raw article fields into the packet writer.
 func serializeRawArticle(pw *packetWriter, art *model.RawArticle) {
