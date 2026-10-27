@@ -344,6 +344,7 @@ services:
       - NUM_REPLICAS=1
       - SUM_PREFIX=sum_q5
       - JOINER_AMOUNT=1
+      - COUNT_WORDS_AMOUNT=1
     depends_on:
       rabbitmq:
         condition: service_healthy

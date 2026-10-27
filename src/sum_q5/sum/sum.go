@@ -14,36 +14,47 @@ import (
 const controlEOFKey = "eof"
 
 type SumConfig struct {
-	Id           int
-	MomHost      string
-	MomPort      int
-	InputQueue   string
-	SumAmount    int
-	SumPrefix    string
-	JoinerAmount int
-	JoinerPrefix string
+	Id               int
+	MomHost          string
+	MomPort          int
+	InputQueue       string
+	SumAmount        int
+	SumPrefix        string
+	JoinerAmount     int
+	JoinerPrefix     string
+	CountWordsAmount int
 }
 
+type report struct {
+	received uint32
+	eofs     uint32
+	expected uint32
+}
+
+// partial keeps eofs and expected only for the EOFs this replica consumed: the totals come
+// from adding up the reports of every replica
 type partial struct {
 	sum      int64
 	n        int64
 	received uint32
 	closed   bool
+	eofs     uint32
 	expected uint32
-	reports  map[int]uint32
+	reports  map[int]report
 }
 
 type Sum struct {
-	id              int
-	sumAmount       int
-	joinerAmount    int
-	joinerPrefix    string
-	inputQueue      middleware.Middleware
-	controlExchange middleware.Middleware
-	joinersExchange middleware.Middleware
-	mu              sync.Mutex
-	clientPartials  map[string]*partial
-	finishedClients map[string]struct{}
+	id               int
+	sumAmount        int
+	joinerAmount     int
+	joinerPrefix     string
+	countWordsAmount int
+	inputQueue       middleware.Middleware
+	controlExchange  middleware.Middleware
+	joinersExchange  middleware.Middleware
+	mu               sync.Mutex
+	clientPartials   map[string]*partial
+	finishedClients  map[string]struct{}
 }
 
 func NewSum(config SumConfig) (*Sum, error) {
@@ -69,15 +80,16 @@ func NewSum(config SumConfig) (*Sum, error) {
 	}
 
 	return &Sum{
-		id:              config.Id,
-		sumAmount:       config.SumAmount,
-		joinerAmount:    config.JoinerAmount,
-		joinerPrefix:    config.JoinerPrefix,
-		inputQueue:      inputQueue,
-		controlExchange: controlExchange,
-		joinersExchange: joinersExchange,
-		clientPartials:  make(map[string]*partial),
-		finishedClients: make(map[string]struct{}),
+		id:               config.Id,
+		sumAmount:        config.SumAmount,
+		joinerAmount:     config.JoinerAmount,
+		joinerPrefix:     config.JoinerPrefix,
+		countWordsAmount: config.CountWordsAmount,
+		inputQueue:       inputQueue,
+		controlExchange:  controlExchange,
+		joinersExchange:  joinersExchange,
+		clientPartials:   make(map[string]*partial),
+		finishedClients:  make(map[string]struct{}),
 	}, nil
 }
 
@@ -143,7 +155,8 @@ func (sum *Sum) handleControlMessage(msg middleware.Message, ack func(), nack fu
 }
 
 // handleEndOfRecordMessage marks the client as closed and reports the count to all of them
-// The report tells the other replicas that the client was closed
+// The report tells the other replicas that the client was closed. Each CountWords replica sends its
+// own EOF, so a replica may consume several of them (or none)
 func (sum *Sum) handleEndOfRecordMessage(clientId string, expected uint32) error {
 	slog.Info("Received EOF message", "client", clientId, "expected", expected)
 
@@ -157,14 +170,16 @@ func (sum *Sum) handleEndOfRecordMessage(clientId string, expected uint32) error
 
 	p := sum.getPartial(clientId)
 	p.closed = true
-	p.expected = expected
+	p.eofs++
+	p.expected += expected
 	return sum.sendReport(clientId, p)
 }
 
-// handleReport keeps the last count of each replica and when they add up to expected, every
-// batch of the client was processed: this replica flushes and sets client as finished
+// handleReport keeps the last count of each replica. When all the CountWords EOFs were consumed and
+// the received add up to their expected, every batch of the client was processed: this replica
+// flushes and sets client as finished
 func (sum *Sum) handleReport(msg *middleware.Message) error {
-	clientId, replicaId, received, expected, err := inner.DeserializeStageEOF(msg)
+	clientId, replicaId, received, eofs, expected, err := inner.DeserializeStageEOF(msg)
 	if err != nil {
 		return err
 	}
@@ -177,25 +192,26 @@ func (sum *Sum) handleReport(msg *middleware.Message) error {
 	}
 
 	p := sum.getPartial(clientId)
-	p.reports[replicaId] = received
+	p.reports[replicaId] = report{received: received, eofs: eofs, expected: expected}
 
 	if !p.closed {
 		p.closed = true
-		p.expected = expected
 		if err := sum.sendReport(clientId, p); err != nil {
 			return err
 		}
 	}
 
-	var total uint32
-	for _, count := range p.reports {
-		total += count
+	var totalReceived, totalEOFs, totalExpected uint32
+	for _, r := range p.reports {
+		totalReceived += r.received
+		totalEOFs += r.eofs
+		totalExpected += r.expected
 	}
-	if total != p.expected {
+	if totalEOFs != uint32(sum.countWordsAmount) || totalReceived != totalExpected {
 		return nil
 	}
 
-	slog.Info("All batches processed, flushing", "client", clientId, "expected", expected)
+	slog.Info("All batches processed, flushing", "client", clientId, "expected", totalExpected)
 	if err := sum.sendToJoiner(clientId, p); err != nil {
 		return err
 	}
@@ -206,7 +222,7 @@ func (sum *Sum) handleReport(msg *middleware.Message) error {
 
 // sendReport publishes the running count to every replica (including this one)
 func (sum *Sum) sendReport(clientId string, p *partial) error {
-	message, err := inner.SerializeStageEOF(clientId, sum.id, p.received, p.expected)
+	message, err := inner.SerializeStageEOF(clientId, sum.id, p.received, p.eofs, p.expected)
 	if err != nil {
 		return err
 	}
@@ -262,7 +278,7 @@ func (sum *Sum) isFinished(clientId string) bool {
 func (sum *Sum) getPartial(clientId string) *partial {
 	p, ok := sum.clientPartials[clientId]
 	if !ok {
-		p = &partial{reports: make(map[int]uint32)}
+		p = &partial{reports: make(map[int]report)}
 		sum.clientPartials[clientId] = p
 	}
 	return p

@@ -533,33 +533,36 @@ func DeserializeQueryResult(message *middleware.Message) (string, model.QueryID,
 
 // SerializeStageEOF serializes EOF coordination message in binary format.
 // It is a replica's report for a closed client: received is how many data batches the replica
-// processed and expected the total announced by the EOF. The client is done when the received
-// of all replicas add up to expected.
-func SerializeStageEOF(clientID string, replicaID int, received uint32, expected uint32) (*middleware.Message, error) {
+// processed, eofs how many upstream EOFs it consumed and expected the sum of what those EOFs
+// announced. The client is done when every upstream EOF was consumed by some replica and the
+// received of all replicas add up to the expected of all replicas.
+func SerializeStageEOF(clientID string, replicaID int, received uint32, eofs uint32, expected uint32) (*middleware.Message, error) {
 	w := newBinaryWriter()
 	w.WriteByte(InnerMsgStageEOF)
 	w.WriteString(clientID)
 	w.WriteUint32(uint32(replicaID))
 	w.WriteUint32(received)
+	w.WriteUint32(eofs)
 	w.WriteUint32(expected)
 
 	return w.ToMessage(), nil
 }
 
 // DeserializeStageEOF extracts stage EOF information from a binary middleware message.
-func DeserializeStageEOF(message *middleware.Message) (string, int, uint32, uint32, error) {
+func DeserializeStageEOF(message *middleware.Message) (string, int, uint32, uint32, uint32, error) {
 	r := newBinaryReader([]byte(message.Body))
 	if err := r.ExpectByte(InnerMsgStageEOF); err != nil {
-		return "", 0, 0, 0, err
+		return "", 0, 0, 0, 0, err
 	}
 
 	clientID := r.ReadString()
 	replicaID := int(r.ReadUint32())
 	received := r.ReadUint32()
+	eofs := r.ReadUint32()
 	expected := r.ReadUint32()
 
 	if err := r.Err(); err != nil {
-		return "", 0, 0, 0, err
+		return "", 0, 0, 0, 0, err
 	}
-	return clientID, replicaID, received, expected, nil
+	return clientID, replicaID, received, eofs, expected, nil
 }

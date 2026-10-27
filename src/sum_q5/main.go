@@ -49,15 +49,21 @@ func loadConfig() (sum.SumConfig, error) {
 		return sum.SumConfig{}, errors.New("JOINER_PREFIX environment variable is required")
 	}
 
+	countWordsAmount, err := strconv.Atoi(os.Getenv("COUNT_WORDS_AMOUNT"))
+	if err != nil || countWordsAmount <= 0 {
+		return sum.SumConfig{}, errors.New("COUNT_WORDS_AMOUNT environment variable is required and must be a positive number")
+	}
+
 	return sum.SumConfig{
-		Id:           id,
-		MomHost:      momHost,
-		MomPort:      momPort,
-		InputQueue:   inputQueue,
-		SumAmount:    sumAmount,
-		SumPrefix:    sumPrefix,
-		JoinerAmount: joinerAmount,
-		JoinerPrefix: joinerPrefix,
+		Id:               id,
+		MomHost:          momHost,
+		MomPort:          momPort,
+		InputQueue:       inputQueue,
+		SumAmount:        sumAmount,
+		SumPrefix:        sumPrefix,
+		JoinerAmount:     joinerAmount,
+		JoinerPrefix:     joinerPrefix,
+		CountWordsAmount: countWordsAmount,
 	}, nil
 }
 
