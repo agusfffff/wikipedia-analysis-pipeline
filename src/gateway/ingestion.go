@@ -12,18 +12,13 @@ import (
 	"tp-wikimedia/common/model"
 )
 
-// ArticlePublisher abstracts the message broker queue for publishing articles.
-type ArticlePublisher interface {
-	Send(msg middleware.Message) error
-}
-
 // IngestionHandler handles the incoming article stream from a client session.
 type IngestionHandler struct {
-	publisher ArticlePublisher
+	publisher middleware.Middleware
 }
 
 // NewIngestionHandler creates a new IngestionHandler instance.
-func NewIngestionHandler(publisher ArticlePublisher) *IngestionHandler {
+func NewIngestionHandler(publisher middleware.Middleware) *IngestionHandler {
 	return &IngestionHandler{publisher: publisher}
 }
 
