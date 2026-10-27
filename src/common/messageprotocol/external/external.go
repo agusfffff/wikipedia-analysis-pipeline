@@ -27,6 +27,9 @@ const (
 	// Client <-> Router (Signaling / Discovery)
 	MsgRouterRequestGateway
 	MsgRouterResponseGateway
+
+	// Client -> Gateway (Session Setup)
+	MsgClientHandshake
 )
 
 func writeMsgType(writer io.Writer, msgType MsgType) error {
@@ -111,6 +114,22 @@ func ReadRouterResponseGateway(reader io.Reader) (string, uint32, string, error)
 	}
 	return host, port, clientID, nil
 }
+
+// WriteClientHandshake sends the assigned clientID to the Gateway upon connecting.
+func WriteClientHandshake(writer io.Writer, clientID string) error {
+	pw := newPacketWriter()
+	pw.writeMsgType(MsgClientHandshake)
+	pw.writeString(clientID)
+	return pw.flushTo(writer)
+}
+
+// ReadClientHandshake reads the clientID sent by the client during initial handshake.
+func ReadClientHandshake(reader io.Reader) (string, error) {
+	pr := newPacketReader(reader)
+	clientID := pr.readString()
+	return clientID, pr.err()
+}
+
 
 
 // serializeRawArticle serializes all 19 raw article fields into the packet writer.

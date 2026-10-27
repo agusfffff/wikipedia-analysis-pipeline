@@ -42,26 +42,8 @@ func (h *IngestionHandler) HandleClientIngestion(session *ClientSession) error {
 			if err != nil {
 				return fmt.Errorf("error reading article batch from client %s: %w", session.ID, err)
 			}
-
-			articles := make([]model.Article, len(rawArticles))
-			for i := range rawArticles {
-				articles[i] = rawArticles[i].ToArticle()
-			}
-
-			// Serialize to binary inner format
-			innerMsg, err := inner.SerializeArticlesBatch(session.ID, articles, false)
-			if err != nil {
-				return fmt.Errorf("error serializing article batch for client %s: %w", session.ID, err)
-			}
-
-			// Publish to RabbitMQ Articles queue
-			if err := h.publisher.Send(*innerMsg); err != nil {
-				return fmt.Errorf("error publishing article batch for client %s: %w", session.ID, err)
-			}
-
-			// Send ACK back to client
-			if err := session.WriteSafe(external.WriteAck); err != nil {
-				return fmt.Errorf("error sending ACK to client %s: %w", session.ID, err)
+			if err := h.ProcessBatch(session, rawArticles); err != nil {
+				return err
 			}
 
 		case external.MsgEndOfRecords:
@@ -89,3 +71,26 @@ func (h *IngestionHandler) HandleClientIngestion(session *ClientSession) error {
 		}
 	}
 }
+
+// ProcessBatch projects raw articles to pipeline format, publishes to RabbitMQ, and returns an ACK to the client.
+func (h *IngestionHandler) ProcessBatch(session *ClientSession, rawArticles []model.RawArticle) error {
+	articles := make([]model.Article, len(rawArticles))
+	for i := range rawArticles {
+		articles[i] = rawArticles[i].ToArticle()
+	}
+
+	innerMsg, err := inner.SerializeArticlesBatch(session.ID, articles, false)
+	if err != nil {
+		return fmt.Errorf("error serializing article batch for client %s: %w", session.ID, err)
+	}
+
+	if err := h.publisher.Send(*innerMsg); err != nil {
+		return fmt.Errorf("error publishing article batch for client %s: %w", session.ID, err)
+	}
+
+	if err := session.WriteSafe(external.WriteAck); err != nil {
+		return fmt.Errorf("error sending ACK to client %s: %w", session.ID, err)
+	}
+	return nil
+}
+
