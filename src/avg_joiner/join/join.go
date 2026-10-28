@@ -22,7 +22,7 @@ type JoinConfig struct {
 type partial struct {
 	sum      int64
 	n        int64
-	received uint32
+	replicas map[int]struct{}
 }
 
 type Join struct {
@@ -52,13 +52,13 @@ func (join *Join) Run() error {
 func (join *Join) handleMessage(msg middleware.Message, ack func(), nack func()) {
 	defer ack()
 
-	clientId, _, sum, n, err := inner.DeserializeSumQ5Partial(&msg)
+	clientId, replicaId, sum, n, err := inner.DeserializeSumQ5Partial(&msg)
 	if err != nil {
 		slog.Error("While deserializing sum partial", "err", err)
 		return
 	}
 
-	join.addPartial(clientId, sum, n)
+	join.addPartial(clientId, replicaId, sum, n)
 
 	if !join.partialsComplete(clientId) {
 		return
@@ -70,21 +70,25 @@ func (join *Join) handleMessage(msg middleware.Message, ack func(), nack func())
 
 }
 
-func (join *Join) addPartial(clientId string, sum int64, n int64) {
+// a repeated partial from the same sum replica is ignored
+func (join *Join) addPartial(clientId string, replicaId int, sum int64, n int64) {
 	p, ok := join.clientPartials[clientId]
 	if !ok {
-		p = &partial{}
+		p = &partial{replicas: make(map[int]struct{})}
 		join.clientPartials[clientId] = p
 	}
 
+	if _, seen := p.replicas[replicaId]; seen {
+		return
+	}
+	p.replicas[replicaId] = struct{}{}
 	p.sum += sum
 	p.n += n
-	p.received++
 }
 
-// true when every sum replica sent its partial: each one sends one per client
+// true when every sum replica sent its partial -> each one sends one per client
 func (join *Join) partialsComplete(clientId string) bool {
-	return join.clientPartials[clientId].received == uint32(join.sumAmount)
+	return len(join.clientPartials[clientId].replicas) == join.sumAmount
 }
 
 // a client without articles up to 2020 has average 0

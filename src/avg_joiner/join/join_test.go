@@ -8,7 +8,7 @@ import (
 
 type fakeMiddleware struct {
 	toDeliver []middleware.Message
-	sent      []sentMessage // {msg, key}
+	sent      []sentMessage
 }
 
 func (f *fakeMiddleware) SendWithKey(m middleware.Message, key string) error {
@@ -17,7 +17,7 @@ func (f *fakeMiddleware) SendWithKey(m middleware.Message, key string) error {
 }
 
 func (f *fakeMiddleware) StartConsuming(callback func(middleware.Message, func(), func())) error {
-	for m, _ := range f.toDeliver {
+	for m := range f.toDeliver {
 		callback(f.toDeliver[m], func() {}, func() {})
 	}
 	return nil
@@ -96,4 +96,34 @@ func TestJoinReceivesPartialSsFromNSums(t *testing.T) {
 		}
 	}
 
+}
+
+func TestJoinIgnoresDuplicatedPartialFromSameSum(t *testing.T) {
+	input := &fakeMiddleware{toDeliver: []middleware.Message{
+		q5Partial(t, "c1", 1, 10, 2),
+		q5Partial(t, "c1", 1, 10, 2),
+		q5Partial(t, "c1", 2, 20, 3),
+	}}
+
+	filters := &fakeMiddleware{}
+	join := NewJoin(JoinConfig{
+		Id:               1,
+		JoinPrefix:       "agg",
+		PromedioExchange: "promedio",
+		SumAmount:        2,
+	}, input, filters)
+
+	join.Run()
+
+	if len(filters.sent) != 1 {
+		t.Fatalf("Expected 1 message sent to filters, got %d", len(filters.sent))
+	}
+
+	clientId, average, err := inner.DeserializeAverageBroadcast(&filters.sent[0].msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if clientId != "c1" || average != 6 {
+		t.Errorf("expected c1=6, got %s=%v", clientId, average)
+	}
 }
