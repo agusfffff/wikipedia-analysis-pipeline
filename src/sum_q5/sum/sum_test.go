@@ -4,78 +4,10 @@ import (
 	"fmt"
 	"sync"
 	"testing"
-	"time"
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
+	"tp-wikimedia/common/middleware/middlewaretest"
 )
-
-type fakeMiddleware struct {
-	deliveries  chan middleware.Message
-	sent        []sentMessage
-	mu          sync.Mutex
-	stop        sync.Once
-	suscriptors []*fakeMiddleware
-}
-
-func createFakeMiddleware() *fakeMiddleware {
-	return &fakeMiddleware{
-		deliveries:  make(chan middleware.Message, 100),
-		sent:        make([]sentMessage, 0),
-		suscriptors: make([]*fakeMiddleware, 0),
-	}
-}
-
-func (f *fakeMiddleware) getSent() []sentMessage {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([]sentMessage(nil), f.sent...)
-}
-
-func (f *fakeMiddleware) addSubscriber(sub *fakeMiddleware) {
-	f.suscriptors = append(f.suscriptors, sub)
-}
-
-func (f *fakeMiddleware) Deliver(msg middleware.Message) {
-	f.deliveries <- msg
-}
-
-func (f *fakeMiddleware) SendWithKey(m middleware.Message, key string) error {
-	sent := sentMessage{msg: m, key: key}
-	f.mu.Lock()
-	f.sent = append(f.sent, sent)
-	f.mu.Unlock()
-	for _, sub := range f.suscriptors {
-		sub.Deliver(m)
-	}
-	return nil
-}
-
-func (f *fakeMiddleware) StartConsuming(callback func(middleware.Message, func(), func())) error {
-	for m := range f.deliveries {
-		callback(m, func() {}, func() {})
-	}
-	return nil
-}
-
-func (f *fakeMiddleware) StopConsuming() error {
-	f.stop.Do(func() {
-		close(f.deliveries)
-	})
-	return nil
-}
-
-func (f *fakeMiddleware) Close() error {
-	return nil
-}
-
-type sentMessage struct {
-	msg middleware.Message
-	key string
-}
-
-func (f *fakeMiddleware) Send(msg middleware.Message) error {
-	return nil
-}
 
 func countWordsBatch(t *testing.T, clientId string, wordCounts ...uint32) middleware.Message {
 	t.Helper()
@@ -99,10 +31,10 @@ func countWordsEOF(t *testing.T, clientId string, expected uint32) middleware.Me
 	return *msg
 }
 
-func createSum(t *testing.T, id int, joinAmount int, countWordsAmount int, join *fakeMiddleware) (*Sum, *fakeMiddleware, *fakeMiddleware) {
+func createSum(t *testing.T, id int, joinAmount int, countWordsAmount int, join *middlewaretest.FakeMiddleware) (*Sum, *middlewaretest.FakeMiddleware, *middlewaretest.FakeMiddleware) {
 	t.Helper()
-	input := createFakeMiddleware()
-	control := createFakeMiddleware()
+	input := middlewaretest.New()
+	control := middlewaretest.New()
 	sum := NewSum(SumConfig{
 		Id:               id,
 		SumPrefix:        "sum",
@@ -113,30 +45,16 @@ func createSum(t *testing.T, id int, joinAmount int, countWordsAmount int, join 
 	return sum, input, control
 }
 
-func waitForSent(t *testing.T, f *fakeMiddleware, expected int) []sentMessage {
-	t.Helper()
-	timeout := time.Now().Add(2 * time.Second)
-	m := f.getSent()
-	for len(m) < expected {
-		if time.Now().After(timeout) {
-			t.Fatal("timeout waiting for sent messages")
-		}
-		time.Sleep(10 * time.Millisecond)
-		m = f.getSent()
-	}
-	return m
-}
-
 func Test2SumsReceiveBatchesAndSendToJoin(t *testing.T) {
-	join := createFakeMiddleware()
+	join := middlewaretest.New()
 
 	sum, input, control := createSum(t, 1, 1, 1, join)
 
 	sum2, input2, control2 := createSum(t, 2, 1, 1, join)
-	control.addSubscriber(control2)
-	control.addSubscriber(control)
-	control2.addSubscriber(control)
-	control2.addSubscriber(control2)
+	control.Subscribe(control2)
+	control.Subscribe(control)
+	control2.Subscribe(control)
+	control2.Subscribe(control2)
 
 	var wg sync.WaitGroup
 	for _, s := range []*Sum{sum, sum2} {
@@ -159,11 +77,10 @@ func Test2SumsReceiveBatchesAndSendToJoin(t *testing.T) {
 	input2.Deliver(countWordsBatch(t, "c1", 3, 4))
 
 	input.Deliver(countWordsEOF(t, "c1", 2))
-	waitForSent(t, control, 1)
-	waitForSent(t, control2, 1)
+	middlewaretest.WaitForSent(t, control, 1)
+	middlewaretest.WaitForSent(t, control2, 1)
 
-	waitForSent(t, join, 2)
-
+	middlewaretest.WaitForSent(t, join, 2)
 	expected := []struct {
 		clientId string
 		sum      int
@@ -172,14 +89,14 @@ func Test2SumsReceiveBatchesAndSendToJoin(t *testing.T) {
 		{"c1", 17, 5},
 	}
 
-	join_sent := join.getSent()
+	join_sent := join.GetSent()
 	sumTotal := 0
 	nTotal := 0
 	clientId := ""
 	for i := range join_sent {
 		sent := join_sent[i]
 
-		Id, _, sum, n, err := inner.DeserializeSumQ5Partial(&sent.msg)
+		Id, _, sum, n, err := inner.DeserializeSumQ5Partial(&sent.Msg)
 		if err != nil {
 			t.Fatalf("sent[%d]: %v", i, err)
 		}
@@ -200,10 +117,10 @@ type clientTotal struct {
 }
 
 func Test3SumsInterleaveClientEOFsAcross2Joins(t *testing.T) {
-	join := createFakeMiddleware()
+	join := middlewaretest.New()
 
 	var sums []*Sum
-	var inputs, controls []*fakeMiddleware
+	var inputs, controls []*middlewaretest.FakeMiddleware
 	for id := 1; id <= 3; id++ {
 		sum, input, control := createSum(t, id, 2, 2, join)
 		sums = append(sums, sum)
@@ -212,7 +129,7 @@ func Test3SumsInterleaveClientEOFsAcross2Joins(t *testing.T) {
 	}
 	for _, control := range controls {
 		for _, other := range controls {
-			control.addSubscriber(other)
+			control.Subscribe(other)
 		}
 	}
 
@@ -247,7 +164,7 @@ func Test3SumsInterleaveClientEOFsAcross2Joins(t *testing.T) {
 	inputs[2].Deliver(countWordsBatch(t, "c1", 1))
 	inputs[1].Deliver(countWordsEOF(t, "c2", 2))
 
-	sent := waitForSent(t, join, 6)
+	sent := middlewaretest.WaitForSent(t, join, 6)
 	if len(sent) != 6 {
 		t.Fatalf("expected 6 partials sent to joins, got %d", len(sent))
 	}
@@ -256,12 +173,12 @@ func Test3SumsInterleaveClientEOFsAcross2Joins(t *testing.T) {
 	expectedKeys := map[string]string{"c1": "agg_2", "c2": "agg_1"}
 	totals := map[string]*clientTotal{}
 	for i, s := range sent {
-		clientId, replicaId, sum, n, err := inner.DeserializeSumQ5Partial(&s.msg)
+		clientId, replicaId, sum, n, err := inner.DeserializeSumQ5Partial(&s.Msg)
 		if err != nil {
 			t.Fatalf("sent[%d]: %v", i, err)
 		}
-		if s.key != expectedKeys[clientId] {
-			t.Errorf("%s: expected key %s, got %s", clientId, expectedKeys[clientId], s.key)
+		if s.Key != expectedKeys[clientId] {
+			t.Errorf("%s: expected key %s, got %s", clientId, expectedKeys[clientId], s.Key)
 		}
 
 		total, ok := totals[clientId]

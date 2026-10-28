@@ -1,0 +1,102 @@
+package middlewaretest
+
+import (
+	"sync"
+	"testing"
+	"time"
+	"tp-wikimedia/common/middleware"
+)
+
+type FakeMiddleware struct {
+	deliveries  chan middleware.Message
+	sent        []Sent
+	mu          sync.Mutex
+	stop        sync.Once
+	subscribers []*FakeMiddleware
+	failSends   int
+}
+
+type Sent struct {
+	Msg middleware.Message
+	Key string
+}
+
+func New() *FakeMiddleware {
+	return &FakeMiddleware{
+		deliveries:  make(chan middleware.Message, 100),
+		sent:        make([]Sent, 0),
+		subscribers: make([]*FakeMiddleware, 0),
+	}
+}
+
+func (f *FakeMiddleware) GetSent() []Sent {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]Sent(nil), f.sent...)
+}
+
+func (f *FakeMiddleware) Subscribe(sub *FakeMiddleware) {
+	f.subscribers = append(f.subscribers, sub)
+}
+
+func (f *FakeMiddleware) Deliver(msg middleware.Message) {
+	f.deliveries <- msg
+}
+
+func (f *FakeMiddleware) SendWithKey(m middleware.Message, key string) error {
+	sent := Sent{Msg: m, Key: key}
+	f.mu.Lock()
+	if f.failSends > 0 {
+		f.failSends--
+		f.mu.Unlock()
+		return middleware.ErrMessageMiddlewareMessage
+	}
+	f.sent = append(f.sent, sent)
+	f.mu.Unlock()
+	for _, sub := range f.subscribers {
+		sub.Deliver(m)
+	}
+	return nil
+}
+
+func (f *FakeMiddleware) StartConsuming(callback func(middleware.Message, func(), func())) error {
+	for m := range f.deliveries {
+		callback(m, func() {}, func() { f.deliveries <- m })
+	}
+	return nil
+}
+
+func (f *FakeMiddleware) StopConsuming() error {
+	f.stop.Do(func() {
+		close(f.deliveries)
+	})
+	return nil
+}
+
+func (f *FakeMiddleware) Close() error {
+	return nil
+}
+
+func (f *FakeMiddleware) Send(msg middleware.Message) error {
+	return f.SendWithKey(msg, "")
+}
+
+func WaitForSent(t *testing.T, f *FakeMiddleware, expected int) []Sent {
+	t.Helper()
+	timeout := time.Now().Add(2 * time.Second)
+	m := f.GetSent()
+	for len(m) < expected {
+		if time.Now().After(timeout) {
+			t.Fatal("timeout waiting for sent messages")
+		}
+		time.Sleep(10 * time.Millisecond)
+		m = f.GetSent()
+	}
+	return m
+}
+
+func (f *FakeMiddleware) FailSends(n int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failSends = n
+}
