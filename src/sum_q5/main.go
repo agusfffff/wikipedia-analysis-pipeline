@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"strconv"
+	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/sum_q5/sum"
 )
 
@@ -67,16 +68,43 @@ func loadConfig() (sum.SumConfig, error) {
 	}, nil
 }
 
+func createMiddlewares(config sum.SumConfig) (middleware.Middleware, middleware.Middleware, middleware.Middleware, error) {
+	connSettings := middleware.ConnSettings{Hostname: config.MomHost, Port: config.MomPort}
+
+	inputQueue, err := middleware.CreateQueueMiddleware(config.InputQueue, connSettings)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	controlKeys := []string{sum.ControlEOFKey, strconv.Itoa(config.Id)}
+	controlExchange, err := middleware.CreateExchangeMiddleware(config.SumPrefix+"_control", controlKeys, connSettings)
+	if err != nil {
+		inputQueue.Close()
+		return nil, nil, nil, err
+	}
+
+	joinsExchange, err := middleware.CreateExchangeMiddleware(config.JoinPrefix, nil, connSettings)
+	if err != nil {
+		inputQueue.Close()
+		controlExchange.Close()
+		return nil, nil, nil, err
+	}
+
+	return inputQueue, controlExchange, joinsExchange, nil
+}
+
 func main() {
 	config, err := loadConfig()
 	if err != nil {
 		log.Fatalf("[SumQ5] Invalid configuration: %v", err)
 	}
 
-	s, err := sum.NewSum(config)
+	inputQueue, controlExchange, joinsExchange, err := createMiddlewares(config)
 	if err != nil {
 		log.Fatalf("[SumQ5] Could not start: %v", err)
 	}
+
+	s := sum.NewSum(config, inputQueue, controlExchange, joinsExchange)
 
 	log.Println("[SumQ5] Service started.")
 

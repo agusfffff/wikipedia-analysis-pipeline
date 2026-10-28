@@ -4,14 +4,14 @@ import (
 	"fmt"
 	"hash/fnv"
 	"log/slog"
-	"strconv"
 	"sync"
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/shutdown"
 )
 
-const controlEOFKey = "eof"
+// ControlEOFKey is the key every replica binds its control queue to, so each report reaches all of them
+const ControlEOFKey = "eof"
 
 type SumConfig struct {
 	Id               int
@@ -57,28 +57,7 @@ type Sum struct {
 	finishedClients  map[string]struct{}
 }
 
-func NewSum(config SumConfig) (*Sum, error) {
-	connSettings := middleware.ConnSettings{Hostname: config.MomHost, Port: config.MomPort}
-
-	inputQueue, err := middleware.CreateQueueMiddleware(config.InputQueue, connSettings)
-	if err != nil {
-		return nil, err
-	}
-
-	controlKeys := []string{controlEOFKey, strconv.Itoa(config.Id)}
-	controlExchange, err := middleware.CreateExchangeMiddleware(config.SumPrefix+"_control", controlKeys, connSettings)
-	if err != nil {
-		inputQueue.Close()
-		return nil, err
-	}
-
-	joinsExchange, err := middleware.CreateExchangeMiddleware(config.JoinPrefix, nil, connSettings)
-	if err != nil {
-		inputQueue.Close()
-		controlExchange.Close()
-		return nil, err
-	}
-
+func NewSum(config SumConfig, inputQueue, controlExchange, joinsExchange middleware.Middleware) *Sum {
 	return &Sum{
 		id:               config.Id,
 		sumAmount:        config.SumAmount,
@@ -90,7 +69,7 @@ func NewSum(config SumConfig) (*Sum, error) {
 		joinsExchange:    joinsExchange,
 		clientPartials:   make(map[string]*partial),
 		finishedClients:  make(map[string]struct{}),
-	}, nil
+	}
 }
 
 func (sum *Sum) Run() error {
@@ -144,7 +123,7 @@ func (sum *Sum) handleMessage(msg middleware.Message, ack func(), nack func()) {
 	}
 }
 
-// handleControlMessage receives the reports that every replica publishes with its received count
+// handle the reports that every replica publishes with its received count
 func (sum *Sum) handleControlMessage(msg middleware.Message, ack func(), nack func()) {
 	defer ack()
 
@@ -154,9 +133,9 @@ func (sum *Sum) handleControlMessage(msg middleware.Message, ack func(), nack fu
 	}
 }
 
-// handleEndOfRecordMessage marks the client as closed and reports the count to all of them
-// The report tells the other replicas that the client was closed. Each CountWords replica sends its
-// own EOF, so a replica may consume several of them (or none)
+// marks the client as closed and reports the count to all of them
+// the report tells the other replicas that the client was closed.
+// each CountWords replica sends its own EOF, so a replica may consume several of them (or none)
 func (sum *Sum) handleEndOfRecordMessage(clientId string, expected uint32) error {
 	slog.Info("Received EOF message", "client", clientId, "expected", expected)
 
@@ -175,8 +154,8 @@ func (sum *Sum) handleEndOfRecordMessage(clientId string, expected uint32) error
 	return sum.sendReport(clientId, p)
 }
 
-// handleReport keeps the last count of each replica. When all the CountWords EOFs were consumed and
-// the received add up to their expected, every batch of the client was processed: this replica
+// keeps the last count of each replica: When all the CountWords EOFs are consumed and
+// received ==  expected, every batch of the client was processed: this replica
 // flushes and sets client as finished
 func (sum *Sum) handleReport(msg *middleware.Message) error {
 	clientId, replicaId, received, eofs, expected, err := inner.DeserializeStageEOF(msg)
@@ -220,17 +199,17 @@ func (sum *Sum) handleReport(msg *middleware.Message) error {
 	return nil
 }
 
-// sendReport publishes the running count to every replica (including this one)
+// publishes the count to every replica (including this one)
 func (sum *Sum) sendReport(clientId string, p *partial) error {
 	message, err := inner.SerializeStageEOF(clientId, sum.id, p.received, p.eofs, p.expected)
 	if err != nil {
 		return err
 	}
 
-	return sum.controlExchange.SendWithKey(*message, controlEOFKey)
+	return sum.controlExchange.SendWithKey(*message, ControlEOFKey)
 }
 
-// sendToJoin sends final partial of this replica: each replica sends one per client
+// sends final partial of this replica: each replica sends one per client
 func (sum *Sum) sendToJoin(clientId string, p *partial) error {
 	message, err := inner.SerializeSumQ5Partial(clientId, sum.id, p.sum, p.n, true)
 	if err != nil {
@@ -240,7 +219,7 @@ func (sum *Sum) sendToJoin(clientId string, p *partial) error {
 	return sum.joinsExchange.SendWithKey(*message, sum.joinKey(clientId))
 }
 
-// joinKey picks the join of the client: join ids go from 1 to joinAmount, like REPLICA_ID, so
+// routing client with hash: join ids go from 1 to joinAmount so
 // each join listens to the key with its own id
 func (sum *Sum) joinKey(clientId string) string {
 	h := fnv.New32a()
@@ -270,13 +249,13 @@ func (sum *Sum) handleDataMessage(clientId string, items []inner.CountWordsPair)
 	return nil
 }
 
-// isFinished must be called with mu held
+// must be called with mu held
 func (sum *Sum) isFinished(clientId string) bool {
 	_, ok := sum.finishedClients[clientId]
 	return ok
 }
 
-// getPartial must be called with mu held
+// must be called with mu held
 func (sum *Sum) getPartial(clientId string) *partial {
 	p, ok := sum.clientPartials[clientId]
 	if !ok {

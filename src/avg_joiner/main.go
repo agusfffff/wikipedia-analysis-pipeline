@@ -2,11 +2,13 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"log"
 	"log/slog"
 	"os"
 	"strconv"
 	"tp-wikimedia/avg_joiner/join"
+	"tp-wikimedia/common/middleware"
 )
 
 func loadConfig() (join.JoinConfig, error) {
@@ -50,6 +52,24 @@ func loadConfig() (join.JoinConfig, error) {
 	}, nil
 }
 
+func createMiddlewares(config join.JoinConfig) (middleware.Middleware, middleware.Middleware, error) {
+	connSettings := middleware.ConnSettings{Hostname: config.MomHost, Port: config.MomPort}
+
+	partitionKey := fmt.Sprintf("%s_%d", config.JoinPrefix, config.Id)
+	inputExchange, err := middleware.CreateExchangeMiddleware(config.JoinPrefix, []string{partitionKey}, connSettings)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	filtersExchange, err := middleware.CreateExchangeMiddleware(config.PromedioExchange, nil, connSettings)
+	if err != nil {
+		inputExchange.Close()
+		return nil, nil, err
+	}
+
+	return inputExchange, filtersExchange, nil
+}
+
 func run() int {
 	config, err := loadConfig()
 	if err != nil {
@@ -57,11 +77,13 @@ func run() int {
 		return 1
 	}
 
-	server, err := join.NewJoin(config)
+	inputExchange, filtersExchange, err := createMiddlewares(config)
 	if err != nil {
 		slog.Error("While initializing join", "err", err)
 		return 1
 	}
+
+	server := join.NewJoin(config, inputExchange, filtersExchange)
 
 	log.Println("[AvgJoiner] Service started.")
 

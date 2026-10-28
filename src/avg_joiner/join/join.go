@@ -1,7 +1,6 @@
 package join
 
 import (
-	"fmt"
 	"log/slog"
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
@@ -33,27 +32,13 @@ type Join struct {
 	clientPartials  map[string]*partial
 }
 
-func NewJoin(config JoinConfig) (*Join, error) {
-	connSettings := middleware.ConnSettings{Hostname: config.MomHost, Port: config.MomPort}
-
-	partitionKey := fmt.Sprintf("%s_%d", config.JoinPrefix, config.Id)
-	inputExchange, err := middleware.CreateExchangeMiddleware(config.JoinPrefix, []string{partitionKey}, connSettings)
-	if err != nil {
-		return nil, err
-	}
-
-	filtersExchange, err := middleware.CreateExchangeMiddleware(config.PromedioExchange, nil, connSettings)
-	if err != nil {
-		inputExchange.Close()
-		return nil, err
-	}
-
+func NewJoin(config JoinConfig, inputExchange, filtersExchange middleware.Middleware) *Join {
 	return &Join{
 		inputExchange:   inputExchange,
 		filtersExchange: filtersExchange,
 		sumAmount:       config.SumAmount,
 		clientPartials:  make(map[string]*partial),
-	}, nil
+	}
 }
 
 func (join *Join) Run() error {
@@ -97,13 +82,13 @@ func (join *Join) addPartial(clientId string, sum int64, n int64) {
 	p.received++
 }
 
-// partialsComplete is true when every sum replica sent its partial: each one sends one per client
+// true when every sum replica sent its partial: each one sends one per client
 func (join *Join) partialsComplete(clientId string) bool {
 	return join.clientPartials[clientId].received == uint32(join.sumAmount)
 }
 
+// a client without articles up to 2020 has average 0
 func (join *Join) sendToFilters(clientId string) error {
-	// A client without articles up to 2020 has average 0
 	p := join.clientPartials[clientId]
 	var average float64
 	if p.n > 0 {
