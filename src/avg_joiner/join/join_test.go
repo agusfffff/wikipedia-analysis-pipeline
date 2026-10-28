@@ -108,3 +108,39 @@ func TestJoinIgnoresDuplicatedPartialFromSameSum(t *testing.T) {
 		t.Errorf("expected c1=6, got %s=%v", clientId, average)
 	}
 }
+
+func TestJoinRequeuesPartialWhenSendFailsAndSendsAverageOnce(t *testing.T) {
+	input := middlewaretest.New()
+	filters := middlewaretest.New()
+	filters.FailSends(1)
+	join := NewJoin(JoinConfig{
+		Id:               1,
+		JoinPrefix:       "agg",
+		PromedioExchange: "promedio",
+		SumAmount:        2,
+	}, input, filters)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		join.Run()
+	}()
+
+	t.Cleanup(func() {
+		input.StopConsuming()
+		wg.Wait()
+	})
+
+	input.Deliver(q5Partial(t, "c1", 1, 10, 2))
+	input.Deliver(q5Partial(t, "c1", 2, 20, 3))
+
+	sent := middlewaretest.WaitForSent(t, filters, 1)
+	clientId, average, err := inner.DeserializeAverageBroadcast(&sent[0].Msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if clientId != "c1" || average != 6 {
+		t.Errorf("expected c1=6, got %s=%v", clientId, average)
+	}
+}

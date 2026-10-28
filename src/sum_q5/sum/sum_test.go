@@ -208,3 +208,36 @@ func Test3SumsInterleaveClientEOFsAcross2Joins(t *testing.T) {
 		}
 	}
 }
+
+func TestSumRequeuesEOFWhenReportFailsAndCountsItOnce(t *testing.T) {
+	join := middlewaretest.New()
+	sum, input, control := createSum(t, 1, 1, 1, join)
+	control.Subscribe(control)
+	control.FailSends(1)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := sum.Run(); err != nil {
+			t.Errorf("run: %v", err)
+		}
+	}()
+
+	t.Cleanup(func() {
+		input.StopConsuming()
+		wg.Wait()
+	})
+
+	input.Deliver(countWordsBatch(t, "c1", 3, 5))
+	input.Deliver(countWordsEOF(t, "c1", 1))
+
+	sent := middlewaretest.WaitForSent(t, join, 1)
+	_, _, total, n, err := inner.DeserializeSumQ5Partial(&sent[0].Msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 8 || n != 2 {
+		t.Errorf("expected sum 8 and n 2, got sum %d and n %d", total, n)
+	}
+}
