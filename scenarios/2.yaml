@@ -286,6 +286,7 @@ services:
       - JOINER_PREFIX=agg
       - PROMEDIO_EXCHANGE=promedio
       - EXPECTED_PARTIALS=1
+      - REPLICA_ID=1
     depends_on:
       rabbitmq:
         condition: service_healthy
