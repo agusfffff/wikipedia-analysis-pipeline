@@ -98,36 +98,42 @@ func (sum *Sum) Run() error {
 }
 
 func (sum *Sum) handleMessage(msg middleware.Message, ack func(), nack func()) {
-	defer ack()
-
 	clientId, _, items, isEOF, expected, err := inner.DeserializeCountWordsBatch(&msg)
 	if err != nil {
-		slog.Error("While deserializing count words batch", "err", err)
+		slog.Error("While deserializing count words batch", "client", clientId, "err", err)
+		ack()
 		return
 	}
 
 	if isEOF {
 		err = sum.handleEndOfRecordMessage(clientId, expected)
-		if err != nil {
-			slog.Error("While handling EOF", "client", clientId, "err", err)
-		}
+	} else {
+		err = sum.handleDataMessage(clientId, items)
+	}
+	if err != nil {
+		slog.Error("While handling count words batch", "client", clientId, "err", err)
+		nack()
 		return
 	}
-
-	err = sum.handleDataMessage(clientId, items)
-	if err != nil {
-		slog.Error("While handling data", "client", clientId, "err", err)
-	}
+	ack()
 }
 
 // handle the reports that every replica publishes with its received count
 func (sum *Sum) handleControlMessage(msg middleware.Message, ack func(), nack func()) {
-	defer ack()
-
-	err := sum.handleReport(&msg)
+	clientId, replicaId, received, eofs, expected, err := inner.DeserializeStageEOF(&msg)
 	if err != nil {
-		slog.Error("While handling control message", "err", err)
+		slog.Error("While deserializing eof", "client", clientId, "err", err)
+		ack()
+		return
 	}
+
+	err = sum.handleReport(clientId, replicaId, received, eofs, expected)
+	if err != nil {
+		slog.Error("While handling control message", "client", clientId, "err", err)
+		nack()
+		return
+	}
+	ack()
 }
 
 // marks the client as closed and reports the count to all of them
@@ -145,21 +151,21 @@ func (sum *Sum) handleEndOfRecordMessage(clientId string, expected uint32) error
 	}
 
 	p := sum.getPartial(clientId)
-	p.closed = true
-	p.eofs++
-	p.expected += expected
-	return sum.sendReport(clientId, p)
+	next := *p
+	next.closed = true
+	next.eofs++
+	next.expected += expected
+	if err := sum.sendReport(clientId, &next); err != nil {
+		return fmt.Errorf("while sending report: %w", err)
+	}
+	*p = next
+	return nil
 }
 
 // keeps the last count of each replica: When all the CountWords EOFs are consumed and
 // received ==  expected, every batch of the client was processed: this replica
 // flushes and sets client as finished
-func (sum *Sum) handleReport(msg *middleware.Message) error {
-	clientId, replicaId, received, eofs, expected, err := inner.DeserializeStageEOF(msg)
-	if err != nil {
-		return err
-	}
-
+func (sum *Sum) handleReport(clientId string, replicaId int, received, eofs, expected uint32) error {
 	sum.mu.Lock()
 	defer sum.mu.Unlock()
 
@@ -168,13 +174,16 @@ func (sum *Sum) handleReport(msg *middleware.Message) error {
 	}
 
 	p := sum.getPartial(clientId)
-	p.reports[replicaId] = report{received: received, eofs: eofs, expected: expected}
+	last, ok := p.reports[replicaId]
+	if !ok || received >= last.received && eofs >= last.eofs {
+		p.reports[replicaId] = report{received: received, eofs: eofs, expected: expected}
+	}
 
 	if !p.closed {
-		p.closed = true
 		if err := sum.sendReport(clientId, p); err != nil {
 			return err
 		}
+		p.closed = true
 	}
 
 	var totalReceived, totalEOFs, totalExpected uint32
@@ -234,15 +243,21 @@ func (sum *Sum) handleDataMessage(clientId string, items []inner.CountWordsPair)
 	}
 
 	p := sum.getPartial(clientId)
-	for _, item := range items {
-		p.sum += int64(item.WordCount)
-		p.n++
-	}
-	p.received++
+	next := *p
 
-	if p.closed {
-		return sum.sendReport(clientId, p)
+	for _, item := range items {
+		next.sum += int64(item.WordCount)
+		next.n++
 	}
+	next.received++
+
+	if next.closed {
+		if err := sum.sendReport(clientId, &next); err != nil {
+			return err
+		}
+	}
+
+	*p = next
 	return nil
 }
 

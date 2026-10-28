@@ -50,24 +50,26 @@ func (join *Join) Run() error {
 }
 
 func (join *Join) handleMessage(msg middleware.Message, ack func(), nack func()) {
-	defer ack()
-
 	clientId, replicaId, sum, n, err := inner.DeserializeSumQ5Partial(&msg)
 	if err != nil {
 		slog.Error("While deserializing sum partial", "err", err)
+		ack()
 		return
 	}
 
 	join.addPartial(clientId, replicaId, sum, n)
 
 	if !join.partialsComplete(clientId) {
+		ack()
 		return
 	}
 
 	if err := join.sendToFilters(clientId); err != nil {
 		slog.Error("While sending average", "client", clientId, "err", err)
+		nack()
+		return
 	}
-
+	ack()
 }
 
 // a repeated partial from the same sum replica is ignored
