@@ -1,18 +1,306 @@
 package main
 
 import (
+	"errors"
+	"fmt"
+	"io"
 	"log"
+	"net"
 	"os"
 	"os/signal"
+	"strconv"
+	"sync"
 	"syscall"
+	"time"
+
+	"tp-wikimedia/common/messageprotocol/external"
+	"tp-wikimedia/common/middleware"
+	"tp-wikimedia/common/model"
 )
 
+// Config holds the configuration parameters for the Gateway service.
+type Config struct {
+	GatewayID       string
+	Port            string
+	RabbitHost      string
+	RabbitPort      int
+	ArticlesQueue   string
+	ResultsExchange string
+}
+
+func getEnvOrDefault(key, fallback string) string {
+	if val := os.Getenv(key); val != "" {
+		return val
+	}
+	return fallback
+}
+
+func loadConfig() Config {
+	rabbitPort, err := strconv.Atoi(getEnvOrDefault("RABBIT_PORT", "5672"))
+	if err != nil {
+		rabbitPort = 5672
+	}
+
+	return Config{
+		GatewayID:       getEnvOrDefault("GATEWAY_ID", "gateway_1"),
+		Port:            getEnvOrDefault("GATEWAY_PORT", "8001"),
+		RabbitHost:      getEnvOrDefault("RABBIT_HOST", "rabbitmq"),
+		RabbitPort:      rabbitPort,
+		ArticlesQueue:   getEnvOrDefault("ARTICLES_QUEUE", "articles"),
+		ResultsExchange: getEnvOrDefault("RESULTS_EXCHANGE", "results"),
+	}
+}
+
+// Server manages the Gateway network listeners, active client sessions, and RabbitMQ middleware.
+type Server struct {
+	config           Config
+	sessionManager   *SessionManager
+	articlesProducer middleware.Middleware
+	resultsConsumer  middleware.Middleware
+	ingestionHandler *IngestionHandler
+	resultHandler    *ResultHandler
+	listener         net.Listener
+	wg               sync.WaitGroup
+	shutdownOnce     sync.Once
+	isShuttingDown   bool
+	mu               sync.Mutex
+}
+
+// NewServer creates a new Gateway Server connected to RabbitMQ.
+func NewServer(cfg Config) (*Server, error) {
+	connSettings := middleware.ConnSettings{
+		Hostname: cfg.RabbitHost,
+		Port:     cfg.RabbitPort,
+	}
+
+	// 1. Articles Queue Producer (Work Queue)
+	articlesProducer, err := middleware.CreateQueueMiddleware(cfg.ArticlesQueue, connSettings)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create articles queue middleware: %w", err)
+	}
+
+	// 2. Results Exchange Consumer (Direct Exchange bound to this GatewayID)
+	resultsConsumer, err := middleware.CreateExchangeMiddleware(cfg.ResultsExchange, []string{cfg.GatewayID}, connSettings)
+	if err != nil {
+		_ = articlesProducer.Close()
+		return nil, fmt.Errorf("failed to create results exchange middleware: %w", err)
+	}
+
+	return NewServerWithMiddleware(cfg, articlesProducer, resultsConsumer), nil
+}
+
+// NewServerWithMiddleware constructs a Server using existing middleware instances (useful for testing and injection).
+func NewServerWithMiddleware(cfg Config, articlesProducer middleware.Middleware, resultsConsumer middleware.Middleware) *Server {
+	sessionManager := NewSessionManager()
+	ingestionHandler := NewIngestionHandler(articlesProducer)
+	resultHandler := NewResultHandler(sessionManager)
+
+	return &Server{
+		config:           cfg,
+		sessionManager:   sessionManager,
+		articlesProducer: articlesProducer,
+		resultsConsumer:  resultsConsumer,
+		ingestionHandler: ingestionHandler,
+		resultHandler:    resultHandler,
+	}
+}
+
+// Start begins listening for TCP client connections and starts the results consumer.
+func (s *Server) Start() error {
+	addr := ":" + s.config.Port
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("failed to start TCP listener on %s: %w", addr, err)
+	}
+	s.listener = listener
+	log.Printf("[Gateway %s] Listening on TCP %s", s.config.GatewayID, addr)
+
+	// Start consuming results from RabbitMQ in background
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		log.Printf("[Gateway %s] Starting results consumer on exchange %q (routing key %q)...",
+			s.config.GatewayID, s.config.ResultsExchange, s.config.GatewayID)
+		if err := s.resultHandler.StartConsumingResults(s.resultsConsumer); err != nil {
+			log.Printf("[Gateway %s] Results consumer stopped: %v", s.config.GatewayID, err)
+		}
+	}()
+
+	// Accept loop for incoming client connections
+	for {
+		conn, err := s.listener.Accept()
+		if err != nil {
+			s.mu.Lock()
+			shuttingDown := s.isShuttingDown
+			s.mu.Unlock()
+			if shuttingDown {
+				break
+			}
+			log.Printf("[Gateway %s] Error accepting connection: %v", s.config.GatewayID, err)
+			continue
+		}
+
+		s.wg.Add(1)
+		go func(c net.Conn) {
+			defer s.wg.Done()
+			s.handleClient(c)
+		}(conn)
+	}
+
+	return nil
+}
+
+func (s *Server) handleClient(conn net.Conn) {
+	// Set read deadline for initial handshake
+	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
+
+	msgType, err := external.ReadMsgType(conn)
+	if err != nil {
+		if !errors.Is(err, io.EOF) {
+			log.Printf("[Gateway %s] Error reading message type from %s: %v", s.config.GatewayID, conn.RemoteAddr(), err)
+		}
+		_ = conn.Close()
+		return
+	}
+
+	var clientID string
+	var firstBatchIsPending bool
+	var pendingRawBatch []model.RawArticle
+
+	switch msgType {
+	case external.MsgClientHandshake:
+		id, err := external.ReadClientHandshake(conn)
+		if err != nil {
+			log.Printf("[Gateway %s] Handshake read error from %s: %v", s.config.GatewayID, conn.RemoteAddr(), err)
+			_ = conn.Close()
+			return
+		}
+		clientID = id
+		_ = conn.SetDeadline(time.Time{})
+
+		// Acknowledge handshake so the client can proceed to stream article batches
+		if err := external.WriteAck(conn); err != nil {
+			log.Printf("[Gateway %s] Failed to send handshake ACK to %s: %v", s.config.GatewayID, clientID, err)
+			_ = conn.Close()
+			return
+		}
+
+	case external.MsgArticleBatch:
+		// Client directly streamed first batch without handshake; generate client ID
+		rawBatch, err := external.ReadArticleBatch(conn)
+		if err != nil {
+			log.Printf("[Gateway %s] Error reading first batch from %s: %v", s.config.GatewayID, conn.RemoteAddr(), err)
+			_ = conn.Close()
+			return
+		}
+		clientID = fmt.Sprintf("%s:client-%d", s.config.GatewayID, time.Now().UnixNano())
+		firstBatchIsPending = true
+		pendingRawBatch = rawBatch
+		_ = conn.SetDeadline(time.Time{})
+
+	default:
+		log.Printf("[Gateway %s] Unexpected initial message type %v from %s", s.config.GatewayID, msgType, conn.RemoteAddr())
+		_ = conn.Close()
+		return
+	}
+
+	session := s.sessionManager.Register(clientID, conn)
+	log.Printf("[Gateway %s] Client session registered: %s (remote: %s)", s.config.GatewayID, clientID, conn.RemoteAddr())
+
+	// If there was an already-read first batch, process it now
+	if firstBatchIsPending {
+		if err := s.ingestionHandler.ProcessBatch(session, pendingRawBatch); err != nil {
+			log.Printf("[Gateway %s] Error processing initial batch for %s: %v", s.config.GatewayID, clientID, err)
+			s.sessionManager.Remove(clientID)
+			return
+		}
+	}
+
+	// Stream rest of ingestion batches until MsgEndOfRecords
+	if err := s.ingestionHandler.HandleClientIngestion(session); err != nil {
+		if !errors.Is(err, io.EOF) {
+			log.Printf("[Gateway %s] Ingestion error for client %s: %v", s.config.GatewayID, clientID, err)
+		}
+		s.sessionManager.Remove(clientID)
+		return
+	}
+
+	log.Printf("[Gateway %s] Ingestion completed for client %s. Awaiting query results...", s.config.GatewayID, clientID)
+
+	// While waiting for query results, detect if client terminates or disconnects prematurely
+	disconnectCh := make(chan struct{})
+	go func() {
+		buf := make([]byte, 32)
+		for {
+			_, readErr := conn.Read(buf)
+			if readErr != nil {
+				s.sessionManager.Remove(clientID)
+				close(disconnectCh)
+				return
+			}
+		}
+	}()
+
+	select {
+	case <-session.Done():
+	case <-disconnectCh:
+	}
+
+	log.Printf("[Gateway %s] Session completed for client %s", s.config.GatewayID, clientID)
+}
+
+// Shutdown initiates graceful termination of the Gateway server and its connections.
+func (s *Server) Shutdown() {
+	s.shutdownOnce.Do(func() {
+		log.Printf("[Gateway %s] Shutting down server...", s.config.GatewayID)
+
+		s.mu.Lock()
+		s.isShuttingDown = true
+		s.mu.Unlock()
+
+		// 1. Close TCP listener to stop accepting new connections
+		if s.listener != nil {
+			_ = s.listener.Close()
+		}
+
+		// 2. Stop consuming query results
+		if s.resultsConsumer != nil {
+			_ = s.resultsConsumer.StopConsuming()
+			_ = s.resultsConsumer.Close()
+		}
+
+		// 3. Close all active client sessions
+		if s.sessionManager != nil {
+			s.sessionManager.CloseAll()
+		}
+
+		// 4. Close articles producer
+		if s.articlesProducer != nil {
+			_ = s.articlesProducer.Close()
+		}
+
+		log.Printf("[Gateway %s] Server shutdown complete.", s.config.GatewayID)
+	})
+}
+
 func main() {
-	log.Println("[Gateway] Service started (stub). Waiting for termination signal...")
+	cfg := loadConfig()
+
+	server, err := NewServer(cfg)
+	if err != nil {
+		log.Fatalf("[Gateway %s] Failed to initialize server: %v", cfg.GatewayID, err)
+	}
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	<-sigCh
 
-	log.Println("[Gateway] Shutting down cleanly.")
+	go func() {
+		<-sigCh
+		log.Printf("[Gateway %s] Termination signal received. Initiating shutdown...", cfg.GatewayID)
+		server.Shutdown()
+	}()
+
+	if err := server.Start(); err != nil && !errors.Is(err, net.ErrClosed) {
+		log.Printf("[Gateway %s] Server exited with error: %v", cfg.GatewayID, err)
+	}
 }

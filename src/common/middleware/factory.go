@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"sync"
 	"time"
@@ -21,9 +22,9 @@ const prefetchMsg = 1
 const publishTimeout = 5 * time.Second
 const consumerName = "consumer-"
 
+// CreateQueueMiddleware creates a point-to-point queue middleware.
 func CreateQueueMiddleware(queueName string, connectionSettings ConnSettings) (Middleware, error) {
 	conn, ch, err := dialAndConnectCh(connectionSettings.Hostname, connectionSettings.Port)
-
 	if err != nil {
 		return nil, err
 	}
@@ -53,7 +54,6 @@ type queueMiddleware struct {
 	mut     sync.Mutex
 }
 
-// Close implements [middleware.Middleware].
 func (q *queueMiddleware) Close() error {
 	return closeChAndConn(q.channel, q.conn)
 }
@@ -68,7 +68,6 @@ func (q *queueMiddleware) StartConsuming(callbackFunc func(msg Message, ack func
 	}
 
 	err := q.channel.Qos(prefetchMsg, 0, false)
-
 	if err != nil {
 		q.mut.Unlock()
 		return classifyError(err)
@@ -83,7 +82,6 @@ func (q *queueMiddleware) StartConsuming(callbackFunc func(msg Message, ack func
 		false,
 		nil,
 	)
-
 	if err != nil {
 		q.mut.Unlock()
 		return classifyError(err)
@@ -98,29 +96,6 @@ func (q *queueMiddleware) StartConsuming(callbackFunc func(msg Message, ack func
 	q.id = ""
 	q.mut.Unlock()
 	return err
-
-}
-
-func consumeLoop(ch *amqp.Channel, msgCh <-chan amqp.Delivery, callbackFunc func(msg Message, ack func(), nack func())) error {
-	for msgD := range msgCh {
-		msg := Message{Body: string(msgD.Body)}
-
-		ack := func() {
-			_ = msgD.Ack(false)
-		}
-
-		nack := func() {
-			_ = msgD.Nack(false, true)
-		}
-
-		callbackFunc(msg, ack, nack)
-	}
-
-	if ch.IsClosed() {
-		return ErrMessageMiddlewareDisconnected
-	}
-
-	return nil
 }
 
 func (q *queueMiddleware) StopConsuming() error {
@@ -148,7 +123,6 @@ func (q *queueMiddleware) StopConsuming() error {
 
 func (q *queueMiddleware) Send(msg Message) error {
 	ctx, cancel := context.WithTimeout(context.Background(), publishTimeout)
-
 	defer cancel()
 
 	err := q.channel.PublishWithContext(ctx,
@@ -160,13 +134,10 @@ func (q *queueMiddleware) Send(msg Message) error {
 			ContentType: "text/plain",
 			Body:        []byte(msg.Body),
 		})
-
 	if err != nil {
 		return classifyError(err)
 	}
-
 	return nil
-
 }
 
 // SendWithKey implements [middleware.Middleware]. A queue has no routing, so the key is ignored.
@@ -174,18 +145,9 @@ func (q *queueMiddleware) SendWithKey(msg Message, _ string) error {
 	return q.Send(msg)
 }
 
-type exchangeMiddleware struct {
-	conn     *amqp.Connection
-	channel  *amqp.Channel
-	exchange string
-	keys     []string
-	id       string
-	mut      sync.Mutex
-}
-
+// CreateExchangeMiddleware creates a direct exchange middleware.
 func CreateExchangeMiddleware(exchange string, keys []string, connectionSettings ConnSettings) (Middleware, error) {
 	conn, ch, err := dialAndConnectCh(connectionSettings.Hostname, connectionSettings.Port)
-
 	if err != nil {
 		return nil, err
 	}
@@ -208,23 +170,28 @@ func CreateExchangeMiddleware(exchange string, keys []string, connectionSettings
 	return &exchangeMiddleware{conn: conn, channel: ch, exchange: exchange, keys: keys}, nil
 }
 
-// Close implements [middleware.Middleware].
+type exchangeMiddleware struct {
+	conn     *amqp.Connection
+	channel  *amqp.Channel
+	exchange string
+	keys     []string
+	id       string
+	mut      sync.Mutex
+}
+
 func (e *exchangeMiddleware) Close() error {
 	return closeChAndConn(e.channel, e.conn)
 }
 
-// Send implements [middleware.Middleware]. Publishes once per key the middleware was created with.
 func (e *exchangeMiddleware) Send(msg Message) error {
 	for _, key := range e.keys {
 		if err := e.SendWithKey(msg, key); err != nil {
 			return err
 		}
 	}
-
 	return nil
 }
 
-// SendWithKey implements [middleware.Middleware].
 func (e *exchangeMiddleware) SendWithKey(msg Message, routingKey string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), publishTimeout)
 	defer cancel()
@@ -238,15 +205,12 @@ func (e *exchangeMiddleware) SendWithKey(msg Message, routingKey string) error {
 			ContentType: "text/plain",
 			Body:        []byte(msg.Body),
 		})
-
 	if err != nil {
 		return classifyError(err)
 	}
-
 	return nil
 }
 
-// StartConsuming implements [middleware.Middleware].
 func (e *exchangeMiddleware) StartConsuming(callbackFunc func(msg Message, ack func(), nack func())) error {
 	e.mut.Lock()
 	if e.id != "" {
@@ -255,7 +219,6 @@ func (e *exchangeMiddleware) StartConsuming(callbackFunc func(msg Message, ack f
 	}
 
 	err := e.channel.Qos(prefetchMsg, 0, false)
-
 	if err != nil {
 		e.mut.Unlock()
 		return classifyError(err)
@@ -271,7 +234,6 @@ func (e *exchangeMiddleware) StartConsuming(callbackFunc func(msg Message, ack f
 		false,
 		nil,
 	)
-
 	if err != nil {
 		e.mut.Unlock()
 		return classifyError(err)
@@ -294,7 +256,6 @@ func (e *exchangeMiddleware) StartConsuming(callbackFunc func(msg Message, ack f
 		false,
 		nil,
 	)
-
 	if err != nil {
 		e.mut.Unlock()
 		return classifyError(err)
@@ -308,32 +269,10 @@ func (e *exchangeMiddleware) StartConsuming(callbackFunc func(msg Message, ack f
 	e.mut.Lock()
 	e.id = ""
 	e.mut.Unlock()
-
 	return err
 }
 
-func bindKeys(channel *amqp.Channel, queue string, exchange string, keys []string) error {
-	for _, key := range keys {
-		err := channel.QueueBind(
-			queue,
-			key,
-			exchange,
-			false,
-			nil)
-
-		if err != nil {
-			if errors.Is(err, amqp.ErrClosed) {
-				return ErrMessageMiddlewareDisconnected
-			}
-			return ErrMessageMiddlewareMessage
-		}
-	}
-	return nil
-}
-
-// StopConsuming implements [middleware.Middleware].
 func (e *exchangeMiddleware) StopConsuming() error {
-
 	if e.channel == nil || e.channel.IsClosed() {
 		return ErrMessageMiddlewareDisconnected
 	}
@@ -357,6 +296,196 @@ func (e *exchangeMiddleware) StopConsuming() error {
 	return nil
 }
 
+// CreateFanoutExchangeMiddleware creates a fanout exchange middleware (broadcast to all subscribers).
+func CreateFanoutExchangeMiddleware(exchange string, connectionSettings ConnSettings) (Middleware, error) {
+	conn, ch, err := dialAndConnectCh(connectionSettings.Hostname, connectionSettings.Port)
+	if err != nil {
+		return nil, err
+	}
+
+	err = ch.ExchangeDeclare(
+		exchange,
+		"fanout",
+		false,
+		false,
+		false,
+		false,
+		nil,
+	)
+	if err != nil {
+		_ = ch.Close()
+		_ = conn.Close()
+		return nil, ErrCreateMiddlewareDeclare
+	}
+
+	return &fanoutExchangeMiddleware{conn: conn, channel: ch, exchange: exchange}, nil
+}
+
+type fanoutExchangeMiddleware struct {
+	conn     *amqp.Connection
+	channel  *amqp.Channel
+	exchange string
+	id       string
+	mut      sync.Mutex
+}
+
+func (f *fanoutExchangeMiddleware) Close() error {
+	return closeChAndConn(f.channel, f.conn)
+}
+
+func (f *fanoutExchangeMiddleware) Send(msg Message) error {
+	return f.SendWithKey(msg, "")
+}
+
+func (f *fanoutExchangeMiddleware) SendWithKey(msg Message, _ string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), publishTimeout)
+	defer cancel()
+
+	err := f.channel.PublishWithContext(ctx,
+		f.exchange,
+		"",
+		false,
+		false,
+		amqp.Publishing{
+			ContentType: "text/plain",
+			Body:        []byte(msg.Body),
+		})
+	if err != nil {
+		return classifyError(err)
+	}
+	return nil
+}
+
+func (f *fanoutExchangeMiddleware) StartConsuming(callbackFunc func(msg Message, ack func(), nack func())) error {
+	f.mut.Lock()
+	if f.id != "" {
+		f.mut.Unlock()
+		return nil
+	}
+
+	err := f.channel.Qos(prefetchMsg, 0, false)
+	if err != nil {
+		f.mut.Unlock()
+		return classifyError(err)
+	}
+
+	// Exclusive, auto-delete queue for fanout subscriber
+	q, err := f.channel.QueueDeclare(
+		"",
+		false,
+		true,
+		true,
+		false,
+		nil,
+	)
+	if err != nil {
+		f.mut.Unlock()
+		return classifyError(err)
+	}
+
+	err = f.channel.QueueBind(
+		q.Name,
+		"",
+		f.exchange,
+		false,
+		nil,
+	)
+	if err != nil {
+		f.mut.Unlock()
+		return classifyError(err)
+	}
+
+	consumerTag := consumerName + q.Name
+
+	msgCh, err := f.channel.Consume(
+		q.Name,
+		consumerTag,
+		false,
+		false,
+		false,
+		false,
+		nil,
+	)
+	if err != nil {
+		f.mut.Unlock()
+		return classifyError(err)
+	}
+
+	f.id = consumerTag
+	f.mut.Unlock()
+
+	err = consumeLoop(f.channel, msgCh, callbackFunc)
+
+	f.mut.Lock()
+	f.id = ""
+	f.mut.Unlock()
+	return err
+}
+
+func (f *fanoutExchangeMiddleware) StopConsuming() error {
+	if f.channel == nil || f.channel.IsClosed() {
+		return ErrMessageMiddlewareDisconnected
+	}
+
+	f.mut.Lock()
+	if f.id == "" {
+		f.mut.Unlock()
+		return nil
+	}
+
+	err := f.channel.Cancel(f.id, false)
+	f.mut.Unlock()
+
+	if err != nil {
+		if errors.Is(err, amqp.ErrClosed) {
+			return ErrMessageMiddlewareDisconnected
+		}
+		return ErrMessageMiddlewareClose
+	}
+
+	return nil
+}
+
+func consumeLoop(ch *amqp.Channel, msgCh <-chan amqp.Delivery, callbackFunc func(msg Message, ack func(), nack func())) error {
+	for msgD := range msgCh {
+		msg := Message{Body: string(msgD.Body)}
+
+		ack := func() {
+			_ = msgD.Ack(false)
+		}
+
+		nack := func() {
+			_ = msgD.Nack(false, true)
+		}
+
+		callbackFunc(msg, ack, nack)
+	}
+
+	if ch.IsClosed() {
+		return ErrMessageMiddlewareDisconnected
+	}
+
+	return nil
+}
+
+func bindKeys(channel *amqp.Channel, queue string, exchange string, keys []string) error {
+	for _, key := range keys {
+		err := channel.QueueBind(
+			queue,
+			key,
+			exchange,
+			false,
+			nil)
+		if err != nil {
+			if errors.Is(err, amqp.ErrClosed) {
+				return ErrMessageMiddlewareDisconnected
+			}
+			return ErrMessageMiddlewareMessage
+		}
+	}
+	return nil
+}
+
 func closeChAndConn(channel *amqp.Channel, conn *amqp.Connection) error {
 	chErr := channel.Close()
 	conErr := conn.Close()
@@ -364,7 +493,6 @@ func closeChAndConn(channel *amqp.Channel, conn *amqp.Connection) error {
 	if chErr != nil || conErr != nil {
 		return ErrMessageMiddlewareClose
 	}
-
 	return nil
 }
 
@@ -376,8 +504,24 @@ func classifyError(err error) error {
 }
 
 func dialAndConnectCh(hostname string, port int) (*amqp.Connection, *amqp.Channel, error) {
-	url := fmt.Sprintf("amqp://%s:%d/", hostname, port)
-	conn, err := amqp.Dial(url)
+	url := fmt.Sprintf("amqp://guest:guest@%s:%d/", hostname, port)
+	const maxRetries = 5
+	const retryDelay = 2 * time.Second
+
+	var conn *amqp.Connection
+	var err error
+
+	for attempt := 1; attempt <= maxRetries; attempt++ {
+		conn, err = amqp.Dial(url)
+		if err == nil {
+			break
+		}
+		if attempt < maxRetries {
+			log.Printf("[Middleware] Failed to connect to %s (attempt %d/%d): %v. Retrying in %v...",
+				url, attempt, maxRetries, err, retryDelay)
+			time.Sleep(retryDelay)
+		}
+	}
 
 	if err != nil {
 		return nil, nil, ErrCreateMiddlewareConn

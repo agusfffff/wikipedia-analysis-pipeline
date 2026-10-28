@@ -13,7 +13,7 @@ type ConnSettings struct {
 	Port     int
 }
 
-// Middleware defines the messaging interface contract as documented in MOM.md.
+// Middleware defines the messaging interface contract.
 type Middleware interface {
 	StartConsuming(callbackFunc func(msg Message, ack func(), nack func())) error
 	StopConsuming() error

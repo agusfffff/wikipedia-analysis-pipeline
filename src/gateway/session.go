@@ -1,0 +1,135 @@
+package main
+
+import (
+	"io"
+	"net"
+	"sync"
+
+	"tp-wikimedia/common/model"
+)
+
+// ClientSession manages the state and concurrent socket access for a connected client.
+type ClientSession struct {
+	ID               string
+	Conn             net.Conn
+	writeMu          sync.Mutex
+	queriesMu        sync.Mutex
+	completedQueries map[model.QueryID]bool
+	done             chan struct{}
+	closed           bool
+}
+
+// NewClientSession creates a new session for a connected client socket.
+func NewClientSession(clientID string, conn net.Conn) *ClientSession {
+	return &ClientSession{
+		ID:               clientID,
+		Conn:             conn,
+		completedQueries: make(map[model.QueryID]bool),
+		done:             make(chan struct{}),
+	}
+}
+
+// WriteSafe executes a thread-safe write to the client's TCP socket.
+func (s *ClientSession) WriteSafe(writeFn func(w io.Writer) error) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return writeFn(s.Conn)
+}
+
+// MarkQueryCompleted registers completion of a query and reports if all 5 queries are done.
+func (s *ClientSession) MarkQueryCompleted(qid model.QueryID) (allDone bool) {
+	s.queriesMu.Lock()
+	defer s.queriesMu.Unlock()
+
+	s.completedQueries[qid] = true
+	return len(s.completedQueries) >= 5
+}
+
+// CompletedCount returns the number of queries that have completed for this client.
+func (s *ClientSession) CompletedCount() int {
+	s.queriesMu.Lock()
+	defer s.queriesMu.Unlock()
+	return len(s.completedQueries)
+}
+
+// Close closes the client's TCP socket and signals completion.
+func (s *ClientSession) Close() error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	close(s.done)
+	if s.Conn != nil {
+		return s.Conn.Close()
+	}
+	return nil
+}
+
+// Done returns a channel that is closed when the session is closed.
+func (s *ClientSession) Done() <-chan struct{} {
+	return s.done
+}
+
+// SessionManager manages active client sessions in a thread-safe registry.
+type SessionManager struct {
+	mu       sync.RWMutex
+	sessions map[string]*ClientSession
+}
+
+// NewSessionManager creates a new SessionManager instance.
+func NewSessionManager() *SessionManager {
+	return &SessionManager{
+		sessions: make(map[string]*ClientSession),
+	}
+}
+
+// Register adds a new client session to the manager.
+func (m *SessionManager) Register(clientID string, conn net.Conn) *ClientSession {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	session := NewClientSession(clientID, conn)
+	m.sessions[clientID] = session
+	return session
+}
+
+// Get retrieves an active client session by clientID.
+func (m *SessionManager) Get(clientID string) (*ClientSession, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	session, exists := m.sessions[clientID]
+	return session, exists
+}
+
+// Remove closes and unregisters a client session.
+func (m *SessionManager) Remove(clientID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if session, exists := m.sessions[clientID]; exists {
+		_ = session.Close()
+		delete(m.sessions, clientID)
+	}
+}
+
+// Count returns the number of currently active sessions.
+func (m *SessionManager) Count() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.sessions)
+}
+
+// CloseAll closes and cleans up all active client sessions.
+func (m *SessionManager) CloseAll() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for id, session := range m.sessions {
+		_ = session.Close()
+		delete(m.sessions, id)
+	}
+}
