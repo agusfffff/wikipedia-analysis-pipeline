@@ -15,9 +15,9 @@ func loadConfig() (join.JoinConfig, error) {
 		return join.JoinConfig{}, errors.New("REPLICA_ID environment variable is required and must be a positive number")
 	}
 
-	expectedPartials, err := strconv.Atoi(os.Getenv("EXPECTED_PARTIALS"))
-	if err != nil || expectedPartials <= 0 {
-		return join.JoinConfig{}, errors.New("EXPECTED_PARTIALS environment variable is required and must be a positive number")
+	sumAmount, err := strconv.Atoi(os.Getenv("SUM_AMOUNT"))
+	if err != nil || sumAmount <= 0 {
+		return join.JoinConfig{}, errors.New("SUM_AMOUNT environment variable is required and must be a positive number")
 	}
 
 	momPort, err := strconv.Atoi(os.Getenv("RABBIT_PORT"))
@@ -30,9 +30,9 @@ func loadConfig() (join.JoinConfig, error) {
 		return join.JoinConfig{}, errors.New("RABBIT_HOST environment variable is required")
 	}
 
-	joinerPrefix := os.Getenv("JOINER_PREFIX")
-	if joinerPrefix == "" {
-		return join.JoinConfig{}, errors.New("JOINER_PREFIX environment variable is required")
+	joinPrefix := os.Getenv("JOIN_PREFIX")
+	if joinPrefix == "" {
+		return join.JoinConfig{}, errors.New("JOIN_PREFIX environment variable is required")
 	}
 
 	promedioExchange := os.Getenv("PROMEDIO_EXCHANGE")
@@ -44,9 +44,9 @@ func loadConfig() (join.JoinConfig, error) {
 		Id:               id,
 		MomHost:          momHost,
 		MomPort:          momPort,
-		JoinerPrefix:     joinerPrefix,
+		JoinPrefix:       joinPrefix,
 		PromedioExchange: promedioExchange,
-		ExpectedPartials: expectedPartials,
+		SumAmount:        sumAmount,
 	}, nil
 }
 

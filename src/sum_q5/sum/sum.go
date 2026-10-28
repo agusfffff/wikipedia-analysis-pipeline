@@ -20,8 +20,8 @@ type SumConfig struct {
 	InputQueue       string
 	SumAmount        int
 	SumPrefix        string
-	JoinerAmount     int
-	JoinerPrefix     string
+	JoinAmount       int
+	JoinPrefix       string
 	CountWordsAmount int
 }
 
@@ -46,12 +46,12 @@ type partial struct {
 type Sum struct {
 	id               int
 	sumAmount        int
-	joinerAmount     int
-	joinerPrefix     string
+	joinAmount       int
+	joinPrefix       string
 	countWordsAmount int
 	inputQueue       middleware.Middleware
 	controlExchange  middleware.Middleware
-	joinersExchange  middleware.Middleware
+	joinsExchange    middleware.Middleware
 	mu               sync.Mutex
 	clientPartials   map[string]*partial
 	finishedClients  map[string]struct{}
@@ -72,7 +72,7 @@ func NewSum(config SumConfig) (*Sum, error) {
 		return nil, err
 	}
 
-	joinersExchange, err := middleware.CreateExchangeMiddleware(config.JoinerPrefix, nil, connSettings)
+	joinsExchange, err := middleware.CreateExchangeMiddleware(config.JoinPrefix, nil, connSettings)
 	if err != nil {
 		inputQueue.Close()
 		controlExchange.Close()
@@ -82,12 +82,12 @@ func NewSum(config SumConfig) (*Sum, error) {
 	return &Sum{
 		id:               config.Id,
 		sumAmount:        config.SumAmount,
-		joinerAmount:     config.JoinerAmount,
-		joinerPrefix:     config.JoinerPrefix,
+		joinAmount:       config.JoinAmount,
+		joinPrefix:       config.JoinPrefix,
 		countWordsAmount: config.CountWordsAmount,
 		inputQueue:       inputQueue,
 		controlExchange:  controlExchange,
-		joinersExchange:  joinersExchange,
+		joinsExchange:    joinsExchange,
 		clientPartials:   make(map[string]*partial),
 		finishedClients:  make(map[string]struct{}),
 	}, nil
@@ -212,7 +212,7 @@ func (sum *Sum) handleReport(msg *middleware.Message) error {
 	}
 
 	slog.Info("All batches processed, flushing", "client", clientId, "expected", totalExpected)
-	if err := sum.sendToJoiner(clientId, p); err != nil {
+	if err := sum.sendToJoin(clientId, p); err != nil {
 		return err
 	}
 	delete(sum.clientPartials, clientId)
@@ -230,20 +230,22 @@ func (sum *Sum) sendReport(clientId string, p *partial) error {
 	return sum.controlExchange.SendWithKey(*message, controlEOFKey)
 }
 
-// sendToJoiner sends final partial of this replica: each replica sends one per client
-func (sum *Sum) sendToJoiner(clientId string, p *partial) error {
+// sendToJoin sends final partial of this replica: each replica sends one per client
+func (sum *Sum) sendToJoin(clientId string, p *partial) error {
 	message, err := inner.SerializeSumQ5Partial(clientId, sum.id, p.sum, p.n, true)
 	if err != nil {
 		return err
 	}
 
-	return sum.joinersExchange.SendWithKey(*message, sum.joinerKey(clientId))
+	return sum.joinsExchange.SendWithKey(*message, sum.joinKey(clientId))
 }
 
-func (sum *Sum) joinerKey(clientId string) string {
+// joinKey picks the join of the client: join ids go from 1 to joinAmount, like REPLICA_ID, so
+// each join listens to the key with its own id
+func (sum *Sum) joinKey(clientId string) string {
 	h := fnv.New32a()
 	h.Write([]byte(clientId))
-	return fmt.Sprintf("%s_%d", sum.joinerPrefix, h.Sum32()%uint32(sum.joinerAmount))
+	return fmt.Sprintf("%s_%d", sum.joinPrefix, h.Sum32()%uint32(sum.joinAmount)+1)
 }
 
 func (sum *Sum) handleDataMessage(clientId string, items []inner.CountWordsPair) error {
@@ -285,7 +287,7 @@ func (sum *Sum) getPartial(clientId string) *partial {
 }
 
 func (sum *Sum) closeAll() {
-	middlewares := []middleware.Middleware{sum.inputQueue, sum.controlExchange, sum.joinersExchange}
+	middlewares := []middleware.Middleware{sum.inputQueue, sum.controlExchange, sum.joinsExchange}
 
 	for _, m := range middlewares {
 		err := m.Close()
