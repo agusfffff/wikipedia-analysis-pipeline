@@ -18,7 +18,6 @@ type SumConfig struct {
 	MomHost          string
 	MomPort          int
 	InputQueue       string
-	SumAmount        int
 	SumPrefix        string
 	JoinAmount       int
 	JoinPrefix       string
@@ -45,7 +44,6 @@ type partial struct {
 
 type Sum struct {
 	id               int
-	sumAmount        int
 	joinAmount       int
 	joinPrefix       string
 	countWordsAmount int
@@ -60,7 +58,6 @@ type Sum struct {
 func NewSum(config SumConfig, inputQueue, controlExchange, joinsExchange middleware.Middleware) *Sum {
 	return &Sum{
 		id:               config.Id,
-		sumAmount:        config.SumAmount,
 		joinAmount:       config.JoinAmount,
 		joinPrefix:       config.JoinPrefix,
 		countWordsAmount: config.CountWordsAmount,
@@ -211,7 +208,7 @@ func (sum *Sum) sendReport(clientId string, p *partial) error {
 
 // sends final partial of this replica: each replica sends one per client
 func (sum *Sum) sendToJoin(clientId string, p *partial) error {
-	message, err := inner.SerializeSumQ5Partial(clientId, sum.id, p.sum, p.n, true)
+	message, err := inner.SerializeSumQ5Partial(clientId, sum.id, p.sum, p.n)
 	if err != nil {
 		return err
 	}

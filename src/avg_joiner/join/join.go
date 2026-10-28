@@ -52,7 +52,7 @@ func (join *Join) Run() error {
 func (join *Join) handleMessage(msg middleware.Message, ack func(), nack func()) {
 	defer ack()
 
-	clientId, _, sum, n, _, err := inner.DeserializeSumQ5Partial(&msg)
+	clientId, _, sum, n, err := inner.DeserializeSumQ5Partial(&msg)
 	if err != nil {
 		slog.Error("While deserializing sum partial", "err", err)
 		return

@@ -438,12 +438,11 @@ func DeserializeCountWordsBatch(message *middleware.Message) (string, string, []
 // Sum Q5 Partial (SumQ5 -> agg queue -> AverageJoiner)
 
 // SerializeSumQ5Partial serializes partial word sum in binary format.
-func SerializeSumQ5Partial(clientID string, replicaID int, sum int64, count int64, isEOF bool) (*middleware.Message, error) {
+func SerializeSumQ5Partial(clientID string, replicaID int, sum int64, count int64) (*middleware.Message, error) {
 	w := newBinaryWriter()
 	w.WriteByte(InnerMsgSumQ5Partial)
 	w.WriteString(clientID)
 	w.WriteUint32(uint32(replicaID))
-	w.WriteBool(isEOF)
 	w.WriteInt64(sum)
 	w.WriteInt64(count)
 
@@ -451,22 +450,21 @@ func SerializeSumQ5Partial(clientID string, replicaID int, sum int64, count int6
 }
 
 // DeserializeSumQ5Partial extracts partial sum from a binary middleware message.
-func DeserializeSumQ5Partial(message *middleware.Message) (string, int, int64, int64, bool, error) {
+func DeserializeSumQ5Partial(message *middleware.Message) (string, int, int64, int64, error) {
 	r := newBinaryReader([]byte(message.Body))
 	if err := r.ExpectByte(InnerMsgSumQ5Partial); err != nil {
-		return "", 0, 0, 0, false, err
+		return "", 0, 0, 0, err
 	}
 
 	clientID := r.ReadString()
 	replicaID := int(r.ReadUint32())
-	isEOF := r.ReadBool()
 	sum := r.ReadInt64()
 	count := r.ReadInt64()
 
 	if err := r.Err(); err != nil {
-		return "", 0, 0, 0, false, err
+		return "", 0, 0, 0, err
 	}
-	return clientID, replicaID, sum, count, isEOF, nil
+	return clientID, replicaID, sum, count, nil
 }
 
 // Average Broadcast (AverageJoiner -> promedio fanout -> FilterQ5)

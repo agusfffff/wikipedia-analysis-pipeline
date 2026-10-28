@@ -42,7 +42,7 @@ func (f *fakeMiddleware) Send(msg middleware.Message) error {
 
 func q5Partial(t *testing.T, clientId string, sumReplica int, sum, n int64) middleware.Message {
 	t.Helper()
-	msg, err := inner.SerializeSumQ5Partial(clientId, sumReplica, sum, n, true)
+	msg, err := inner.SerializeSumQ5Partial(clientId, sumReplica, sum, n)
 	if err != nil {
 		t.Fatal(err)
 	}

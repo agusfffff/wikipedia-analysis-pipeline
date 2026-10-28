@@ -265,7 +265,6 @@ services:
       - QUEUE_2020=2020
       - JOIN_PREFIX=agg
       - REPLICA_ID=1
-      - NUM_REPLICAS=1
       - SUM_PREFIX=sum_q5
       - JOIN_AMOUNT=1
       - COUNT_WORDS_AMOUNT=1

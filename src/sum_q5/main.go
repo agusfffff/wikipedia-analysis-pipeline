@@ -15,11 +15,6 @@ func loadConfig() (sum.SumConfig, error) {
 		return sum.SumConfig{}, errors.New("REPLICA_ID environment variable is required and must be a number")
 	}
 
-	sumAmount, err := strconv.Atoi(os.Getenv("NUM_REPLICAS"))
-	if err != nil {
-		return sum.SumConfig{}, errors.New("NUM_REPLICAS environment variable is required and must be a number")
-	}
-
 	momPort, err := strconv.Atoi(os.Getenv("RABBIT_PORT"))
 	if err != nil {
 		return sum.SumConfig{}, errors.New("RABBIT_PORT environment variable is required and must be a number")
@@ -60,7 +55,6 @@ func loadConfig() (sum.SumConfig, error) {
 		MomHost:          momHost,
 		MomPort:          momPort,
 		InputQueue:       inputQueue,
-		SumAmount:        sumAmount,
 		SumPrefix:        sumPrefix,
 		JoinAmount:       joinAmount,
 		JoinPrefix:       joinPrefix,
