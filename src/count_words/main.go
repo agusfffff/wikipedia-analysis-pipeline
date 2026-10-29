@@ -1,18 +1,111 @@
 package main
 
 import (
-	"log"
+	"errors"
+	"log/slog"
 	"os"
-	"os/signal"
-	"syscall"
+	"strconv"
+	"tp-wikimedia/common/logging"
+	"tp-wikimedia/common/middleware"
+	"tp-wikimedia/count_words/count_words"
 )
 
+func loadConfig() (count_words.CountWordsConfig, error) {
+	id, err := strconv.Atoi(os.Getenv("REPLICA_ID"))
+	if err != nil || id <= 0 {
+		return count_words.CountWordsConfig{}, errors.New("REPLICA_ID environment variable is required and must be a positive number")
+	}
+
+	momPort, err := strconv.Atoi(os.Getenv("RABBIT_PORT"))
+	if err != nil {
+		return count_words.CountWordsConfig{}, errors.New("RABBIT_PORT environment variable is required and must be a number")
+	}
+
+	momHost := os.Getenv("RABBIT_HOST")
+	if momHost == "" {
+		return count_words.CountWordsConfig{}, errors.New("RABBIT_HOST environment variable is required")
+	}
+
+	wordsExchange := os.Getenv("WORDS_EXCHANGE")
+	if wordsExchange == "" {
+		return count_words.CountWordsConfig{}, errors.New("WORDS_EXCHANGE environment variable is required")
+	}
+
+	queue2020 := os.Getenv("QUEUE_2020")
+	if queue2020 == "" {
+		return count_words.CountWordsConfig{}, errors.New("QUEUE_2020 environment variable is required")
+	}
+
+	queue2021 := os.Getenv("QUEUE_2021")
+	if queue2021 == "" {
+		return count_words.CountWordsConfig{}, errors.New("QUEUE_2021 environment variable is required")
+	}
+
+	return count_words.CountWordsConfig{
+		Id:            id,
+		MomHost:       momHost,
+		MomPort:       momPort,
+		WordsExchange: wordsExchange,
+		Queue2020:     queue2020,
+		Queue2021:     queue2021,
+	}, nil
+}
+
+func createMiddlewares(config count_words.CountWordsConfig) (middleware.Middleware, middleware.Middleware, middleware.Middleware, error) {
+	connSettings := middleware.ConnSettings{Hostname: config.MomHost, Port: config.MomPort}
+
+	inputExchange, err := middleware.CreateFanoutExchangeMiddleware(config.WordsExchange, connSettings)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	queue2020, err := middleware.CreateQueueMiddleware(config.Queue2020, connSettings)
+	if err != nil {
+		inputExchange.Close()
+		return nil, nil, nil, err
+	}
+
+	queue2021, err := middleware.CreateQueueMiddleware(config.Queue2021, connSettings)
+	if err != nil {
+		inputExchange.Close()
+		queue2020.Close()
+		return nil, nil, nil, err
+	}
+
+	return inputExchange, queue2020, queue2021, nil
+}
+
+func run() int {
+	config, err := loadConfig()
+	if err != nil {
+		slog.Error("While loading config", "err", err)
+		return 1
+	}
+
+	if err := logging.Init("count_words", config.Id); err != nil {
+		slog.Error("While initializing logs", "err", err)
+		return 1
+	}
+
+	inputExchange, queue2020, queue2021, err := createMiddlewares(config)
+	if err != nil {
+		slog.Error("While creating middlewares", "err", err)
+		return 1
+	}
+
+	server := count_words.NewCountWords(config, inputExchange, queue2020, queue2021)
+
+	slog.Info("node started")
+
+	if err := server.Run(); err != nil {
+		slog.Error("While running count words", "err", err)
+		return 1
+	}
+
+	slog.Info("node stopped")
+	return 0
+}
+
 func main() {
-	log.Println("[CountWords] Service started (stub). Waiting for termination signal...")
-
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	<-sigCh
-
-	log.Println("[CountWords] Shutting down cleanly.")
+	os.Exit(run())
 }
