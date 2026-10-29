@@ -263,9 +263,12 @@ services:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
       - QUEUE_2020=2020
-      - AGG_QUEUE=agg
+      - JOIN_PREFIX=agg
       - REPLICA_ID=1
-      - NUM_REPLICAS=1
+      - SUM_PREFIX=sum_q5
+      - JOIN_AMOUNT=1
+      - COUNT_WORDS_AMOUNT=1
+      - LOG_LEVEL=info
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -280,9 +283,11 @@ services:
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
-      - AGG_QUEUE=agg
+      - JOIN_PREFIX=agg
       - PROMEDIO_EXCHANGE=promedio
-      - EXPECTED_PARTIALS=1
+      - SUM_AMOUNT=1
+      - REPLICA_ID=1
+      - LOG_LEVEL=info
     depends_on:
       rabbitmq:
         condition: service_healthy
