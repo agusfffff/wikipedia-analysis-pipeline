@@ -20,6 +20,7 @@ const (
 	InnerMsgAverageBroadcast   byte = 0x0B
 	InnerMsgQueryResult        byte = 0x0C
 	InnerMsgStageEOF           byte = 0x0D
+	InnerMsgCountWordsSum      byte = 0x0E
 )
 
 // Articles Batch (Gateway -> Articles queue -> Parser)
@@ -388,14 +389,16 @@ func DeserializeTop20LocalBatch(message *middleware.Message) (string, int, []mod
 	return clientID, partition, items, isEOF, nil
 }
 
-// Count Words Batch (CountWords -> 2020 / 2021 queues)
+// Count Words Batch (CountWords -> 2021 queue -> FilterQ5)
 
 // SerializeCountWordsBatch serializes word counts in binary format.
+// origin is the CountWords replica that sends it.
 // expected is only meaningful when isEOF: the number of data batches sent for the client.
-func SerializeCountWordsBatch(clientID string, period string, items []CountWordsPair, isEOF bool, expected uint32) (*middleware.Message, error) {
+func SerializeCountWordsBatch(clientID string, origin int, period string, items []CountWordsPair, isEOF bool, expected uint32) (*middleware.Message, error) {
 	w := newBinaryWriter()
 	w.WriteByte(InnerMsgCountWordsBatch)
 	w.WriteString(clientID)
+	w.WriteUint32(uint32(origin))
 	w.WriteString(period)
 	w.WriteBool(isEOF)
 	w.WriteUint32(expected)
@@ -410,13 +413,14 @@ func SerializeCountWordsBatch(clientID string, period string, items []CountWords
 }
 
 // DeserializeCountWordsBatch extracts word counts from a binary middleware message.
-func DeserializeCountWordsBatch(message *middleware.Message) (string, string, []CountWordsPair, bool, uint32, error) {
+func DeserializeCountWordsBatch(message *middleware.Message) (string, int, string, []CountWordsPair, bool, uint32, error) {
 	r := newBinaryReader([]byte(message.Body))
 	if err := r.ExpectByte(InnerMsgCountWordsBatch); err != nil {
-		return "", "", nil, false, 0, err
+		return "", 0, "", nil, false, 0, err
 	}
 
 	clientID := r.ReadString()
+	origin := int(r.ReadUint32())
 	period := r.ReadString()
 	isEOF := r.ReadBool()
 	expected := r.ReadUint32()
@@ -430,9 +434,48 @@ func DeserializeCountWordsBatch(message *middleware.Message) (string, string, []
 		}
 	}
 	if err := r.Err(); err != nil {
-		return "", "", nil, false, 0, err
+		return "", 0, "", nil, false, 0, err
 	}
-	return clientID, period, items, isEOF, expected, nil
+	return clientID, origin, period, items, isEOF, expected, nil
+}
+
+// Count Words Sum (CountWords -> 2020 queue -> SumQ5)
+
+// SerializeCountWordsSum serializes the word sum and article count of one batch in binary format:
+// SumQ5 only adds them up, so CountWords combines the batch instead of sending every article.
+// origin is the CountWords replica that sends it.
+// expected is only meaningful when isEOF: the number of data batches sent for the client.
+func SerializeCountWordsSum(clientID string, origin int, sum int64, count int64, isEOF bool, expected uint32) (*middleware.Message, error) {
+	w := newBinaryWriter()
+	w.WriteByte(InnerMsgCountWordsSum)
+	w.WriteString(clientID)
+	w.WriteUint32(uint32(origin))
+	w.WriteBool(isEOF)
+	w.WriteUint32(expected)
+	w.WriteInt64(sum)
+	w.WriteInt64(count)
+
+	return w.ToMessage(), nil
+}
+
+// DeserializeCountWordsSum extracts the word sum of a batch from a binary middleware message.
+func DeserializeCountWordsSum(message *middleware.Message) (string, int, int64, int64, bool, uint32, error) {
+	r := newBinaryReader([]byte(message.Body))
+	if err := r.ExpectByte(InnerMsgCountWordsSum); err != nil {
+		return "", 0, 0, 0, false, 0, err
+	}
+
+	clientID := r.ReadString()
+	origin := int(r.ReadUint32())
+	isEOF := r.ReadBool()
+	expected := r.ReadUint32()
+	sum := r.ReadInt64()
+	count := r.ReadInt64()
+
+	if err := r.Err(); err != nil {
+		return "", 0, 0, 0, false, 0, err
+	}
+	return clientID, origin, sum, count, isEOF, expected, nil
 }
 
 // Sum Q5 Partial (SumQ5 -> agg queue -> AverageJoiner)

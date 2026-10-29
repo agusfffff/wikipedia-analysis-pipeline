@@ -1,7 +1,6 @@
 package sum
 
 import (
-	"fmt"
 	"sync"
 	"testing"
 	"tp-wikimedia/common/messageprotocol/inner"
@@ -11,11 +10,11 @@ import (
 
 func countWordsBatch(t *testing.T, clientId string, wordCounts ...uint32) middleware.Message {
 	t.Helper()
-	items := make([]inner.CountWordsPair, len(wordCounts))
-	for i, count := range wordCounts {
-		items[i] = inner.CountWordsPair{URL: fmt.Sprintf("url_%d", i), WordCount: count}
+	var batchSum int64
+	for _, count := range wordCounts {
+		batchSum += int64(count)
 	}
-	msg, err := inner.SerializeCountWordsBatch(clientId, "2020", items, false, 0)
+	msg, err := inner.SerializeCountWordsSum(clientId, 1, batchSum, int64(len(wordCounts)), false, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -24,7 +23,7 @@ func countWordsBatch(t *testing.T, clientId string, wordCounts ...uint32) middle
 
 func countWordsEOF(t *testing.T, clientId string, expected uint32) middleware.Message {
 	t.Helper()
-	msg, err := inner.SerializeCountWordsBatch(clientId, "2020", nil, true, expected)
+	msg, err := inner.SerializeCountWordsSum(clientId, 1, 0, 0, true, expected)
 	if err != nil {
 		t.Fatal(err)
 	}

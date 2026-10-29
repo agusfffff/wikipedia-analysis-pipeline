@@ -98,18 +98,18 @@ func (sum *Sum) Run() error {
 }
 
 func (sum *Sum) handleMessage(msg middleware.Message, ack func(), nack func()) {
-	clientId, _, items, isEOF, expected, err := inner.DeserializeCountWordsBatch(&msg)
+	clientId, origin, batchSum, n, isEOF, expected, err := inner.DeserializeCountWordsSum(&msg)
 	if err != nil {
-		slog.Error("While deserializing count words batch", "client", clientId, "err", err)
+		slog.Error("While deserializing count words sum", "client", clientId, "err", err)
 		ack()
 		return
 	}
-	slog.Debug("batch received", "client", clientId, "eof", isEOF, "articles", len(items))
+	slog.Debug("batch received", "client", clientId, "origin", origin, "eof", isEOF, "sum", batchSum, "articles", n)
 
 	if isEOF {
 		err = sum.handleEndOfRecordMessage(clientId, expected)
 	} else {
-		err = sum.handleDataMessage(clientId, items)
+		err = sum.handleDataMessage(clientId, batchSum, n)
 	}
 	if err != nil {
 		slog.Error("While handling count words batch", "client", clientId, "err", err)
@@ -236,7 +236,7 @@ func (sum *Sum) joinKey(clientId string) string {
 	return fmt.Sprintf("%s_%d", sum.joinPrefix, h.Sum32()%uint32(sum.joinAmount)+1)
 }
 
-func (sum *Sum) handleDataMessage(clientId string, items []inner.CountWordsPair) error {
+func (sum *Sum) handleDataMessage(clientId string, batchSum int64, n int64) error {
 	sum.mu.Lock()
 	defer sum.mu.Unlock()
 
@@ -248,10 +248,8 @@ func (sum *Sum) handleDataMessage(clientId string, items []inner.CountWordsPair)
 	p := sum.getPartial(clientId)
 	next := *p
 
-	for _, item := range items {
-		next.sum += int64(item.WordCount)
-		next.n++
-	}
+	next.sum += batchSum
+	next.n += n
 	next.received++
 
 	if next.closed {
