@@ -77,8 +77,7 @@ func createMiddlewares(config filter.FilterConfig) (middleware.Middleware, middl
 		return nil, nil, nil, nil, err
 	}
 
-	promedioKeys := []string{filter.PromedioKey, strconv.Itoa(config.Id)}
-	promedioExchange, err := middleware.CreateExchangeMiddleware(config.PromedioExchange, promedioKeys, connSettings)
+	promedioExchange, err := middleware.CreateFanoutExchangeMiddleware(config.PromedioExchange, connSettings)
 	if err != nil {
 		inputQueue.Close()
 		return nil, nil, nil, nil, err

@@ -14,7 +14,6 @@ import (
 )
 
 const ControlEOFKey = "eof"
-const PromedioKey = "promedio"
 
 type FilterConfig struct {
 	Id               int
