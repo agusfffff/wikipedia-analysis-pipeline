@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -27,7 +28,8 @@ func NewClient(cfg Config, reader DatasetReader) *Client {
 
 // SendDataset connects to the Gateway (via Router discovery or direct fallback)
 // and streams the dataset batches with stop-and-wait ACKs until MsgEndOfRecords.
-func (c *Client) SendDataset() error {
+// It respects context cancellation for graceful shutdown.
+func (c *Client) SendDataset(ctx context.Context) error {
 	// 1. Discover assigned Gateway
 	gwInfo, err := DiscoverGateway(c.cfg)
 	if err != nil {
@@ -36,14 +38,14 @@ func (c *Client) SendDataset() error {
 	log.Printf("[Client] Discovered Gateway %s:%d (Assigned ID: %s)", gwInfo.Host, gwInfo.Port, gwInfo.ClientID)
 
 	// 2. Connect to Gateway
-	conn, err := c.connectGateway(gwInfo)
+	conn, err := c.connectGateway(ctx, gwInfo)
 	if err != nil {
 		return fmt.Errorf("failed to connect to gateway: %w", err)
 	}
 	defer conn.Close()
 
 	// 3. Stream dataset batches
-	if err := c.streamDataset(conn); err != nil {
+	if err := c.streamDataset(ctx, conn); err != nil {
 		return fmt.Errorf("streaming dataset failed: %w", err)
 	}
 
@@ -51,9 +53,10 @@ func (c *Client) SendDataset() error {
 	return nil
 }
 
-func (c *Client) connectGateway(gwInfo *GatewayInfo) (net.Conn, error) {
+func (c *Client) connectGateway(ctx context.Context, gwInfo *GatewayInfo) (net.Conn, error) {
 	gwAddr := fmt.Sprintf("%s:%d", gwInfo.Host, gwInfo.Port)
-	conn, err := net.DialTimeout("tcp", gwAddr, 10*time.Second)
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(ctx, "tcp", gwAddr)
 	if err != nil {
 		return nil, fmt.Errorf("failed to dial gateway at %s: %w", gwAddr, err)
 	}
@@ -82,11 +85,17 @@ func (c *Client) connectGateway(gwInfo *GatewayInfo) (net.Conn, error) {
 	return conn, nil
 }
 
-func (c *Client) streamDataset(conn net.Conn) error {
+func (c *Client) streamDataset(ctx context.Context, conn net.Conn) error {
 	batchCount := 0
 	totalArticles := 0
 
 	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+
 		batch, err := c.reader.ReadBatch(c.cfg.BatchSize)
 		if err != nil && !errors.Is(err, io.EOF) {
 			return fmt.Errorf("error reading batch from dataset: %w", err)
@@ -135,4 +144,3 @@ func (c *Client) streamDataset(conn net.Conn) error {
 	log.Printf("[Client] EndOfRecords acknowledged by Gateway")
 	return nil
 }
-

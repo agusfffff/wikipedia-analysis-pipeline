@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"log"
 	"os"
 	"os/signal"
@@ -8,11 +10,27 @@ import (
 )
 
 func main() {
-	log.Println("[Client] Service started (stub). Waiting for termination signal...")
+	cfg := loadConfig()
+	log.Printf("[Client] Starting ingestion. DataDir=%s, BatchSize=%d", cfg.DataDir, cfg.BatchSize)
 
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	<-sigCh
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
-	log.Println("[Client] Shutting down cleanly.")
+	reader, err := NewDatasetReader(cfg.DataDir)
+	if err != nil {
+		log.Fatalf("[Client] Failed to initialize dataset reader for %s: %v", cfg.DataDir, err)
+	}
+	defer reader.Close()
+
+	client := NewClient(cfg, reader)
+
+	if err := client.SendDataset(ctx); err != nil {
+		if errors.Is(err, context.Canceled) {
+			log.Println("[Client] Ingestion interrupted by termination signal. Exiting.")
+			return
+		}
+		log.Fatalf("[Client] Dataset streaming failed: %v", err)
+	}
+
+	log.Println("[Client] Ingestion completed successfully.")
 }

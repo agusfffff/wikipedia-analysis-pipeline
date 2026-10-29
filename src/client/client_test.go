@@ -1,11 +1,14 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"net"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"tp-wikimedia/common/messageprotocol/external"
 	"tp-wikimedia/common/model"
@@ -91,7 +94,7 @@ func TestClient_SendDataset_SuccessFlow(t *testing.T) {
 	}
 
 	client := NewClient(cfg, csvReader)
-	if err := client.SendDataset(); err != nil {
+	if err := client.SendDataset(context.Background()); err != nil {
 		t.Fatalf("SendDataset failed: %v", err)
 	}
 
@@ -146,7 +149,7 @@ func TestClient_GatewayHandshakeRejected(t *testing.T) {
 	}
 
 	client := NewClient(cfg, csvReader)
-	err = client.SendDataset()
+	err = client.SendDataset(context.Background())
 	if err == nil {
 		t.Fatal("Expected error on rejected handshake, got nil")
 	}
@@ -187,9 +190,53 @@ func TestClient_GatewayDisconnectsDuringBatch(t *testing.T) {
 	}
 
 	client := NewClient(cfg, csvReader)
-	err = client.SendDataset()
+	err = client.SendDataset(context.Background())
 	if err == nil {
 		t.Fatal("Expected error on disconnect during streaming, got nil")
 	}
 }
 
+func TestClient_SendDataset_ContextCancellation(t *testing.T) {
+	gatewayListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Failed to start mock gateway: %v", err)
+	}
+	defer gatewayListener.Close()
+
+	_, portStr, _ := net.SplitHostPort(gatewayListener.Addr().String())
+	gwPort, _ := strconv.Atoi(portStr)
+
+	go func() {
+		conn, err := gatewayListener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		_, _ = external.ReadMsgType(conn)
+		_, _ = external.ReadClientHandshake(conn)
+		_ = external.WriteAck(conn)
+
+		// Hold reading batch to simulate slow processing
+		time.Sleep(500 * time.Millisecond)
+	}()
+
+	csvReader := NewCSVReader(strings.NewReader(sampleCSVContent()))
+
+	cfg := Config{
+		GatewayHost: "127.0.0.1",
+		GatewayPort: gwPort,
+		ClientID:    "client-cancel",
+		BatchSize:   2,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	// Cancel almost immediately
+	cancel()
+
+	client := NewClient(cfg, csvReader)
+	err = client.SendDataset(ctx)
+	if err == nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("Expected context.Canceled error, got %v", err)
+	}
+}
