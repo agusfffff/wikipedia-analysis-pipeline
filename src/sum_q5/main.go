@@ -2,17 +2,18 @@ package main
 
 import (
 	"errors"
-	"log"
+	"log/slog"
 	"os"
 	"strconv"
+	"tp-wikimedia/common/logging"
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/sum_q5/sum"
 )
 
 func loadConfig() (sum.SumConfig, error) {
 	id, err := strconv.Atoi(os.Getenv("REPLICA_ID"))
-	if err != nil {
-		return sum.SumConfig{}, errors.New("REPLICA_ID environment variable is required and must be a number")
+	if err != nil || id <= 0 {
+		return sum.SumConfig{}, errors.New("REPLICA_ID environment variable is required and must be a positive number")
 	}
 
 	momPort, err := strconv.Atoi(os.Getenv("RABBIT_PORT"))
@@ -87,24 +88,37 @@ func createMiddlewares(config sum.SumConfig) (middleware.Middleware, middleware.
 	return inputQueue, controlExchange, joinsExchange, nil
 }
 
-func main() {
+func run() int {
 	config, err := loadConfig()
 	if err != nil {
-		log.Fatalf("[SumQ5] Invalid configuration: %v", err)
+		slog.Error("While loading config", "err", err)
+		return 1
+	}
+
+	if err := logging.Init("sum_q5", config.Id); err != nil {
+		slog.Error("While initializing logs", "err", err)
+		return 1
 	}
 
 	inputQueue, controlExchange, joinsExchange, err := createMiddlewares(config)
 	if err != nil {
-		log.Fatalf("[SumQ5] Could not start: %v", err)
+		slog.Error("While creating middlewares", "err", err)
+		return 1
 	}
 
-	s := sum.NewSum(config, inputQueue, controlExchange, joinsExchange)
+	server := sum.NewSum(config, inputQueue, controlExchange, joinsExchange)
 
-	log.Println("[SumQ5] Service started.")
+	slog.Info("node started")
 
-	if err := s.Run(); err != nil {
-		log.Fatalf("[SumQ5] Stopped with error: %v", err)
+	if err := server.Run(); err != nil {
+		slog.Error("While running sum", "err", err)
+		return 1
 	}
 
-	log.Println("[SumQ5] Shutting down cleanly.")
+	slog.Info("node stopped")
+	return 0
+}
+
+func main() {
+	os.Exit(run())
 }

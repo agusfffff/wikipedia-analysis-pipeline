@@ -104,6 +104,7 @@ func (sum *Sum) handleMessage(msg middleware.Message, ack func(), nack func()) {
 		ack()
 		return
 	}
+	slog.Debug("batch received", "client", clientId, "eof", isEOF, "articles", len(items))
 
 	if isEOF {
 		err = sum.handleEndOfRecordMessage(clientId, expected)
@@ -126,6 +127,7 @@ func (sum *Sum) handleControlMessage(msg middleware.Message, ack func(), nack fu
 		ack()
 		return
 	}
+	slog.Debug("report received", "client", clientId, "origin", replicaId, "received", received, "eofs", eofs, "expected", expected)
 
 	err = sum.handleReport(clientId, replicaId, received, eofs, expected)
 	if err != nil {
@@ -140,7 +142,7 @@ func (sum *Sum) handleControlMessage(msg middleware.Message, ack func(), nack fu
 // the report tells the other replicas that the client was closed.
 // each CountWords replica sends its own EOF, so a replica may consume several of them (or none)
 func (sum *Sum) handleEndOfRecordMessage(clientId string, expected uint32) error {
-	slog.Info("Received EOF message", "client", clientId, "expected", expected)
+	slog.Info("EOF received", "client", clientId, "expected", expected)
 
 	sum.mu.Lock()
 	defer sum.mu.Unlock()
@@ -196,7 +198,8 @@ func (sum *Sum) handleReport(clientId string, replicaId int, received, eofs, exp
 		return nil
 	}
 
-	slog.Info("All batches processed, flushing", "client", clientId, "expected", totalExpected)
+	slog.Info("client flushed", "client", clientId, "received", p.received, "eofs", totalEOFs,
+		"expected", totalExpected, "sum", p.sum, "n", p.n)
 	if err := sum.sendToJoin(clientId, p); err != nil {
 		return err
 	}

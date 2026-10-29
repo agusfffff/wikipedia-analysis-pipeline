@@ -56,6 +56,7 @@ func (join *Join) handleMessage(msg middleware.Message, ack func(), nack func())
 		ack()
 		return
 	}
+	slog.Debug("partial received", "client", clientId, "origin", replicaId, "sum", sum, "n", n)
 
 	join.addPartial(clientId, replicaId, sum, n)
 
@@ -100,6 +101,8 @@ func (join *Join) sendToFilters(clientId string) error {
 	if p.n > 0 {
 		average = float64(p.sum) / float64(p.n)
 	}
+
+	slog.Info("client flushed", "client", clientId, "partials", len(p.replicas), "sum", p.sum, "n", p.n, "average", average)
 
 	message, err := inner.SerializeAverageBroadcast(clientId, average)
 	if err != nil {

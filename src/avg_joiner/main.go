@@ -3,11 +3,11 @@ package main
 import (
 	"errors"
 	"fmt"
-	"log"
 	"log/slog"
 	"os"
 	"strconv"
 	"tp-wikimedia/avg_joiner/join"
+	"tp-wikimedia/common/logging"
 	"tp-wikimedia/common/middleware"
 )
 
@@ -77,22 +77,27 @@ func run() int {
 		return 1
 	}
 
+	if err := logging.Init("avg_joiner", config.Id); err != nil {
+		slog.Error("While initializing logs", "err", err)
+		return 1
+	}
+
 	inputExchange, filtersExchange, err := createMiddlewares(config)
 	if err != nil {
-		slog.Error("While initializing join", "err", err)
+		slog.Error("While creating middlewares", "err", err)
 		return 1
 	}
 
 	server := join.NewJoin(config, inputExchange, filtersExchange)
 
-	log.Println("[AvgJoiner] Service started.")
+	slog.Info("node started")
 
 	if err := server.Run(); err != nil {
 		slog.Error("While running join", "err", err)
 		return 1
 	}
 
-	log.Println("[AvgJoiner] Shutting down cleanly.")
+	slog.Info("node stopped")
 	return 0
 }
 

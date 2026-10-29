@@ -306,6 +306,7 @@ services:
       - SUM_PREFIX=sum_q5
       - JOIN_AMOUNT=1
       - COUNT_WORDS_AMOUNT=1
+      - LOG_LEVEL=info
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -324,6 +325,7 @@ services:
       - PROMEDIO_EXCHANGE=promedio
       - SUM_AMOUNT=1
       - REPLICA_ID=1
+      - LOG_LEVEL=info
     depends_on:
       rabbitmq:
         condition: service_healthy
