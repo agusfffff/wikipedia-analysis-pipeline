@@ -214,11 +214,13 @@ func DeserializeAbstractBatch(message *middleware.Message) (string, []AbstractIt
 // Words Batch (Tokenizer -> Words exchange fanout -> Q3, Q4, Q5)
 
 // SerializeWordsBatch serializes tokenized articles in binary format.
-func SerializeWordsBatch(clientID string, items []TokenizedArticle, isEOF bool) (*middleware.Message, error) {
+// expected is only meaningful when isEOF: the number of data batches sent for the client.
+func SerializeWordsBatch(clientID string, items []TokenizedArticle, isEOF bool, expected uint32) (*middleware.Message, error) {
 	w := newBinaryWriter()
 	w.WriteByte(InnerMsgWordsBatch)
 	w.WriteString(clientID)
 	w.WriteBool(isEOF)
+	w.WriteUint32(expected)
 	w.WriteUint32(uint32(len(items)))
 
 	for _, item := range items {
@@ -232,14 +234,15 @@ func SerializeWordsBatch(clientID string, items []TokenizedArticle, isEOF bool) 
 }
 
 // DeserializeWordsBatch extracts tokenized articles from a binary middleware message.
-func DeserializeWordsBatch(message *middleware.Message) (string, []TokenizedArticle, bool, error) {
+func DeserializeWordsBatch(message *middleware.Message) (string, []TokenizedArticle, bool, uint32, error) {
 	r := newBinaryReader([]byte(message.Body))
 	if err := r.ExpectByte(InnerMsgWordsBatch); err != nil {
-		return "", nil, false, err
+		return "", nil, false, 0, err
 	}
 
 	clientID := r.ReadString()
 	isEOF := r.ReadBool()
+	expected := r.ReadUint32()
 	count := r.ReadUint32()
 
 	items := make([]TokenizedArticle, count)
@@ -252,9 +255,9 @@ func DeserializeWordsBatch(message *middleware.Message) (string, []TokenizedArti
 		}
 	}
 	if err := r.Err(); err != nil {
-		return "", nil, false, err
+		return "", nil, false, 0, err
 	}
-	return clientID, items, isEOF, nil
+	return clientID, items, isEOF, expected, nil
 }
 
 // Split Words Batch (SplitWords -> split_words exchange -> WordsShared)

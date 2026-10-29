@@ -248,6 +248,8 @@ services:
       - WORDS_EXCHANGE=Words
       - QUEUE_2020=2020
       - QUEUE_2021=2021
+      - COUNT_WORDS_PREFIX=count_words
+      - TOKENIZER_AMOUNT=1
       - REPLICA_ID=1
       - LOG_LEVEL=info
     depends_on:
