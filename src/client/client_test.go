@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/csv"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -378,3 +379,68 @@ func TestClient_SendDataset_InterleavedResultsAndACKs(t *testing.T) {
 		t.Errorf("Q5 result mismatch: %+v", q5)
 	}
 }
+
+func TestClient_GatewayDisconnectsWhileAwaitingResults(t *testing.T) {
+	gatewayListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Failed to start mock gateway: %v", err)
+	}
+	defer gatewayListener.Close()
+
+	_, portStr, _ := net.SplitHostPort(gatewayListener.Addr().String())
+	gwPort, _ := strconv.Atoi(portStr)
+
+	go func() {
+		conn, err := gatewayListener.Accept()
+		if err != nil {
+			return
+		}
+
+		// 1. Handshake
+		_, _ = external.ReadMsgType(conn)
+		_, _ = external.ReadClientHandshake(conn)
+		_ = external.WriteAck(conn)
+
+		// 2. Batches
+		for {
+			mType, _ := external.ReadMsgType(conn)
+			if mType == external.MsgArticleBatch {
+				_, _ = external.ReadArticleBatch(conn)
+				_ = external.WriteAck(conn)
+			} else if mType == external.MsgEndOfRecords {
+				_ = external.WriteAck(conn)
+				break
+			}
+		}
+
+		// Gateway abruptly closes connection WITHOUT sending MsgEndOfClient
+		_ = conn.Close()
+	}()
+
+	tempOutputDir := t.TempDir()
+	writer, err := NewResultWriter(tempOutputDir)
+	if err != nil {
+		t.Fatalf("Failed to create result writer: %v", err)
+	}
+	defer writer.Close()
+
+	csvReader := NewCSVReader(strings.NewReader(sampleCSVContent()))
+
+	cfg := Config{
+		GatewayHost: "127.0.0.1",
+		GatewayPort: gwPort,
+		ClientID:    "client-disconnect-results",
+		BatchSize:   2,
+		OutputDir:   tempOutputDir,
+	}
+
+	client := NewClient(cfg, csvReader, writer)
+	err = client.Run(context.Background())
+	if err == nil {
+		t.Fatal("Expected error when gateway disconnects before EndOfClient, got nil")
+	}
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("Expected io.ErrUnexpectedEOF error, got: %v", err)
+	}
+}
+

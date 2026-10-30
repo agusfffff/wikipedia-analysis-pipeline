@@ -28,6 +28,13 @@ func NewClient(cfg Config, reader DatasetReader, writer *ResultWriter) *Client {
 	}
 }
 
+// Run starts the full client lifecycle: discovering the assigned Gateway,
+// streaming the dataset batches with backpressure, and receiving and saving
+// all query results until completion.
+func (c *Client) Run(ctx context.Context) error {
+	return c.SendDataset(ctx)
+}
+
 // SendDataset connects to the Gateway (via Router discovery or direct fallback),
 // initiates a background reader loop for ACKs and query results, streams dataset batches,
 // and awaits completion of all queries (MsgEndOfClient) or context cancellation.
@@ -155,6 +162,8 @@ func (c *Client) streamDataset(ctx context.Context, conn net.Conn, ackCh <-chan 
 
 func (c *Client) receiveLoop(ctx context.Context, conn net.Conn, ackCh chan<- struct{}, errCh chan<- error) {
 	var loopErr error
+	var endOfClientReceived bool
+
 	defer func() {
 		errCh <- loopErr
 	}()
@@ -162,7 +171,13 @@ func (c *Client) receiveLoop(ctx context.Context, conn net.Conn, ackCh chan<- st
 	for {
 		msgType, err := external.ReadMsgType(conn)
 		if err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			if errors.Is(err, io.EOF) {
+				if !endOfClientReceived && c.writer != nil {
+					loopErr = fmt.Errorf("gateway disconnected before sending EndOfClient: %w", io.ErrUnexpectedEOF)
+				}
 				return
 			}
 			loopErr = fmt.Errorf("error reading message from gateway: %w", err)
@@ -269,6 +284,7 @@ func (c *Client) receiveLoop(ctx context.Context, conn net.Conn, ackCh chan<- st
 
 		case external.MsgEndOfClient:
 			log.Printf("[Client] All queries completed (MsgEndOfClient received)")
+			endOfClientReceived = true
 			if c.writer != nil {
 				c.writer.Flush()
 			}

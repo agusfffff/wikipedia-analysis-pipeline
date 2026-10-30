@@ -11,7 +11,7 @@ import (
 
 func main() {
 	cfg := loadConfig()
-	log.Printf("[Client] Starting ingestion. DataDir=%s, BatchSize=%d", cfg.DataDir, cfg.BatchSize)
+	log.Printf("[Client] Starting client service. DataDir=%s, OutputDir=%s, BatchSize=%d", cfg.DataDir, cfg.OutputDir, cfg.BatchSize)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -30,13 +30,13 @@ func main() {
 
 	client := NewClient(cfg, reader, writer)
 
-	if err := client.SendDataset(ctx); err != nil {
+	if err := client.Run(ctx); err != nil {
 		if errors.Is(err, context.Canceled) {
-			log.Println("[Client] Ingestion interrupted by termination signal. Exiting.")
+			log.Println("[Client] Client execution interrupted by termination signal. Exiting.")
 			return
 		}
-		log.Fatalf("[Client] Dataset streaming failed: %v", err)
+		log.Fatalf("[Client] Client execution failed: %v", err)
 	}
 
-	log.Println("[Client] Ingestion completed successfully.")
+	log.Printf("[Client] Client execution completed successfully. All results saved in %s", cfg.OutputDir)
 }
