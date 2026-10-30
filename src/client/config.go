@@ -31,9 +31,9 @@ func loadConfig() Config {
 		routerPort = 8000
 	}
 
-	gatewayPort, err := strconv.Atoi(getEnvOrDefault("GATEWAY_PORT", "8001"))
+	gatewayPort, err := strconv.Atoi(getEnvOrDefault("GATEWAY_PORT", "8000"))
 	if err != nil {
-		gatewayPort = 8001
+		gatewayPort = 8000
 	}
 
 	batchSize, err := strconv.Atoi(getEnvOrDefault("BATCH_SIZE", "500"))
@@ -42,7 +42,7 @@ func loadConfig() Config {
 	}
 
 	return Config{
-		RouterHost:  getEnvOrDefault("ROUTER_HOST", "router"),
+		RouterHost:  getEnvOrDefault("ROUTER_HOST", ""),
 		RouterPort:  routerPort,
 		GatewayHost: getEnvOrDefault("GATEWAY_HOST", getEnvOrDefault("GATEWAY_HOSTS", "gateway")),
 		GatewayPort: gatewayPort,
