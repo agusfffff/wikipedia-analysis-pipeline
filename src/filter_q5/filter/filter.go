@@ -23,7 +23,6 @@ type FilterConfig struct {
 	PromedioExchange string
 	CountWordsAmount int
 	FilterPrefix     string
-	SaveDir          string
 	ResultsExchange  string
 }
 
@@ -33,10 +32,10 @@ type AvgFilter struct {
 	promedioExchange middleware.Middleware
 	controlExchange  middleware.Middleware
 	resultsExchange  middleware.Middleware
-	inputQueue       middleware.Middleware
-	finishedClients  map[string]struct{}
+	queueFactory     QueueFactory
 	mu               sync.Mutex
 	clients          map[string]*client
+	clientsWg        sync.WaitGroup
 }
 
 type report struct {
@@ -45,44 +44,41 @@ type report struct {
 	expected uint32
 }
 
-// allReceived is set when the totals of the reports close: every batch of the client
-// was consumed by some replica, so it can be flushed once the average arrives
 type partial struct {
-	received    uint32
-	closed      bool
-	eofs        uint32
-	expected    uint32
-	reports     map[int]report
-	allReceived bool
+	received uint32
+	closed   bool
+	eofs     uint32
+	expected uint32
+	reports  map[int]report
 }
 
 type client struct {
-	mu      sync.Mutex
-	average float64
-	hasAvg  bool
-	drained bool
-	partial partial
+	inputqueue middleware.Middleware
+	mu         sync.Mutex
+	average    float64
+	hasAvg     bool
+	finished   bool
+	partial    partial
 }
 
-func NewFilter(config FilterConfig, inputQueue middleware.Middleware, promedioExchange middleware.Middleware, controlExchange middleware.Middleware, resultsExchange middleware.Middleware) *AvgFilter {
+type QueueFactory func(clientId string) (middleware.Middleware, error)
+
+func NewFilter(config FilterConfig, queueFactory QueueFactory, promedioExchange middleware.Middleware, controlExchange middleware.Middleware, resultsExchange middleware.Middleware) *AvgFilter {
 	return &AvgFilter{
 		id:               config.Id,
 		countWordsAmount: config.CountWordsAmount,
 		promedioExchange: promedioExchange,
 		controlExchange:  controlExchange,
 		resultsExchange:  resultsExchange,
-		inputQueue:       inputQueue,
-		finishedClients:  make(map[string]struct{}),
+		queueFactory:     queueFactory,
 		clients:          make(map[string]*client),
 	}
 }
 
 func (avgfilter *AvgFilter) Run() error {
 	defer avgfilter.closeAll()
-	shutdown.StopConsumingOnSignal(avgfilter.inputQueue)
 	shutdown.StopConsumingOnSignal(avgfilter.controlExchange)
 	shutdown.StopConsumingOnSignal(avgfilter.promedioExchange)
-
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -95,29 +91,32 @@ func (avgfilter *AvgFilter) Run() error {
 		}
 	}()
 
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		err := avgfilter.promedioExchange.StartConsuming(func(msg middleware.Message, ack, nack func()) {
-			avgfilter.handleAvgMessage(msg, ack, nack)
-		})
-		if err != nil {
-			slog.Error("While consuming control exchange", "err", err)
-		}
-	}()
-
-	err := avgfilter.inputQueue.StartConsuming(func(msg middleware.Message, ack, nack func()) {
-		avgfilter.handleMessage(msg, ack, nack)
+	err := avgfilter.promedioExchange.StartConsuming(func(msg middleware.Message, ack, nack func()) {
+		avgfilter.handleAvgMessage(msg, ack, nack)
 	})
 
+	avgfilter.stopClients()
 	if stopErr := avgfilter.controlExchange.StopConsuming(); stopErr != nil {
 		slog.Error("While stopping control consumer", "err", stopErr)
 	}
-	if stopErr := avgfilter.promedioExchange.StopConsuming(); stopErr != nil {
-		slog.Error("While stopping control consumer", "err", stopErr)
-	}
+
 	wg.Wait()
+	avgfilter.clientsWg.Wait()
 	return err
+}
+
+func (avgfilter *AvgFilter) stopClients() {
+	avgfilter.mu.Lock()
+	defer avgfilter.mu.Unlock()
+	for clientId, c := range avgfilter.clients {
+		c.mu.Lock()
+		if c.inputqueue != nil {
+			if err := c.inputqueue.StopConsuming(); err != nil {
+				slog.Error("While stopping queue 2021", "client", clientId, "err", err)
+			}
+		}
+		c.mu.Unlock()
+	}
 }
 
 func (avgfilter *AvgFilter) handleMessage(msg middleware.Message, ack func(), nack func()) {
@@ -166,38 +165,40 @@ func (avgfilter *AvgFilter) handleControlMessage(msg middleware.Message, ack fun
 func (avgfilter *AvgFilter) handleEndOfRecordMessage(clientId string, expected uint32) error {
 	slog.Info("EOF received", "client", clientId, "expected", expected)
 
-	avgfilter.mu.Lock()
-	defer avgfilter.mu.Unlock()
+	c := avgfilter.getClient(clientId)
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
-	if avgfilter.isFinished(clientId) {
+	if c.finished {
 		slog.Warn("EOF for an already finished client", "client", clientId)
 		return nil
 	}
 
-	p := avgfilter.getPartial(clientId)
-	next := *p
+	next := c.partial
 	next.closed = true
 	next.eofs++
 	next.expected += expected
 	if err := avgfilter.sendReport(clientId, &next); err != nil {
 		return fmt.Errorf("while sending report: %w", err)
 	}
-	*p = next
+	c.partial = next
 	return nil
 }
 
 // keeps the last count of each replica: When all the CountWords EOFs are consumed and
 // received == expected, every batch of the client was processed by some replica.
-// the client can only be flushed once the average also arrived
+// the queue of the client is only consumed once its average arrived, so at that point
+// every batch was already filtered and the client is finished
 func (avgfilter *AvgFilter) handleReport(clientId string, replicaId int, received, eofs, expected uint32) error {
-	avgfilter.mu.Lock()
-	defer avgfilter.mu.Unlock()
+	c := avgfilter.getClient(clientId)
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
-	if avgfilter.isFinished(clientId) {
+	if c.finished {
 		return nil
 	}
 
-	p := avgfilter.getPartial(clientId)
+	p := &c.partial
 	last, ok := p.reports[replicaId]
 	if !ok || received >= last.received && eofs >= last.eofs {
 		p.reports[replicaId] = report{received: received, eofs: eofs, expected: expected}
@@ -220,8 +221,8 @@ func (avgfilter *AvgFilter) handleReport(clientId string, replicaId int, receive
 		return nil
 	}
 
-	slog.Info("client fully received", "client", clientId, "received", p.received, "eofs", totalEOFs, "expected", totalExpected)
-	p.allReceived = true
+	slog.Info("client finished", "client", clientId, "received", p.received, "eofs", totalEOFs, "expected", totalExpected)
+	c.finish(clientId)
 	return nil
 }
 
@@ -260,28 +261,19 @@ func (avgfilter *AvgFilter) filterMessage(average float64, clientId string, item
 }
 
 func (avgfilter *AvgFilter) handleDataMessage(clientId string, items []inner.CountWordsPair) error {
-	avgfilter.mu.Lock()
+	c := avgfilter.getClient(clientId)
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
-	if avgfilter.isFinished(clientId) {
-		avgfilter.mu.Unlock()
+	if c.finished {
 		slog.Warn("Data for an already finished client", "client", clientId)
 		return nil
 	}
-	c := avgfilter.getClient(clientId)
-	avgfilter.mu.Unlock()
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	next := c.partial
 
-	if c.hasAvg {
-		if _, err := avgfilter.filterMessage(c.average, clientId, items); err != nil {
-			return err
-		}
-	} else {
-
+	if _, err := avgfilter.filterMessage(c.average, clientId, items); err != nil {
+		return err
 	}
-
 	next.received++
 
 	if next.closed {
@@ -294,25 +286,39 @@ func (avgfilter *AvgFilter) handleDataMessage(clientId string, items []inner.Cou
 	return nil
 }
 
-// must be called with mu held
-func (avgfilter *AvgFilter) isFinished(clientId string) bool {
-	_, ok := avgfilter.finishedClients[clientId]
-	return ok
-}
+func (c *client) finish(clientId string) {
+	c.finished = true
+	c.partial = partial{}
+	if c.inputqueue != nil {
+		if err := c.inputqueue.StopConsuming(); err != nil {
+			slog.Error("While stopping queue 2021", "client", clientId, "err", err)
+		}
+		if err := c.inputqueue.Delete(); err != nil {
+			slog.Error("While deleting queue 2021", "client", clientId, "err", err)
+		}
 
-// must be called with mu held
-func (avgfilter *AvgFilter) getPartial(clientId string) *partial {
-	c := avgfilter.getClient(clientId)
-	return &c.partial
+		if err := c.inputqueue.Close(); err != nil {
+			slog.Error("While closing queue 2021", "client", clientId, "err", err)
+		}
+		c.inputqueue = nil
+	}
 }
 
 func (avgfilter *AvgFilter) closeAll() {
-	middlewares := []middleware.Middleware{avgfilter.inputQueue, avgfilter.controlExchange, avgfilter.promedioExchange, avgfilter.resultsExchange}
-
+	middlewares := []middleware.Middleware{avgfilter.controlExchange, avgfilter.promedioExchange, avgfilter.resultsExchange}
+	avgfilter.mu.Lock()
+	for _, c := range avgfilter.clients {
+		c.mu.Lock()
+		if c.inputqueue != nil {
+			middlewares = append(middlewares, c.inputqueue)
+		}
+		c.mu.Unlock()
+	}
+	avgfilter.mu.Unlock()
 	for _, m := range middlewares {
 		err := m.Close()
 		if err != nil {
-			slog.Error("Closing sum middleware", "err", err)
+			slog.Error("Closing filter middleware", "err", err)
 		}
 	}
 }
@@ -323,24 +329,47 @@ func (avgfilter *AvgFilter) handleAvgMessage(msg middleware.Message, ack func(),
 		ack()
 		return
 	}
-	avgfilter.mu.Lock()
-	if avgfilter.isFinished(clientId) {
-		avgfilter.mu.Unlock()
+	c := avgfilter.getClient(clientId)
+	c.mu.Lock()
+	if c.finished || c.hasAvg {
+		c.mu.Unlock()
 		ack()
 		return
 	}
 
-	c := avgfilter.getClient(clientId)
-	avgfilter.mu.Unlock()
-
-	c.mu.Lock()
+	queue, err := avgfilter.queueFactory(clientId)
+	if err != nil {
+		c.mu.Unlock()
+		slog.Error("While creating queue 2021", "client", clientId, "err", err)
+		nack()
+		return
+	}
+	c.inputqueue = queue
 	c.average = average
 	c.hasAvg = true
 	c.mu.Unlock()
+
+	avgfilter.clientsWg.Add(1)
+	go func() {
+		defer avgfilter.clientsWg.Done()
+		err := queue.StartConsuming(func(msg middleware.Message, ack, nack func()) {
+			avgfilter.handleMessage(msg, ack, nack)
+		})
+
+		c.mu.Lock()
+		finished := c.finished
+		c.mu.Unlock()
+		if err != nil && !finished {
+			slog.Error("While consuming queue 2021", "client", clientId, "err", err)
+		}
+	}()
+
 	ack()
 }
 
 func (avgfilter *AvgFilter) getClient(clientId string) *client {
+	avgfilter.mu.Lock()
+	defer avgfilter.mu.Unlock()
 	c, ok := avgfilter.clients[clientId]
 	if !ok {
 		c = &client{partial: partial{reports: make(map[int]report)}}

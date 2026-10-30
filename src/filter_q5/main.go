@@ -46,11 +46,6 @@ func loadConfig() (filter.FilterConfig, error) {
 		return filter.FilterConfig{}, errors.New("RESULTS_EXCHANGE environment variable is required")
 	}
 
-	saveDir := os.Getenv("SAVE_DIR")
-	if saveDir == "" {
-		return filter.FilterConfig{}, errors.New("SAVE_DIR environment variable is required")
-	}
-
 	countWordsAmount, err := strconv.Atoi(os.Getenv("COUNT_WORDS_AMOUNT"))
 	if err != nil || countWordsAmount <= 0 {
 		return filter.FilterConfig{}, errors.New("COUNT_WORDS_AMOUNT environment variable is required and must be a positive number")
@@ -64,42 +59,33 @@ func loadConfig() (filter.FilterConfig, error) {
 		PromedioExchange: promedioExchange,
 		FilterPrefix:     filterPrefix,
 		ResultsExchange:  resultsExchange,
-		SaveDir:          saveDir,
 		CountWordsAmount: countWordsAmount,
 	}, nil
 }
 
-func createMiddlewares(config filter.FilterConfig) (middleware.Middleware, middleware.Middleware, middleware.Middleware, middleware.Middleware, error) {
+func createMiddlewares(config filter.FilterConfig) (middleware.Middleware, middleware.Middleware, middleware.Middleware, error) {
 	connSettings := middleware.ConnSettings{Hostname: config.MomHost, Port: config.MomPort}
-
-	inputQueue, err := middleware.CreateQueueMiddleware(config.Queue2021, connSettings)
-	if err != nil {
-		return nil, nil, nil, nil, err
-	}
 
 	promedioExchange, err := middleware.CreateFanoutExchangeMiddleware(config.PromedioExchange, connSettings)
 	if err != nil {
-		inputQueue.Close()
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	controlKeys := []string{filter.ControlEOFKey, strconv.Itoa(config.Id)}
 	controlExchange, err := middleware.CreateExchangeMiddleware(config.FilterPrefix+"_control", controlKeys, connSettings)
 	if err != nil {
-		inputQueue.Close()
 		promedioExchange.Close()
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	resultsExchange, err := middleware.CreateExchangeMiddleware(config.ResultsExchange, nil, connSettings)
 	if err != nil {
-		inputQueue.Close()
 		promedioExchange.Close()
 		controlExchange.Close()
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, err
 	}
 
-	return inputQueue, promedioExchange, controlExchange, resultsExchange, nil
+	return promedioExchange, controlExchange, resultsExchange, nil
 }
 
 func run() int {
@@ -114,13 +100,18 @@ func run() int {
 		return 1
 	}
 
-	inputQueue, promedioExchange, controlExchange, resultsExchange, err := createMiddlewares(config)
+	promedioExchange, controlExchange, resultsExchange, err := createMiddlewares(config)
 	if err != nil {
 		slog.Error("While creating middlewares", "err", err)
 		return 1
 	}
 
-	server := filter.NewFilter(config, inputQueue, promedioExchange, controlExchange, resultsExchange)
+	connSettings := middleware.ConnSettings{Hostname: config.MomHost, Port: config.MomPort}
+	createQueue2021 := func(clientId string) (middleware.Middleware, error) {
+		return middleware.CreateQueueMiddleware(config.Queue2021+"_"+clientId, connSettings)
+	}
+
+	server := filter.NewFilter(config, createQueue2021, promedioExchange, controlExchange, resultsExchange)
 
 	slog.Info("node started")
 

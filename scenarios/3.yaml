@@ -386,7 +386,6 @@ services:
       - PROMEDIO_EXCHANGE=promedio
       - RESULTS_EXCHANGE=results
       - FILTER_PREFIX=filter_q5
-      - SAVE_DIR=/tmp/filter_q5
       - COUNT_WORDS_AMOUNT=1
       - REPLICA_ID=1
       - LOG_LEVEL=info
