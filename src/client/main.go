@@ -22,7 +22,13 @@ func main() {
 	}
 	defer reader.Close()
 
-	client := NewClient(cfg, reader)
+	writer, err := NewResultWriter(cfg.OutputDir)
+	if err != nil {
+		log.Fatalf("[Client] Failed to initialize result writer for %s: %v", cfg.OutputDir, err)
+	}
+	defer writer.Close()
+
+	client := NewClient(cfg, reader, writer)
 
 	if err := client.SendDataset(ctx); err != nil {
 		if errors.Is(err, context.Canceled) {
