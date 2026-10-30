@@ -35,13 +35,14 @@ type report struct {
 // the sum of the reports of every replica closes (EOFs of every tokenizer consumed and
 // sum of expected from tokenizers == sum of received by every countwords)
 type partial struct {
-	sent2020 uint32
-	sent2021 uint32
-	received uint32
-	closed   bool
-	eofs     uint32
-	expected uint32
-	reports  map[int]report
+	queue2021 middleware.Middleware
+	sent2020  uint32
+	sent2021  uint32
+	received  uint32
+	closed    bool
+	eofs      uint32
+	expected  uint32
+	reports   map[int]report
 }
 
 type CountWords struct {
@@ -50,22 +51,24 @@ type CountWords struct {
 	inputExchange   middleware.Middleware
 	controlExchange middleware.Middleware
 	queue2020       middleware.Middleware
-	queue2021       middleware.Middleware
 	mu              sync.Mutex
 	clientPartials  map[string]*partial
 	finishedClients map[string]struct{}
+	createQueue2021 QueueFactory
 }
 
-func NewCountWords(config CountWordsConfig, inputExchange, controlExchange, queue2020, queue2021 middleware.Middleware) *CountWords {
+type QueueFactory func(clientId string) (middleware.Middleware, error)
+
+func NewCountWords(config CountWordsConfig, createQueue2021 QueueFactory, inputExchange, controlExchange, queue2020 middleware.Middleware) *CountWords {
 	return &CountWords{
 		id:              config.Id,
 		tokenizerAmount: config.TokenizerAmount,
 		inputExchange:   inputExchange,
 		controlExchange: controlExchange,
 		queue2020:       queue2020,
-		queue2021:       queue2021,
 		clientPartials:  make(map[string]*partial),
 		finishedClients: make(map[string]struct{}),
+		createQueue2021: createQueue2021,
 	}
 }
 
@@ -150,7 +153,10 @@ func (countwords *CountWords) handleEndOfRecordMessage(clientId string, expected
 		return nil
 	}
 
-	p := countwords.getPartial(clientId)
+	p, err := countwords.getPartial(clientId)
+	if err != nil {
+		return err
+	}
 	next := *p
 	next.closed = true
 	next.eofs++
@@ -173,7 +179,11 @@ func (countwords *CountWords) handleReport(clientId string, replicaId int, recei
 		return nil
 	}
 
-	p := countwords.getPartial(clientId)
+	p, err := countwords.getPartial(clientId)
+	if err != nil {
+		return err
+	}
+
 	last, ok := p.reports[replicaId]
 	if !ok || received >= last.received && eofs >= last.eofs {
 		p.reports[replicaId] = report{received: received, eofs: eofs, expected: expected}
@@ -201,6 +211,10 @@ func (countwords *CountWords) handleReport(clientId string, replicaId int, recei
 	if err := countwords.sendEOFs(clientId, p); err != nil {
 		return err
 	}
+	if err := p.queue2021.Close(); err != nil {
+		slog.Error("While closing 2021 queue", "client", clientId, "err", err)
+	}
+
 	delete(countwords.clientPartials, clientId)
 	countwords.finishedClients[clientId] = struct{}{}
 	return nil
@@ -230,7 +244,7 @@ func (countwords *CountWords) sendEOFs(clientId string, p *partial) error {
 	if err != nil {
 		return err
 	}
-	return countwords.queue2021.Send(*msg)
+	return p.queue2021.Send(*msg)
 }
 
 func (countwords *CountWords) handleDataMessage(clientId string, items []inner.TokenizedArticle) error {
@@ -242,7 +256,10 @@ func (countwords *CountWords) handleDataMessage(clientId string, items []inner.T
 		return nil
 	}
 
-	p := countwords.getPartial(clientId)
+	p, err := countwords.getPartial(clientId)
+	if err != nil {
+		return err
+	}
 	next := *p
 
 	var sum2020 uint64
@@ -281,7 +298,7 @@ func (countwords *CountWords) handleDataMessage(clientId string, items []inner.T
 		if err != nil {
 			return err
 		}
-		if err := countwords.queue2021.Send(*msg); err != nil {
+		if err := p.queue2021.Send(*msg); err != nil {
 			return err
 		}
 		next.sent2021++
@@ -306,17 +323,24 @@ func (countwords *CountWords) isFinished(clientId string) bool {
 }
 
 // must be called with mu held
-func (countwords *CountWords) getPartial(clientId string) *partial {
+func (countwords *CountWords) getPartial(clientId string) (*partial, error) {
 	p, ok := countwords.clientPartials[clientId]
 	if !ok {
-		p = &partial{reports: make(map[int]report)}
+		queue, err := countwords.createQueue2021(clientId)
+		if err != nil {
+			return nil, err
+		}
+		p = &partial{queue2021: queue, reports: make(map[int]report)}
 		countwords.clientPartials[clientId] = p
 	}
-	return p
+	return p, nil
 }
 
 func (countwords *CountWords) closeAll() {
-	middlewares := []middleware.Middleware{countwords.inputExchange, countwords.controlExchange, countwords.queue2020, countwords.queue2021}
+	middlewares := []middleware.Middleware{countwords.inputExchange, countwords.controlExchange, countwords.queue2020}
+	for _, c := range countwords.clientPartials {
+		middlewares = append(middlewares, c.queue2021)
+	}
 
 	for _, m := range middlewares {
 		err := m.Close()

@@ -30,14 +30,17 @@ func wordsEOF(t *testing.T, clientId string, expected uint32) middleware.Message
 	return *msg
 }
 
-func createCountWords(t *testing.T, id int, tokenizerAmount int, queue2020, queue2021 *middlewaretest.FakeMiddleware) (*CountWords, *middlewaretest.FakeMiddleware, *middlewaretest.FakeMiddleware) {
+func createCountWords(t *testing.T, id int, tokenizerAmount int, queue2020 *middlewaretest.FakeMiddleware, queues2021 *middlewaretest.FakeQueues) (*CountWords, *middlewaretest.FakeMiddleware, *middlewaretest.FakeMiddleware) {
 	t.Helper()
+	createQueue := func(clientId string) (middleware.Middleware, error) {
+		return queues2021.Get(clientId), nil
+	}
 	input := middlewaretest.New()
 	control := middlewaretest.New()
 	countWords := NewCountWords(CountWordsConfig{
 		Id:              id,
 		TokenizerAmount: tokenizerAmount,
-	}, input, control, queue2020, queue2021)
+	}, createQueue, input, control, queue2020)
 	return countWords, input, control
 }
 
@@ -75,10 +78,10 @@ func eofs2021(t *testing.T, sent []middlewaretest.Sent) map[int]uint32 {
 
 func Test2CountWordsSendEOFWhenOneRecvIt(t *testing.T) {
 	queue2020 := middlewaretest.New()
-	queue2021 := middlewaretest.New()
+	queues2021 := middlewaretest.NewQueues()
 
-	countWords, input, control := createCountWords(t, 1, 1, queue2020, queue2021)
-	countWords2, input2, control2 := createCountWords(t, 2, 1, queue2020, queue2021)
+	countWords, input, control := createCountWords(t, 1, 1, queue2020, queues2021)
+	countWords2, input2, control2 := createCountWords(t, 2, 1, queue2020, queues2021)
 	control.Subscribe(control)
 	control.Subscribe(control2)
 	control2.Subscribe(control)
@@ -107,7 +110,7 @@ func Test2CountWordsSendEOFWhenOneRecvIt(t *testing.T) {
 
 	// 2 batches + EOF per replica in 2020, 1 batch + EOF per replica in 2021
 	sent2020 := middlewaretest.WaitForSent(t, queue2020, 4)
-	sent2021 := middlewaretest.WaitForSent(t, queue2021, 3)
+	sent2021 := middlewaretest.WaitForSent(t, queues2021.Get("c1"), 3)
 
 	got2020 := eofs2020(t, sent2020)
 	if len(got2020) != 2 || got2020[1] != 1 || got2020[2] != 1 {
@@ -122,10 +125,10 @@ func Test2CountWordsSendEOFWhenOneRecvIt(t *testing.T) {
 
 func TestCountWordsWaitsAfterEOF(t *testing.T) {
 	queue2020 := middlewaretest.New()
-	queue2021 := middlewaretest.New()
+	queues2021 := middlewaretest.NewQueues()
 
-	countWords, input, control := createCountWords(t, 1, 1, queue2020, queue2021)
-	countWords2, input2, control2 := createCountWords(t, 2, 1, queue2020, queue2021)
+	countWords, input, control := createCountWords(t, 1, 1, queue2020, queues2021)
+	countWords2, input2, control2 := createCountWords(t, 2, 1, queue2020, queues2021)
 	control.Subscribe(control)
 	control.Subscribe(control2)
 	control2.Subscribe(control)
@@ -165,8 +168,8 @@ func TestCountWordsWaitsAfterEOF(t *testing.T) {
 
 func TestCountWordsRequeueEOFCountedOnce(t *testing.T) {
 	queue2020 := middlewaretest.New()
-	queue2021 := middlewaretest.New()
-	countWords, input, control := createCountWords(t, 1, 1, queue2020, queue2021)
+	queues2021 := middlewaretest.NewQueues()
+	countWords, input, control := createCountWords(t, 1, 1, queue2020, queues2021)
 	control.Subscribe(control)
 	control.FailSends(1)
 
