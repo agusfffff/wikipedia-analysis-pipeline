@@ -13,6 +13,7 @@ type Config struct {
 	GatewayPort int
 	ClientID    string
 	DataDir     string
+	OutputDir   string
 	BatchSize   int
 }
 
@@ -47,6 +48,7 @@ func loadConfig() Config {
 		GatewayPort: gatewayPort,
 		ClientID:    getEnvOrDefault("CLIENT_ID", ""),
 		DataDir:     getEnvOrDefault("DATA_DIR", "/data"),
+		OutputDir:   getEnvOrDefault("OUTPUT_DIR", "/output"),
 		BatchSize:   batchSize,
 	}
 }
