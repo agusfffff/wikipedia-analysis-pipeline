@@ -145,6 +145,14 @@ func (q *queueMiddleware) SendWithKey(msg Message, _ string) error {
 	return q.Send(msg)
 }
 
+// Delete removes the queue from the broker, with the messages it still has
+func (q *queueMiddleware) Delete() error {
+	if _, err := q.channel.QueueDelete(q.queue, false, false, false); err != nil {
+		return classifyError(err)
+	}
+	return nil
+}
+
 // CreateExchangeMiddleware creates a direct exchange middleware.
 func CreateExchangeMiddleware(exchange string, keys []string, connectionSettings ConnSettings) (Middleware, error) {
 	conn, ch, err := dialAndConnectCh(connectionSettings.Hostname, connectionSettings.Port)
@@ -177,6 +185,14 @@ type exchangeMiddleware struct {
 	keys     []string
 	id       string
 	mut      sync.Mutex
+}
+
+func (e *exchangeMiddleware) Delete() error {
+	name := e.exchange + "." + strings.Join(e.keys, ".")
+	if _, err := e.channel.QueueDelete(name, false, false, false); err != nil {
+		return classifyError(err)
+	}
+	return nil
 }
 
 func (e *exchangeMiddleware) Close() error {
@@ -327,6 +343,11 @@ type fanoutExchangeMiddleware struct {
 	exchange string
 	id       string
 	mut      sync.Mutex
+}
+
+func (f *fanoutExchangeMiddleware) Delete() error {
+	// The queue of a fanout subscriber is exclusive and auto-delete
+	return nil
 }
 
 func (f *fanoutExchangeMiddleware) Close() error {

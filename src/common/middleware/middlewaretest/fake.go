@@ -14,6 +14,20 @@ type FakeMiddleware struct {
 	stop        sync.Once
 	subscribers []*FakeMiddleware
 	failSends   int
+	deleted     bool
+}
+
+func (f *FakeMiddleware) Delete() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deleted = true
+	return nil
+}
+
+func (f *FakeMiddleware) IsDeleted() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.deleted
 }
 
 type Sent struct {
