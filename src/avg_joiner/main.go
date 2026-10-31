@@ -61,7 +61,7 @@ func createMiddlewares(config join.JoinConfig) (middleware.Middleware, middlewar
 		return nil, nil, err
 	}
 
-	filtersExchange, err := middleware.CreateFanoutExchangeMiddleware(config.PromedioExchange, connSettings)
+	filtersExchange, err := middleware.CreateFanoutExchangeMiddleware(config.PromedioExchange, "", connSettings)
 	if err != nil {
 		inputExchange.Close()
 		return nil, nil, err

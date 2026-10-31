@@ -31,6 +31,11 @@ func loadConfig() (count_words.CountWordsConfig, error) {
 		return count_words.CountWordsConfig{}, errors.New("WORDS_EXCHANGE environment variable is required")
 	}
 
+	wordsQueue := os.Getenv("WORDS_QUEUE")
+	if wordsQueue == "" {
+		return count_words.CountWordsConfig{}, errors.New("WORDS_QUEUE environment variable is required")
+	}
+
 	queue2020 := os.Getenv("QUEUE_2020")
 	if queue2020 == "" {
 		return count_words.CountWordsConfig{}, errors.New("QUEUE_2020 environment variable is required")
@@ -56,6 +61,7 @@ func loadConfig() (count_words.CountWordsConfig, error) {
 		MomHost:          momHost,
 		MomPort:          momPort,
 		WordsExchange:    wordsExchange,
+		WordsQueue:       wordsQueue,
 		Queue2020:        queue2020,
 		Queue2021:        queue2021,
 		CountWordsPrefix: countWordsPrefix,
@@ -66,7 +72,7 @@ func loadConfig() (count_words.CountWordsConfig, error) {
 func createMiddlewares(config count_words.CountWordsConfig) (middleware.Middleware, middleware.Middleware, middleware.Middleware, error) {
 	connSettings := middleware.ConnSettings{Hostname: config.MomHost, Port: config.MomPort}
 
-	inputExchange, err := middleware.CreateFanoutExchangeMiddleware(config.WordsExchange, connSettings)
+	inputExchange, err := middleware.CreateFanoutExchangeMiddleware(config.WordsExchange, config.WordsQueue, connSettings)
 	if err != nil {
 		return nil, nil, nil, err
 	}

@@ -66,7 +66,7 @@ func loadConfig() (filter.FilterConfig, error) {
 func createMiddlewares(config filter.FilterConfig) (middleware.Middleware, middleware.Middleware, middleware.Middleware, error) {
 	connSettings := middleware.ConnSettings{Hostname: config.MomHost, Port: config.MomPort}
 
-	promedioExchange, err := middleware.CreateFanoutExchangeMiddleware(config.PromedioExchange, connSettings)
+	promedioExchange, err := middleware.CreateFanoutExchangeMiddleware(config.PromedioExchange, "", connSettings)
 	if err != nil {
 		return nil, nil, nil, err
 	}

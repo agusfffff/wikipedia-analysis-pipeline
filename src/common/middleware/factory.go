@@ -313,7 +313,10 @@ func (e *exchangeMiddleware) StopConsuming() error {
 }
 
 // CreateFanoutExchangeMiddleware creates a fanout exchange middleware (broadcast to all subscribers).
-func CreateFanoutExchangeMiddleware(exchange string, connectionSettings ConnSettings) (Middleware, error) {
+// With an empty queueName each subscriber gets its own copy of every message. With a queueName every
+// replica of a stage passes the same one, so the stage gets one copy and its replicas share it.
+// Producers pass an empty queueName.
+func CreateFanoutExchangeMiddleware(exchange string, queueName string, connectionSettings ConnSettings) (Middleware, error) {
 	conn, ch, err := dialAndConnectCh(connectionSettings.Hostname, connectionSettings.Port)
 	if err != nil {
 		return nil, err
@@ -334,19 +337,46 @@ func CreateFanoutExchangeMiddleware(exchange string, connectionSettings ConnSett
 		return nil, ErrCreateMiddlewareDeclare
 	}
 
-	return &fanoutExchangeMiddleware{conn: conn, channel: ch, exchange: exchange}, nil
+	if queueName != "" {
+		// declared and bound here, so the queue keeps the messages published before StartConsuming
+		_, err = ch.QueueDeclare(
+			queueName,
+			false,
+			false,
+			false,
+			false,
+			nil,
+		)
+		if err == nil {
+			err = ch.QueueBind(queueName, "", exchange, false, nil)
+		}
+		if err != nil {
+			_ = ch.Close()
+			_ = conn.Close()
+			return nil, ErrCreateMiddlewareDeclare
+		}
+	}
+
+	return &fanoutExchangeMiddleware{conn: conn, channel: ch, exchange: exchange, queue: queueName}, nil
 }
 
 type fanoutExchangeMiddleware struct {
 	conn     *amqp.Connection
 	channel  *amqp.Channel
 	exchange string
+	queue    string
 	id       string
 	mut      sync.Mutex
 }
 
 func (f *fanoutExchangeMiddleware) Delete() error {
-	// The queue of a fanout subscriber is exclusive and auto-delete
+	// The queue of a fanout subscriber without a name is exclusive and auto-delete
+	if f.queue == "" {
+		return nil
+	}
+	if _, err := f.channel.QueueDelete(f.queue, false, false, false); err != nil {
+		return classifyError(err)
+	}
 	return nil
 }
 
@@ -390,36 +420,40 @@ func (f *fanoutExchangeMiddleware) StartConsuming(callbackFunc func(msg Message,
 		return classifyError(err)
 	}
 
-	// Exclusive, auto-delete queue for fanout subscriber
-	q, err := f.channel.QueueDeclare(
-		"",
-		false,
-		true,
-		true,
-		false,
-		nil,
-	)
-	if err != nil {
-		f.mut.Unlock()
-		return classifyError(err)
+	queueName := f.queue
+	if queueName == "" {
+		// Exclusive, auto-delete queue for fanout subscriber
+		q, err := f.channel.QueueDeclare(
+			"",
+			false,
+			true,
+			true,
+			false,
+			nil,
+		)
+		if err != nil {
+			f.mut.Unlock()
+			return classifyError(err)
+		}
+
+		err = f.channel.QueueBind(
+			q.Name,
+			"",
+			f.exchange,
+			false,
+			nil,
+		)
+		if err != nil {
+			f.mut.Unlock()
+			return classifyError(err)
+		}
+		queueName = q.Name
 	}
 
-	err = f.channel.QueueBind(
-		q.Name,
-		"",
-		f.exchange,
-		false,
-		nil,
-	)
-	if err != nil {
-		f.mut.Unlock()
-		return classifyError(err)
-	}
-
-	consumerTag := consumerName + q.Name
+	consumerTag := consumerName + queueName
 
 	msgCh, err := f.channel.Consume(
-		q.Name,
+		queueName,
 		consumerTag,
 		false,
 		false,

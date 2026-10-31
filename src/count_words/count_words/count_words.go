@@ -18,6 +18,7 @@ type CountWordsConfig struct {
 	MomHost          string
 	MomPort          int
 	WordsExchange    string
+	WordsQueue       string
 	Queue2020        string
 	Queue2021        string
 	CountWordsPrefix string
