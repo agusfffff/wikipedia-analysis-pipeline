@@ -11,14 +11,85 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/parquet-go/parquet-go"
 	"tp-wikimedia/common/model"
 )
 
 // DatasetReader is the general interface for reading batches of raw articles from datasets.
-// This interface allows future integration of other formats without modifying client logic.
+// This interface allows seamless integration of different formats (CSV, Parquet) without modifying client logic.
 type DatasetReader interface {
 	ReadBatch(batchSize int) ([]model.RawArticle, error)
 	Close() error
+}
+
+// ParquetReader reads raw articles from a Parquet source using parquet-go.
+type ParquetReader struct {
+	file   *os.File
+	reader *parquet.GenericReader[model.RawArticle]
+}
+
+// NewParquetReader creates a ParquetReader from an io.ReaderAt and size.
+func NewParquetReader(r io.ReaderAt, size int64) (*ParquetReader, error) {
+	pfile, err := parquet.OpenFile(r, size)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open parquet file view: %w", err)
+	}
+	gr := parquet.NewGenericReader[model.RawArticle](pfile)
+	return &ParquetReader{reader: gr}, nil
+}
+
+// NewParquetFileReader creates a ParquetReader for a specific file on disk.
+func NewParquetFileReader(filePath string) (*ParquetReader, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open parquet dataset file %s: %w", filePath, err)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("failed to stat parquet dataset file %s: %w", filePath, err)
+	}
+
+	pfile, err := parquet.OpenFile(f, info.Size())
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("failed to open parquet file view for %s: %w", filePath, err)
+	}
+
+	gr := parquet.NewGenericReader[model.RawArticle](pfile)
+	return &ParquetReader{
+		file:   f,
+		reader: gr,
+	}, nil
+}
+
+// ReadBatch reads up to batchSize raw articles from the Parquet source.
+func (r *ParquetReader) ReadBatch(batchSize int) ([]model.RawArticle, error) {
+	batch := make([]model.RawArticle, batchSize)
+	n, err := r.reader.Read(batch)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("error reading parquet batch: %w", err)
+	}
+	if n == 0 && errors.Is(err, io.EOF) {
+		return nil, io.EOF
+	}
+	return batch[:n], nil
+}
+
+// Close closes the underlying Parquet file and reader.
+func (r *ParquetReader) Close() error {
+	var firstErr error
+	if r.reader != nil {
+		if err := r.reader.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if r.file != nil {
+		if err := r.file.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 // CSVReader reads raw articles from a CSV source.
@@ -49,7 +120,7 @@ func NewCSVFileReader(filePath string) (*CSVReader, error) {
 	return r, nil
 }
 
-// NewDatasetReader opens a dataset by path.
+// NewDatasetReader opens a dataset by path (supporting directories, .parquet, or .csv).
 func NewDatasetReader(path string) (DatasetReader, error) {
 	info, err := os.Stat(path)
 	if err != nil {
@@ -61,19 +132,29 @@ func NewDatasetReader(path string) (DatasetReader, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to read dataset directory %s: %w", path, err)
 		}
+		// First check for parquet files (.parquet)
+		for _, entry := range entries {
+			if !entry.IsDir() && strings.HasSuffix(strings.ToLower(entry.Name()), ".parquet") {
+				return NewParquetFileReader(filepath.Join(path, entry.Name()))
+			}
+		}
+		// Fallback check for csv files (.csv)
 		for _, entry := range entries {
 			if !entry.IsDir() && strings.HasSuffix(strings.ToLower(entry.Name()), ".csv") {
 				return NewCSVFileReader(filepath.Join(path, entry.Name()))
 			}
 		}
-		return nil, fmt.Errorf("no supported dataset files (.csv) found in %s", path)
+		return nil, fmt.Errorf("no supported dataset files (.parquet or .csv) found in %s", path)
 	}
 
 	ext := strings.ToLower(filepath.Ext(path))
+	if ext == ".parquet" {
+		return NewParquetFileReader(path)
+	}
 	if ext == ".csv" {
 		return NewCSVFileReader(path)
 	}
-	return nil, fmt.Errorf("unsupported dataset format %q (supported: .csv)", ext)
+	return nil, fmt.Errorf("unsupported dataset format %q (supported: .parquet, .csv)", ext)
 }
 
 // Close closes the underlying dataset file if applicable.
