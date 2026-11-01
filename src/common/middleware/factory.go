@@ -446,6 +446,73 @@ func (f *fanoutExchangeMiddleware) StopConsuming() error {
 	return nil
 }
 
+// CreateTopicExchangeMiddleware creates a topic exchange middleware for publishing.
+// Messages are routed by routing key; consuming is not supported.
+func CreateTopicExchangeMiddleware(exchange string, connectionSettings ConnSettings) (Middleware, error) {
+	conn, ch, err := dialAndConnectCh(connectionSettings.Hostname, connectionSettings.Port)
+	if err != nil {
+		return nil, err
+	}
+
+	err = ch.ExchangeDeclare(
+		exchange,
+		"topic",
+		false,
+		false,
+		false,
+		false,
+		nil,
+	)
+	if err != nil {
+		_ = ch.Close()
+		_ = conn.Close()
+		return nil, ErrCreateMiddlewareDeclare
+	}
+
+	return &topicExchangeMiddleware{conn: conn, channel: ch, exchange: exchange}, nil
+}
+
+type topicExchangeMiddleware struct {
+	conn     *amqp.Connection
+	channel  *amqp.Channel
+	exchange string
+}
+
+func (t *topicExchangeMiddleware) Close() error {
+	return closeChAndConn(t.channel, t.conn)
+}
+
+func (t *topicExchangeMiddleware) Send(msg Message) error {
+	return t.SendWithKey(msg, "")
+}
+
+func (t *topicExchangeMiddleware) SendWithKey(msg Message, routingKey string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), publishTimeout)
+	defer cancel()
+
+	err := t.channel.PublishWithContext(ctx,
+		t.exchange,
+		routingKey,
+		false,
+		false,
+		amqp.Publishing{
+			ContentType: "text/plain",
+			Body:        []byte(msg.Body),
+		})
+	if err != nil {
+		return classifyError(err)
+	}
+	return nil
+}
+
+func (t *topicExchangeMiddleware) StartConsuming(_ func(msg Message, ack func(), nack func())) error {
+	return ErrMessageMiddlewareMessage
+}
+
+func (t *topicExchangeMiddleware) StopConsuming() error {
+	return nil
+}
+
 func consumeLoop(ch *amqp.Channel, msgCh <-chan amqp.Delivery, callbackFunc func(msg Message, ack func(), nack func())) error {
 	for msgD := range msgCh {
 		msg := Message{Body: string(msgD.Body)}

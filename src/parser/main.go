@@ -1,18 +1,110 @@
 package main
 
 import (
-	"log"
+	"errors"
+	"log/slog"
 	"os"
-	"os/signal"
-	"syscall"
+	"strconv"
+
+	"tp-wikimedia/common/logging"
+	"tp-wikimedia/common/middleware"
+	"tp-wikimedia/common/shutdown"
+	"tp-wikimedia/parser/parser"
 )
 
+type Config struct {
+	Id                     int
+	MomHost                string
+	MomPort                int
+	InputQueue             string
+	ParsedArticlesExchange string
+}
+
+func loadConfig() (Config, error) {
+	id, err := strconv.Atoi(os.Getenv("REPLICA_ID"))
+	if err != nil || id <= 0 {
+		return Config{}, errors.New("REPLICA_ID environment variable is required and must be a positive number")
+	}
+
+	momPort, err := strconv.Atoi(os.Getenv("RABBIT_PORT"))
+	if err != nil {
+		return Config{}, errors.New("RABBIT_PORT environment variable is required and must be a number")
+	}
+
+	momHost := os.Getenv("RABBIT_HOST")
+	if momHost == "" {
+		return Config{}, errors.New("RABBIT_HOST environment variable is required")
+	}
+
+	inputQueue := os.Getenv("ARTICLES_QUEUE")
+	if inputQueue == "" {
+		return Config{}, errors.New("ARTICLES_QUEUE environment variable is required")
+	}
+
+	parsedArticlesExchange := os.Getenv("PARSED_ARTICLES_EXCHANGE")
+	if parsedArticlesExchange == "" {
+		return Config{}, errors.New("PARSED_ARTICLES_EXCHANGE environment variable is required")
+	}
+
+	return Config{
+		Id:                     id,
+		MomHost:                momHost,
+		MomPort:                momPort,
+		InputQueue:             inputQueue,
+		ParsedArticlesExchange: parsedArticlesExchange,
+	}, nil
+}
+
+func createMiddlewares(config Config) (middleware.Middleware, middleware.Middleware, error) {
+	connSettings := middleware.ConnSettings{Hostname: config.MomHost, Port: config.MomPort}
+
+	inputQueue, err := middleware.CreateQueueMiddleware(config.InputQueue, connSettings)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	topicExchange, err := middleware.CreateTopicExchangeMiddleware(config.ParsedArticlesExchange, connSettings)
+	if err != nil {
+		inputQueue.Close()
+		return nil, nil, err
+	}
+
+	return inputQueue, topicExchange, nil
+}
+
+func run() int {
+	config, err := loadConfig()
+	if err != nil {
+		slog.Error("While loading config", "err", err)
+		return 1
+	}
+
+	if err := logging.Init("parser", config.Id); err != nil {
+		slog.Error("While initializing logs", "err", err)
+		return 1
+	}
+
+	inputQueue, topicExchange, err := createMiddlewares(config)
+	if err != nil {
+		slog.Error("While creating middlewares", "err", err)
+		return 1
+	}
+	defer inputQueue.Close()
+	defer topicExchange.Close()
+
+	shutdown.StopConsumingOnSignal(inputQueue)
+
+	slog.Info("node started", "input", config.InputQueue, "exchange", config.ParsedArticlesExchange)
+
+	if err := parser.NewParser(topicExchange).Run(inputQueue); err != nil {
+		slog.Error("While running parser", "err", err)
+		return 1
+	}
+
+	slog.Info("node stopped")
+	return 0
+}
+
 func main() {
-	log.Println("[Parser] Service started (stub). Waiting for termination signal...")
-
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	<-sigCh
-
-	log.Println("[Parser] Shutting down cleanly.")
+	os.Exit(run())
 }

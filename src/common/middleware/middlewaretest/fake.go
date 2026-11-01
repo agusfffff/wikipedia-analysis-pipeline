@@ -14,6 +14,8 @@ type FakeMiddleware struct {
 	stop        sync.Once
 	subscribers []*FakeMiddleware
 	failSends   int
+	sendSeq     int
+	failAtSeq   int
 }
 
 type Sent struct {
@@ -46,6 +48,12 @@ func (f *FakeMiddleware) Deliver(msg middleware.Message) {
 func (f *FakeMiddleware) SendWithKey(m middleware.Message, key string) error {
 	sent := Sent{Msg: m, Key: key}
 	f.mu.Lock()
+	f.sendSeq++
+	if f.failAtSeq == f.sendSeq {
+		f.failAtSeq = 0
+		f.mu.Unlock()
+		return middleware.ErrMessageMiddlewareMessage
+	}
 	if f.failSends > 0 {
 		f.failSends--
 		f.mu.Unlock()
@@ -99,4 +107,13 @@ func (f *FakeMiddleware) FailSends(n int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.failSends = n
+}
+
+// FailSendAt makes the n-th SendWithKey call (1-based) fail, so tests can
+// force a failure at an exact position inside a batch. Only one call fails;
+// later calls succeed.
+func (f *FakeMiddleware) FailSendAt(n int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failAtSeq = n
 }

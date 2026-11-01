@@ -40,16 +40,12 @@ services:
     build:
       context: ./src
       dockerfile: parser/Dockerfile
-    container_name: parser
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
       - ARTICLES_QUEUE=Articles
-      - BIO_QUEUE=Bio
-      - ABSTRACT_QUEUE=Abstract
-      - RESULTS_EXCHANGE=results
+      - PARSED_ARTICLES_EXCHANGE=parsed_articles
       - REPLICA_ID=1
-      - NUM_REPLICAS=1
     depends_on:
       rabbitmq:
         condition: service_healthy

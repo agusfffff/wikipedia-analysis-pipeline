@@ -20,6 +20,7 @@ const (
 	InnerMsgAverageBroadcast   byte = 0x0B
 	InnerMsgQueryResult        byte = 0x0C
 	InnerMsgStageEOF           byte = 0x0D
+	InnerMsgParsedArticle      byte = 0x0F
 )
 
 // Articles Batch (Gateway -> Articles queue -> Parser)
@@ -563,4 +564,46 @@ func DeserializeStageEOF(message *middleware.Message) (string, int, uint32, uint
 		return "", 0, 0, 0, 0, err
 	}
 	return clientID, replicaID, received, eofs, expected, nil
+}
+
+// Parsed Article (Parser -> parsed_articles topic exchange -> downstream queues)
+
+// SerializeParsedArticle serializes a single parsed article in binary format,
+// destined for the topic exchange with a routing key computed from its attributes.
+func SerializeParsedArticle(clientID string, article model.Article) (*middleware.Message, error) {
+	w := newBinaryWriter()
+	w.WriteByte(InnerMsgParsedArticle)
+	w.WriteString(clientID)
+	w.WriteString(article.URL)
+	w.WriteString(article.Name)
+	w.WriteString(article.DateModified)
+	w.WriteString(article.Language)
+	w.WriteString(article.Sections)
+	w.WriteString(article.ImageURL)
+	w.WriteString(article.Abstract)
+
+	return w.ToMessage(), nil
+}
+
+// DeserializeParsedArticle extracts a single parsed article from a binary middleware message.
+func DeserializeParsedArticle(message *middleware.Message) (string, model.Article, error) {
+	r := newBinaryReader([]byte(message.Body))
+	if err := r.ExpectByte(InnerMsgParsedArticle); err != nil {
+		return "", model.Article{}, err
+	}
+
+	clientID := r.ReadString()
+	article := model.Article{
+		URL:          r.ReadString(),
+		Name:         r.ReadString(),
+		DateModified: r.ReadString(),
+		Language:     r.ReadString(),
+		Sections:     r.ReadString(),
+		ImageURL:     r.ReadString(),
+		Abstract:     r.ReadString(),
+	}
+	if err := r.Err(); err != nil {
+		return "", model.Article{}, err
+	}
+	return clientID, article, nil
 }
