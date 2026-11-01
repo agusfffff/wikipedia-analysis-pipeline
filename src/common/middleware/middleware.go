@@ -21,6 +21,7 @@ type Middleware interface {
 	// SendWithKey publishes msg with an explicit routing key, so a single exchange
 	// middleware can reach every partition. Queues ignore the key.
 	SendWithKey(msg Message, routingKey string) error
+	Delete() error
 	Close() error
 }
 

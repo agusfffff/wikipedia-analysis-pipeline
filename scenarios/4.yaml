@@ -284,8 +284,13 @@ services:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
       - WORDS_EXCHANGE=Words
+      - WORDS_QUEUE=words.count_words
       - QUEUE_2020=2020
       - QUEUE_2021=2021
+      - COUNT_WORDS_PREFIX=count_words
+      - TOKENIZER_AMOUNT=1
+      - REPLICA_ID=1
+      - LOG_LEVEL=info
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -343,6 +348,10 @@ services:
       - QUEUE_2021=2021
       - PROMEDIO_EXCHANGE=promedio
       - RESULTS_EXCHANGE=results
+      - FILTER_PREFIX=filter_q5
+      - COUNT_WORDS_AMOUNT=1
+      - REPLICA_ID=1
+      - LOG_LEVEL=info
     depends_on:
       rabbitmq:
         condition: service_healthy
