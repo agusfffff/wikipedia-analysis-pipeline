@@ -396,7 +396,7 @@ func DeserializeTop20LocalBatch(message *middleware.Message) (string, int, []mod
 
 // SerializeCountWordsBatch serializes word counts in binary format.
 // origin is the CountWords replica that sends it.
-// expected is only meaningful when isEOF: the number of data batches sent for the client.
+// expected is meaningful when isEOF: the number of data batches sent for the client.
 func SerializeCountWordsBatch(clientID string, origin int, period string, items []CountWordsPair, isEOF bool, expected uint32) (*middleware.Message, error) {
 	w := newBinaryWriter()
 	w.WriteByte(InnerMsgCountWordsBatch)
@@ -444,10 +444,10 @@ func DeserializeCountWordsBatch(message *middleware.Message) (string, int, strin
 
 // Count Words Sum (CountWords -> 2020 queue -> SumQ5)
 
-// SerializeCountWordsSum serializes the word sum and article count of one batch in binary format:
-// SumQ5 only adds them up, so CountWords combines the batch instead of sending every article.
-// origin is the CountWords replica that sends it.
-// expected is only meaningful when isEOF: the number of data batches sent for the client.
+// SerializeCountWordsSum serializes the sum of words and article count of a batch:
+// SumQ5 adds them up, so CountWords combines the batch instead of sending every article
+// origin is the CountWords replica that sends it
+// expected is meaningful when isEOF: the number of data batches sent for the client
 func SerializeCountWordsSum(clientID string, origin int, sum int64, count int64, isEOF bool, expected uint32) (*middleware.Message, error) {
 	w := newBinaryWriter()
 	w.WriteByte(InnerMsgCountWordsSum)
@@ -575,11 +575,10 @@ func DeserializeQueryResult(message *middleware.Message) (string, model.QueryID,
 
 // Stage EOF / Control Synchronization
 
-// SerializeStageEOF serializes EOF coordination message in binary format.
-// It is a replica's report for a closed client: received is how many data batches the replica
-// processed, eofs how many upstream EOFs it consumed and expected the sum of what those EOFs
-// announced. The client is done when every upstream EOF was consumed by some replica and the
-// received of all replicas add up to the expected of all replicas.
+// SerializeStageEOF serializes EOF coordination message.
+// Its a replica's report for a client: received is how many batches the replica
+// processed, eofs quant of EOFs received and expected the sum of what the EOFs said.
+// The client is done when: all EOFs accounted for and the received add up to the expected (of everything)
 func SerializeStageEOF(clientID string, replicaID int, received uint32, eofs uint32, expected uint32) (*middleware.Message, error) {
 	w := newBinaryWriter()
 	w.WriteByte(InnerMsgStageEOF)
