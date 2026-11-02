@@ -10,7 +10,7 @@ const (
 	InnerMsgArticlesBatch      byte = 0x01
 	InnerMsgBioBatch           byte = 0x02
 	InnerMsgImageDownloadBatch byte = 0x03
-	InnerMsgAbstractBatch      byte = 0x04
+	InnerMsgAbstractItem       byte = 0x04
 	InnerMsgWordsBatch         byte = 0x05
 	InnerMsgSplitWordsBatch    byte = 0x06
 	InnerMsgSumQ4Batch         byte = 0x07
@@ -20,6 +20,7 @@ const (
 	InnerMsgAverageBroadcast   byte = 0x0B
 	InnerMsgQueryResult        byte = 0x0C
 	InnerMsgStageEOF           byte = 0x0D
+	InnerMsgWordItem           byte = 0x0E
 	InnerMsgParsedArticle      byte = 0x0F
 )
 
@@ -165,50 +166,115 @@ func DeserializeImageDownloadBatch(message *middleware.Message) (string, []Image
 	return clientID, items, isEOF, nil
 }
 
-// Abstract Batch (Parser -> Abstract queue -> Tokenizer)
+// Abstract Item (Parser -> Abstract queue -> Tokenizer)
 
-// SerializeAbstractBatch serializes articles with abstracts in binary format.
-func SerializeAbstractBatch(clientID string, items []AbstractItem, isEOF bool) (*middleware.Message, error) {
+// SerializeAbstractItem serializes a single article abstract in binary format.
+func SerializeAbstractItem(clientID string, item AbstractItem) (*middleware.Message, error) {
 	w := newBinaryWriter()
-	w.WriteByte(InnerMsgAbstractBatch)
+	w.WriteByte(InnerMsgAbstractItem)
 	w.WriteString(clientID)
-	w.WriteBool(isEOF)
-	w.WriteUint32(uint32(len(items)))
-
-	for _, item := range items {
-		w.WriteString(item.URL)
-		w.WriteString(item.Language)
-		w.WriteString(item.DateModified)
-		w.WriteString(item.Abstract)
-	}
+	w.WriteBool(false)
+	w.WriteUint32(0)
+	writeAbstractItem(w, item)
 
 	return w.ToMessage(), nil
 }
 
-// DeserializeAbstractBatch extracts abstract items from a binary middleware message.
-func DeserializeAbstractBatch(message *middleware.Message) (string, []AbstractItem, bool, error) {
+// SerializeAbstractEOF serializes the client's end of abstract stream in binary format.
+// totalArticles is the amount of articles with abstract the client announced.
+func SerializeAbstractEOF(clientID string, totalArticles uint32) (*middleware.Message, error) {
+	w := newBinaryWriter()
+	w.WriteByte(InnerMsgAbstractItem)
+	w.WriteString(clientID)
+	w.WriteBool(true)
+	w.WriteUint32(totalArticles)
+
+	return w.ToMessage(), nil
+}
+
+// DeserializeAbstractItem extracts a single abstract item from a binary middleware message.
+func DeserializeAbstractItem(message *middleware.Message) (string, AbstractItem, bool, uint32, error) {
 	r := newBinaryReader([]byte(message.Body))
-	if err := r.ExpectByte(InnerMsgAbstractBatch); err != nil {
-		return "", nil, false, err
+	if err := r.ExpectByte(InnerMsgAbstractItem); err != nil {
+		return "", AbstractItem{}, false, 0, err
 	}
 
 	clientID := r.ReadString()
 	isEOF := r.ReadBool()
-	count := r.ReadUint32()
+	totalArticles := r.ReadUint32()
 
-	items := make([]AbstractItem, count)
-	for i := 0; i < int(count); i++ {
-		items[i] = AbstractItem{
-			URL:          r.ReadString(),
-			Language:     r.ReadString(),
-			DateModified: r.ReadString(),
-			Abstract:     r.ReadString(),
-		}
+	var item AbstractItem
+	if !isEOF {
+		item = readAbstractItem(r)
 	}
 	if err := r.Err(); err != nil {
-		return "", nil, false, err
+		return "", AbstractItem{}, false, 0, err
 	}
-	return clientID, items, isEOF, nil
+	return clientID, item, isEOF, totalArticles, nil
+}
+
+func writeAbstractItem(w *binaryWriter, item AbstractItem) {
+	w.WriteString(item.URL)
+	w.WriteString(item.Language)
+	w.WriteString(item.DateModified)
+	w.WriteString(item.Abstract)
+	w.WriteUint32(item.ArticleNumber)
+	w.WriteUint32(item.TotalArticles)
+}
+
+func readAbstractItem(r *binaryReader) AbstractItem {
+	return AbstractItem{
+		URL:           r.ReadString(),
+		Language:      r.ReadString(),
+		DateModified:  r.ReadString(),
+		Abstract:      r.ReadString(),
+		ArticleNumber: r.ReadUint32(),
+		TotalArticles: r.ReadUint32(),
+	}
+}
+
+// Word Item (Tokenizer -> Words exchange fanout -> Q3, Q4, Q5)
+
+// SerializeWordItem serializes a single tokenized word with its article and word numbering.
+func SerializeWordItem(clientID string, item WordItem) (*middleware.Message, error) {
+	w := newBinaryWriter()
+	w.WriteByte(InnerMsgWordItem)
+	w.WriteString(clientID)
+	w.WriteString(item.URL)
+	w.WriteString(item.Language)
+	w.WriteString(item.DateModified)
+	w.WriteString(item.Word)
+	w.WriteUint32(item.ArticleNumber)
+	w.WriteUint32(item.TotalArticles)
+	w.WriteUint32(item.WordNumber)
+	w.WriteUint32(item.TotalWords)
+
+	return w.ToMessage(), nil
+}
+
+// DeserializeWordItem extracts a single tokenized word from a binary middleware message.
+func DeserializeWordItem(message *middleware.Message) (string, WordItem, error) {
+	r := newBinaryReader([]byte(message.Body))
+	if err := r.ExpectByte(InnerMsgWordItem); err != nil {
+		return "", WordItem{}, err
+	}
+
+	clientID := r.ReadString()
+	item := WordItem{
+		URL:           r.ReadString(),
+		Language:      r.ReadString(),
+		DateModified:  r.ReadString(),
+		Word:          r.ReadString(),
+		ArticleNumber: r.ReadUint32(),
+		TotalArticles: r.ReadUint32(),
+		WordNumber:    r.ReadUint32(),
+		TotalWords:    r.ReadUint32(),
+	}
+
+	if err := r.Err(); err != nil {
+		return "", WordItem{}, err
+	}
+	return clientID, item, nil
 }
 
 // Words Batch (Tokenizer -> Words exchange fanout -> Q3, Q4, Q5)

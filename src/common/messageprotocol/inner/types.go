@@ -16,11 +16,30 @@ type ImageDownloadItem struct {
 }
 
 // AbstractItem represents an article abstract destined for tokenization.
+// ArticleNumber is the article's 1-based position in the client's dataset and
+// TotalArticles how many articles with abstract the dataset has.
 type AbstractItem struct {
-	URL          string
-	Language     string
-	DateModified string
-	Abstract     string
+	URL           string
+	Language      string
+	DateModified  string
+	Abstract      string
+	ArticleNumber uint32
+	TotalArticles uint32
+}
+
+// WordItem represents a single tokenized word of an article, with the article
+// and word numbering needed downstream to know when a client is fully processed.
+// WordNumber is the word's 1-based position in the article's deduplicated word
+// list and TotalWords the size of that list.
+type WordItem struct {
+	URL           string
+	Language      string
+	DateModified  string
+	Word          string
+	ArticleNumber uint32
+	TotalArticles uint32
+	WordNumber    uint32
+	TotalWords    uint32
 }
 
 // TokenizedArticle represents an article after tokenization and stopword removal.

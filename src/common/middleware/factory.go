@@ -513,6 +513,138 @@ func (t *topicExchangeMiddleware) StopConsuming() error {
 	return nil
 }
 
+// CreateTopicConsumerMiddleware creates a middleware that consumes a named queue
+// bound to a topic exchange with the given routing key patterns (e.g. "*.en.true.*").
+// Publishing is not supported.
+func CreateTopicConsumerMiddleware(exchange string, queue string, keys []string, connectionSettings ConnSettings) (Middleware, error) {
+	conn, ch, err := dialAndConnectCh(connectionSettings.Hostname, connectionSettings.Port)
+	if err != nil {
+		return nil, err
+	}
+
+	err = ch.ExchangeDeclare(
+		exchange,
+		"topic",
+		false,
+		false,
+		false,
+		false,
+		nil,
+	)
+	if err != nil {
+		_ = ch.Close()
+		_ = conn.Close()
+		return nil, ErrCreateMiddlewareDeclare
+	}
+
+	q, err := ch.QueueDeclare(
+		queue,
+		false,
+		false,
+		false,
+		false,
+		nil,
+	)
+	if err != nil {
+		_ = ch.Close()
+		_ = conn.Close()
+		return nil, ErrCreateMiddlewareDeclare
+	}
+
+	if err := bindKeys(ch, q.Name, exchange, keys); err != nil {
+		_ = ch.Close()
+		_ = conn.Close()
+		return nil, err
+	}
+
+	return &topicConsumerMiddleware{conn: conn, channel: ch, queue: q.Name, keys: keys, id: ""}, nil
+}
+
+type topicConsumerMiddleware struct {
+	conn     *amqp.Connection
+	channel  *amqp.Channel
+	queue    string
+	keys     []string
+	id       string
+	mut      sync.Mutex
+}
+
+func (t *topicConsumerMiddleware) Close() error {
+	return closeChAndConn(t.channel, t.conn)
+}
+
+func (t *topicConsumerMiddleware) Send(_ Message) error {
+	return ErrMessageMiddlewareMessage
+}
+
+func (t *topicConsumerMiddleware) SendWithKey(_ Message, _ string) error {
+	return ErrMessageMiddlewareMessage
+}
+
+func (t *topicConsumerMiddleware) StartConsuming(callbackFunc func(msg Message, ack func(), nack func())) error {
+	t.mut.Lock()
+	if t.id != "" {
+		t.mut.Unlock()
+		return nil
+	}
+
+	err := t.channel.Qos(prefetchMsg, 0, false)
+	if err != nil {
+		t.mut.Unlock()
+		return classifyError(err)
+	}
+
+	consumerTag := consumerName + t.queue
+
+	msgCh, err := t.channel.Consume(
+		t.queue,
+		consumerTag,
+		false,
+		false,
+		false,
+		false,
+		nil,
+	)
+	if err != nil {
+		t.mut.Unlock()
+		return classifyError(err)
+	}
+
+	t.id = consumerTag
+	t.mut.Unlock()
+
+	err = consumeLoop(t.channel, msgCh, callbackFunc)
+
+	t.mut.Lock()
+	t.id = ""
+	t.mut.Unlock()
+	return err
+}
+
+func (t *topicConsumerMiddleware) StopConsuming() error {
+	if t.channel == nil || t.channel.IsClosed() {
+		return ErrMessageMiddlewareDisconnected
+	}
+
+	t.mut.Lock()
+	if t.id == "" {
+		t.mut.Unlock()
+		return nil
+	}
+
+	err := t.channel.Cancel(t.id, false)
+	t.mut.Unlock()
+
+	if err != nil {
+		if errors.Is(err, amqp.ErrClosed) {
+			return ErrMessageMiddlewareDisconnected
+		}
+		return ErrMessageMiddlewareClose
+	}
+
+	return nil
+}
+
 func consumeLoop(ch *amqp.Channel, msgCh <-chan amqp.Delivery, callbackFunc func(msg Message, ack func(), nack func())) error {
 	for msgD := range msgCh {
 		msg := Message{Body: string(msgD.Body)}

@@ -56,10 +56,10 @@ services:
     build:
       context: ./src
       dockerfile: tokenizer/Dockerfile
-    container_name: tokenizer
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
+      - PARSED_ARTICLES_EXCHANGE=parsed_articles
       - ABSTRACT_QUEUE=Abstract
       - WORDS_EXCHANGE=Words
       - REPLICA_ID=1
