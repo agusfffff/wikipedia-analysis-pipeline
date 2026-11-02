@@ -25,13 +25,16 @@ const ControlEOFKey = "eof"
 
 const (
 	maxAttempts = 5
-	backoffBase = time.Second
 	backoffMax  = time.Minute
 	pauseJitter = 2 * time.Second
 )
 
+// var so tests can shorten the retries
+var backoffBase = time.Second
+
 var errNoImageURL = errors.New("article without image url")
 var errImageNotFound = errors.New("image not found")
+var errDownloadFailed = errors.New("image download failed")
 
 type rateLimitedError struct {
 	retryAfter time.Duration
@@ -263,6 +266,9 @@ func (downloader *Downloader) handleDataMessage(clientId string, items []inner.I
 		case errors.Is(err, errImageNotFound):
 			slog.Warn("Skipping article that image does not exist", "client", clientId, "url", item.URL, "err", err)
 			continue
+		case errors.Is(err, errDownloadFailed):
+			slog.Error("Skipping article that image could not be downloaded", "client", clientId, "url", item.URL, "err", err)
+			continue
 		case err != nil:
 			return err
 		}
@@ -300,7 +306,7 @@ func (downloader *Downloader) fetchImage(imageURL string) ([]byte, error) {
 			return image, err
 		}
 		if attempt+1 >= maxAttempts {
-			return nil, fmt.Errorf("after %d attempts: %w", maxAttempts, err)
+			return nil, fmt.Errorf("%w after %d attempts: %v", errDownloadFailed, maxAttempts, err)
 		}
 
 		wait := backoff(attempt)

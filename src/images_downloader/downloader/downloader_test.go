@@ -219,6 +219,30 @@ func TestDownloaderRetriesUntilImagesDownload(t *testing.T) {
 	}
 }
 
+func TestDownloaderSkipsArticleWhenRetriesRunOut(t *testing.T) {
+	backoffBase = time.Millisecond
+	t.Cleanup(func() { backoffBase = time.Second })
+
+	results := middlewaretest.New()
+	broken := make([]int, maxAttempts)
+	for i := range broken {
+		broken[i] = http.StatusInternalServerError
+	}
+	wikimedia := newWikimedia(map[string][]int{"broken": broken})
+	downloader, input, control := createDownload(t, 1, 1, wikimedia, results)
+	control.Subscribe(control)
+	runDownloaders(t, []*Downloader{downloader}, []*middlewaretest.FakeMiddleware{input})
+
+	input.Deliver(imagesBatch(t, "c1", article("a"), article("broken"), article("b")))
+	input.Deliver(imagesEOF(t, "c1", 1))
+
+	// broken is skipped and the batch is not requeued
+	waitForFinished(t, downloader, "c1")
+	if got := resultsQ2(t, results.GetSent(), "c1"); len(got) != 2 || got["a"] != "image" || got["b"] != "image" {
+		t.Fatalf("expected a and b, got %v", got)
+	}
+}
+
 func TestDownloaderDoesNotFinishUntilAllBatchesArrive(t *testing.T) {
 	results := middlewaretest.New()
 	downloader, input, control := createDownload(t, 1, 2, newWikimedia(nil), results)
