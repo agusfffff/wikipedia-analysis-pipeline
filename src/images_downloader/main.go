@@ -2,10 +2,13 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
+	"regexp"
 	"strconv"
+	"strings"
 	"time"
 	"tp-wikimedia/common/logging"
 	"tp-wikimedia/common/middleware"
@@ -13,6 +16,13 @@ import (
 )
 
 const requestTimeout = 30 * time.Second
+
+var (
+	uaNameVersion = regexp.MustCompile(`^[^\s/()]+/[^\s/()]+`)
+	uaContact     = regexp.MustCompile(`\([^)]*(@|http)[^)]*\)`)
+)
+
+var forbiddenUAPrefixes = []string{"mozilla", "curl", "go-http-client", "python-"}
 
 func loadConfig() (downloader.DownloaderConfig, error) {
 	id, err := strconv.Atoi(os.Getenv("REPLICA_ID"))
@@ -46,8 +56,8 @@ func loadConfig() (downloader.DownloaderConfig, error) {
 	}
 
 	userAgent := os.Getenv("USER_AGENT")
-	if userAgent == "" {
-		return downloader.DownloaderConfig{}, errors.New("USER_AGENT environment variable is required")
+	if err := validateUserAgent(userAgent); err != nil {
+		return downloader.DownloaderConfig{}, errors.New("USER_AGENT valid environment variable is required")
 	}
 
 	filterBioAmount, err := strconv.Atoi(os.Getenv("FILTER_BIO_AMOUNT"))
@@ -126,4 +136,27 @@ func run() int {
 
 func main() {
 	os.Exit(run())
+}
+
+func validateUserAgent(ua string) error {
+	if !uaNameVersion.MatchString(ua) {
+		return errors.New("USER_AGENT must start with name/version")
+	}
+
+	if !uaContact.MatchString(ua) {
+		return errors.New("USER_AGENT must include contact info in parentheses (an email with @ or an http URL)")
+	}
+
+	lower := strings.ToLower(ua)
+	if !strings.Contains(lower, "bot") {
+		return errors.New("USER_AGENT must contain \"bot\"")
+	}
+
+	for _, prefix := range forbiddenUAPrefixes {
+		if strings.HasPrefix(lower, prefix) {
+			return fmt.Errorf("USER_AGENT must not start with %q", prefix)
+		}
+	}
+
+	return nil
 }
