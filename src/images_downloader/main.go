@@ -1,18 +1,129 @@
 package main
 
 import (
-	"log"
+	"errors"
+	"log/slog"
+	"net/http"
 	"os"
-	"os/signal"
-	"syscall"
+	"strconv"
+	"time"
+	"tp-wikimedia/common/logging"
+	"tp-wikimedia/common/middleware"
+	"tp-wikimedia/images_downloader/downloader"
 )
 
+const requestTimeout = 30 * time.Second
+
+func loadConfig() (downloader.DownloaderConfig, error) {
+	id, err := strconv.Atoi(os.Getenv("REPLICA_ID"))
+	if err != nil || id <= 0 {
+		return downloader.DownloaderConfig{}, errors.New("REPLICA_ID environment variable is required and must be a positive number")
+	}
+
+	momPort, err := strconv.Atoi(os.Getenv("RABBIT_PORT"))
+	if err != nil {
+		return downloader.DownloaderConfig{}, errors.New("RABBIT_PORT environment variable is required and must be a number")
+	}
+
+	momHost := os.Getenv("RABBIT_HOST")
+	if momHost == "" {
+		return downloader.DownloaderConfig{}, errors.New("RABBIT_HOST environment variable is required")
+	}
+
+	imagesQueue := os.Getenv("IMAGES_QUEUE")
+	if imagesQueue == "" {
+		return downloader.DownloaderConfig{}, errors.New("IMAGES_QUEUE environment variable is required")
+	}
+
+	downloaderPrefix := os.Getenv("IMAGES_DOWNLOADER_PREFIX")
+	if downloaderPrefix == "" {
+		return downloader.DownloaderConfig{}, errors.New("IMAGES_DOWNLOADER_PREFIX environment variable is required")
+	}
+
+	resultsExchange := os.Getenv("RESULTS_EXCHANGE")
+	if resultsExchange == "" {
+		return downloader.DownloaderConfig{}, errors.New("RESULTS_EXCHANGE environment variable is required")
+	}
+
+	userAgent := os.Getenv("USER_AGENT")
+	if userAgent == "" {
+		return downloader.DownloaderConfig{}, errors.New("USER_AGENT environment variable is required")
+	}
+
+	filterBioAmount, err := strconv.Atoi(os.Getenv("FILTER_BIO_AMOUNT"))
+	if err != nil || filterBioAmount <= 0 {
+		return downloader.DownloaderConfig{}, errors.New("FILTER_BIO_AMOUNT environment variable is required and must be a positive number")
+	}
+
+	return downloader.DownloaderConfig{
+		Id:               id,
+		MomHost:          momHost,
+		MomPort:          momPort,
+		ImagesQueue:      imagesQueue,
+		DownloaderPrefix: downloaderPrefix,
+		ResultsExchange:  resultsExchange,
+		UserAgent:        userAgent,
+		FilterBioAmount:  filterBioAmount,
+	}, nil
+}
+
+func createMiddlewares(config downloader.DownloaderConfig) (middleware.Middleware, middleware.Middleware, middleware.Middleware, error) {
+	connSettings := middleware.ConnSettings{Hostname: config.MomHost, Port: config.MomPort}
+
+	inputQueue, err := middleware.CreateQueueMiddleware(config.ImagesQueue, connSettings)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	controlKeys := []string{downloader.ControlEOFKey, strconv.Itoa(config.Id)}
+	controlExchange, err := middleware.CreateExchangeMiddleware(config.DownloaderPrefix+"_control", controlKeys, connSettings)
+	if err != nil {
+		inputQueue.Close()
+		return nil, nil, nil, err
+	}
+
+	resultsExchange, err := middleware.CreateExchangeMiddleware(config.ResultsExchange, nil, connSettings)
+	if err != nil {
+		inputQueue.Close()
+		controlExchange.Close()
+		return nil, nil, nil, err
+	}
+
+	return inputQueue, controlExchange, resultsExchange, nil
+}
+
+func run() int {
+	config, err := loadConfig()
+	if err != nil {
+		slog.Error("While loading config", "err", err)
+		return 1
+	}
+
+	if err := logging.Init("images_downloader", config.Id); err != nil {
+		slog.Error("While initializing logs", "err", err)
+		return 1
+	}
+
+	inputQueue, controlExchange, resultsExchange, err := createMiddlewares(config)
+	if err != nil {
+		slog.Error("While creating middlewares", "err", err)
+		return 1
+	}
+
+	httpClient := &http.Client{Timeout: requestTimeout}
+	server := downloader.NewDownloader(config, httpClient, inputQueue, controlExchange, resultsExchange)
+
+	slog.Info("node started")
+
+	if err := server.Run(); err != nil {
+		slog.Error("While running images downloader", "err", err)
+		return 1
+	}
+
+	slog.Info("node stopped")
+	return 0
+}
+
 func main() {
-	log.Println("[ImagesDownloader] Service started (stub). Waiting for termination signal...")
-
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	<-sigCh
-
-	log.Println("[ImagesDownloader] Shutting down cleanly.")
+	os.Exit(run())
 }
