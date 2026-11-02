@@ -13,6 +13,7 @@ import (
 	"tp-wikimedia/common/logging"
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/images_downloader/downloader"
+	"tp-wikimedia/images_downloader/transport_mock"
 )
 
 const requestTimeout = 30 * time.Second
@@ -121,6 +122,10 @@ func run() int {
 	}
 
 	httpClient := &http.Client{Timeout: requestTimeout}
+	if os.Getenv("WIKIMEDIA_STUB") == "true" {
+		httpClient.Transport = transport_mock.NewTransport()
+		slog.Warn("using wikimedia stub, no real requests will be made")
+	}
 	server := downloader.NewDownloader(config, httpClient, inputQueue, controlExchange, resultsExchange)
 
 	slog.Info("node started")
