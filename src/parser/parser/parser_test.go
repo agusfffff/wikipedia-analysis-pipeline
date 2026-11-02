@@ -106,14 +106,16 @@ func startParser(t *testing.T, input middleware.Middleware, publisher middleware
 	})
 }
 
-func TestPublishesEachArticleWithItsKey(t *testing.T) {
+func TestPublishesOneBatchPerRoutingKey(t *testing.T) {
 	input := middlewaretest.New()
 	publisher := middlewaretest.New()
 	startParser(t, input, publisher)
 
 	articles := []model.Article{
-		article("2020-01-01", "en", `[{"name":"Biography"}]`, "abs"),
-		article("2021-06-15", "fr", `[]`, ""),
+		article("2020-01-01", "en", `[{"name":"Biography"}]`, "abs"), // true.en.true.true
+		article("2021-06-15", "en", `[{"name":"Biography"}]`, "abs"), // false.en.true.true
+		article("2020-02-02", "en", `[{"name":"Biography"}]`, "abs"), // true.en.true.true
+		article("2021-06-15", "fr", `[]`, ""),                        // false.fr.false.false
 	}
 	batch, err := inner.SerializeArticlesBatch("c1", articles, false)
 	if err != nil {
@@ -121,20 +123,45 @@ func TestPublishesEachArticleWithItsKey(t *testing.T) {
 	}
 	input.Deliver(*batch)
 
-	sent := middlewaretest.WaitForSent(t, publisher, 2)
-	for i, s := range sent {
-		if s.Key != RoutingKey(articles[i]) {
-			t.Errorf("sent[%d].Key = %q, want %q", i, s.Key, RoutingKey(articles[i]))
+	sent := middlewaretest.WaitForSent(t, publisher, 3)
+
+	byKey := make(map[string]middlewaretest.Sent)
+	for _, s := range sent {
+		if _, dup := byKey[s.Key]; dup {
+			t.Errorf("two messages published with key %q", s.Key)
 		}
-		clientID, got, err := inner.DeserializeParsedArticle(&s.Msg)
+		byKey[s.Key] = s
+	}
+
+	wantGroups := map[string][]model.Article{
+		"true.en.true.true":    {articles[0], articles[2]},
+		"false.en.true.true":   {articles[1]},
+		"false.fr.false.false": {articles[3]},
+	}
+	if len(byKey) != len(wantGroups) {
+		t.Fatalf("published %d keys, want %d", len(byKey), len(wantGroups))
+	}
+
+	for key, wantArticles := range wantGroups {
+		s, ok := byKey[key]
+		if !ok {
+			t.Errorf("no message published with key %q", key)
+			continue
+		}
+		clientID, got, isEOF, err := inner.DeserializeParsedArticlesBatch(&s.Msg)
 		if err != nil {
-			t.Fatalf("deserializing sent[%d]: %v", i, err)
+			t.Fatalf("deserializing message for key %q: %v", key, err)
 		}
-		if clientID != "c1" {
-			t.Errorf("sent[%d] clientID = %q, want %q", i, clientID, "c1")
+		if clientID != "c1" || isEOF {
+			t.Errorf("key %q: clientID = %q, isEOF = %v, want c1, false", key, clientID, isEOF)
 		}
-		if got != articles[i] {
-			t.Errorf("sent[%d] article = %+v, want %+v", i, got, articles[i])
+		if len(got) != len(wantArticles) {
+			t.Fatalf("key %q: %d articles, want %d", key, len(got), len(wantArticles))
+		}
+		for i, want := range wantArticles {
+			if got[i] != want {
+				t.Errorf("key %q article[%d] = %+v, want %+v", key, i, got[i], want)
+			}
 		}
 	}
 }

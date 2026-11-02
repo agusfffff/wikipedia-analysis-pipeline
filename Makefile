@@ -1,4 +1,3 @@
-SHELL := /bin/bash
 SCENARIO ?= 1
 
 .PHONY: all up down logs build switch clean ps

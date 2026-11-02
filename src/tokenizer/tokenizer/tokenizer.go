@@ -29,29 +29,32 @@ func (t *Tokenizer) Run() error {
 }
 
 func (t *Tokenizer) handleMessage(msg middleware.Message, ack func(), nack func()) {
-	clientID, article, err := inner.DeserializeParsedArticle(&msg)
+	clientID, articles, isEOF, err := inner.DeserializeParsedArticlesBatch(&msg)
 	if err != nil {
-		slog.Error("undecodable parsed article, dropping", "err", err)
+		slog.Error("undecodable parsed articles batch, dropping", "err", err)
 		ack()
 		return
 	}
 
-	item := inner.TokenizedArticle{
-		URL:          article.URL,
-		Language:     article.Language,
-		DateModified: article.DateModified,
-		Words:        tokenize.Words(article.Abstract, article.Language),
+	items := make([]inner.TokenizedArticle, 0, len(articles))
+	for _, article := range articles {
+		items = append(items, inner.TokenizedArticle{
+			URL:          article.URL,
+			Language:     article.Language,
+			DateModified: article.DateModified,
+			Words:        tokenize.Words(article.Abstract, article.Language),
+		})
 	}
 
-	slog.Debug("parsed article received", "client", clientID, "url", article.URL, "words", len(item.Words))
-	message, err := inner.SerializeWordsBatch(clientID, []inner.TokenizedArticle{item}, false)
+	slog.Debug("parsed articles batch received", "client", clientID, "articles", len(articles), "isEOF", isEOF)
+	message, err := inner.SerializeWordsBatch(clientID, items, isEOF)
 	if err != nil {
-		slog.Error("while serializing words batch", "client", clientID, "url", article.URL, "err", err)
+		slog.Error("while serializing words batch", "client", clientID, "err", err)
 		nack()
 		return
 	}
 	if err := t.output.Send(*message); err != nil {
-		slog.Error("while publishing words batch", "client", clientID, "url", article.URL, "err", err)
+		slog.Error("while publishing words batch", "client", clientID, "err", err)
 		nack()
 		return
 	}

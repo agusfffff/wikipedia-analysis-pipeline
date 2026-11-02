@@ -7,21 +7,22 @@ import (
 
 // Message type identifiers for inner binary protocol.
 const (
-	InnerMsgArticlesBatch      byte = 0x01
-	InnerMsgBioBatch           byte = 0x02
-	InnerMsgImageDownloadBatch byte = 0x03
-	InnerMsgAbstractItem       byte = 0x04
-	InnerMsgWordsBatch         byte = 0x05
-	InnerMsgSplitWordsBatch    byte = 0x06
-	InnerMsgSumQ4Batch         byte = 0x07
-	InnerMsgTop20LocalBatch    byte = 0x08
-	InnerMsgCountWordsBatch    byte = 0x09
-	InnerMsgSumQ5Partial       byte = 0x0A
-	InnerMsgAverageBroadcast   byte = 0x0B
-	InnerMsgQueryResult        byte = 0x0C
-	InnerMsgStageEOF           byte = 0x0D
-	InnerMsgWordItem           byte = 0x0E
-	InnerMsgParsedArticle      byte = 0x0F
+	InnerMsgArticlesBatch       byte = 0x01
+	InnerMsgBioBatch            byte = 0x02
+	InnerMsgImageDownloadBatch  byte = 0x03
+	InnerMsgAbstractItem        byte = 0x04
+	InnerMsgWordsBatch          byte = 0x05
+	InnerMsgSplitWordsBatch     byte = 0x06
+	InnerMsgSumQ4Batch          byte = 0x07
+	InnerMsgTop20LocalBatch     byte = 0x08
+	InnerMsgCountWordsBatch     byte = 0x09
+	InnerMsgSumQ5Partial        byte = 0x0A
+	InnerMsgAverageBroadcast    byte = 0x0B
+	InnerMsgQueryResult         byte = 0x0C
+	InnerMsgStageEOF            byte = 0x0D
+	InnerMsgWordItem            byte = 0x0E
+	InnerMsgParsedArticle       byte = 0x0F
+	InnerMsgParsedArticlesBatch byte = 0x10
 )
 
 // Articles Batch (Gateway -> Articles queue -> Parser)
@@ -672,4 +673,57 @@ func DeserializeParsedArticle(message *middleware.Message) (string, model.Articl
 		return "", model.Article{}, err
 	}
 	return clientID, article, nil
+}
+
+// Parsed Articles Batch (Parser -> parsed_articles topic exchange -> downstream queues)
+
+// SerializeParsedArticlesBatch serializes a group of parsed articles that share
+// the same topic routing key, in binary format.
+func SerializeParsedArticlesBatch(clientID string, articles []model.Article, isEOF bool) (*middleware.Message, error) {
+	w := newBinaryWriter()
+	w.WriteByte(InnerMsgParsedArticlesBatch)
+	w.WriteString(clientID)
+	w.WriteBool(isEOF)
+	w.WriteUint32(uint32(len(articles)))
+
+	for _, art := range articles {
+		w.WriteString(art.URL)
+		w.WriteString(art.Name)
+		w.WriteString(art.DateModified)
+		w.WriteString(art.Language)
+		w.WriteString(art.Sections)
+		w.WriteString(art.ImageURL)
+		w.WriteString(art.Abstract)
+	}
+
+	return w.ToMessage(), nil
+}
+
+// DeserializeParsedArticlesBatch extracts a group of parsed articles from a binary middleware message.
+func DeserializeParsedArticlesBatch(message *middleware.Message) (string, []model.Article, bool, error) {
+	r := newBinaryReader([]byte(message.Body))
+	if err := r.ExpectByte(InnerMsgParsedArticlesBatch); err != nil {
+		return "", nil, false, err
+	}
+
+	clientID := r.ReadString()
+	isEOF := r.ReadBool()
+	count := r.ReadUint32()
+
+	articles := make([]model.Article, count)
+	for i := 0; i < int(count); i++ {
+		articles[i] = model.Article{
+			URL:          r.ReadString(),
+			Name:         r.ReadString(),
+			DateModified: r.ReadString(),
+			Language:     r.ReadString(),
+			Sections:     r.ReadString(),
+			ImageURL:     r.ReadString(),
+			Abstract:     r.ReadString(),
+		}
+	}
+	if err := r.Err(); err != nil {
+		return "", nil, false, err
+	}
+	return clientID, articles, isEOF, nil
 }

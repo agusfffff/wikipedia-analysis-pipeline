@@ -9,27 +9,25 @@ import (
 	"tp-wikimedia/common/model"
 )
 
-func parsedArticleMessage(t *testing.T, clientID string, article model.Article) middleware.Message {
+func parsedArticlesBatchMessage(t *testing.T, clientID string, articles ...model.Article) middleware.Message {
 	t.Helper()
-	msg, err := inner.SerializeParsedArticle(clientID, article)
+	msg, err := inner.SerializeParsedArticlesBatch(clientID, articles, false)
 	if err != nil {
-		t.Fatalf("serialize parsed article: %v", err)
+		t.Fatalf("serialize parsed articles batch: %v", err)
 	}
 	return *msg
 }
 
-func TestPublishesOneWordsBatchPerArticle(t *testing.T) {
+func TestPublishesOneWordsBatchPerInputBatch(t *testing.T) {
 	input := middlewaretest.New()
 	output := middlewaretest.New()
 	tk := New(input, output)
 
-	article := model.Article{
-		URL:          "http://example.com/a",
-		DateModified: "2023-01-01",
-		Language:     "en",
-		Abstract:     "The cat sits with the cat",
+	articles := []model.Article{
+		{URL: "http://example.com/a", DateModified: "2023-01-01", Language: "en", Abstract: "The cat sits with the cat"},
+		{URL: "http://example.com/b", DateModified: "2023-01-02", Language: "en", Abstract: "cat dog"},
 	}
-	msg := parsedArticleMessage(t, "client-1", article)
+	msg := parsedArticlesBatchMessage(t, "client-1", articles...)
 
 	acked, nacked := false, false
 	tk.handleMessage(msg, func() { acked = true }, func() { nacked = true })
@@ -47,49 +45,52 @@ func TestPublishesOneWordsBatchPerArticle(t *testing.T) {
 	if gotClient != "client-1" || isEOF {
 		t.Errorf("client = %q, isEOF = %v, want client-1, false", gotClient, isEOF)
 	}
-	if len(items) != 1 {
-		t.Fatalf("items = %d, want 1", len(items))
+	if len(items) != 2 {
+		t.Fatalf("items = %d, want 2", len(items))
 	}
-	item := items[0]
-	if item.URL != article.URL || item.Language != "en" || item.DateModified != article.DateModified {
-		t.Errorf("tokenized article lost context: %+v", item)
+	for i, item := range items {
+		if item.URL != articles[i].URL || item.Language != "en" || item.DateModified != articles[i].DateModified {
+			t.Errorf("tokenized article[%d] lost context: %+v", i, item)
+		}
 	}
-	wantWords := []string{"cat", "sits"}
-	if len(item.Words) != len(wantWords) {
-		t.Fatalf("words = %v, want %v", item.Words, wantWords)
-	}
+	wantWords := [][]string{{"cat", "sits"}, {"cat", "dog"}}
 	for i, want := range wantWords {
-		if item.Words[i] != want {
-			t.Errorf("words[%d] = %q, want %q (all: %v)", i, item.Words[i], want, item.Words)
+		if len(items[i].Words) != len(want) {
+			t.Fatalf("words[%d] = %v, want %v", i, items[i].Words, want)
+		}
+		for j, w := range want {
+			if items[i].Words[j] != w {
+				t.Errorf("words[%d][%d] = %q, want %q (all: %v)", i, j, items[i].Words[j], w, items[i].Words)
+			}
 		}
 	}
 }
 
-func TestPublishesOneBatchPerArticleAcrossClients(t *testing.T) {
+func TestPropagatesEOFBatch(t *testing.T) {
 	input := middlewaretest.New()
 	output := middlewaretest.New()
 	tk := New(input, output)
 
-	article := func(url string) model.Article {
-		return model.Article{URL: url, Language: "en", Abstract: "cat"}
+	article := model.Article{URL: "http://example.com/a", Language: "en", Abstract: "cat"}
+	msg, err := inner.SerializeParsedArticlesBatch("client-1", []model.Article{article}, true)
+	if err != nil {
+		t.Fatalf("serialize parsed articles batch: %v", err)
 	}
 
-	tk.handleMessage(parsedArticleMessage(t, "client-1", article("http://example.com/a")),
-		func() {}, func() { t.Fatal("nack on first article") })
-	tk.handleMessage(parsedArticleMessage(t, "client-1", article("http://example.com/b")),
-		func() {}, func() { t.Fatal("nack on second article") })
-	tk.handleMessage(parsedArticleMessage(t, "client-2", article("http://example.com/c")),
-		func() {}, func() { t.Fatal("nack on other client article") })
+	acked, nacked := false, false
+	tk.handleMessage(*msg, func() { acked = true }, func() { nacked = true })
 
-	sent := middlewaretest.WaitForSent(t, output, 3)
-	for i, s := range sent {
-		_, items, _, err := inner.DeserializeWordsBatch(&s.Msg)
-		if err != nil {
-			t.Fatalf("deserialize sent[%d]: %v", i, err)
-		}
-		if len(items) != 1 {
-			t.Errorf("sent[%d] items = %d, want 1", i, len(items))
-		}
+	if !acked || nacked {
+		t.Fatalf("ack = %v, nack = %v, want ack only", acked, nacked)
+	}
+
+	sent := middlewaretest.WaitForSent(t, output, 1)
+	_, items, isEOF, err := inner.DeserializeWordsBatch(&sent[0].Msg)
+	if err != nil {
+		t.Fatalf("deserialize words batch: %v", err)
+	}
+	if !isEOF || len(items) != 1 {
+		t.Errorf("isEOF = %v, items = %d, want true, 1", isEOF, len(items))
 	}
 }
 
@@ -105,7 +106,7 @@ func TestNacksWhenPublishingFails(t *testing.T) {
 		Language:     "en",
 		Abstract:     "cat dog",
 	}
-	msg := parsedArticleMessage(t, "client-1", article)
+	msg := parsedArticlesBatchMessage(t, "client-1", article)
 
 	acked, nacked := false, false
 	tk.handleMessage(msg, func() { acked = true }, func() { nacked = true })

@@ -50,28 +50,40 @@ func (p *Parser) process(msg middleware.Message) error {
 		return nil
 	}
 
-	for _, article := range articles {
-		parsed, err := inner.SerializeParsedArticle(clientID, article)
+	groups, keys := groupByRoutingKey(articles)
+	for _, key := range keys {
+		batch, err := inner.SerializeParsedArticlesBatch(clientID, groups[key], false)
 		if err != nil {
-			return fmt.Errorf("serializing article %q: %w", article.URL, err)
+			return fmt.Errorf("serializing batch for key %q: %w", key, err)
 		}
-		if err := p.publisher.SendWithKey(*parsed, RoutingKey(article)); err != nil {
-			return fmt.Errorf("publishing article %q with key %q: %w", article.URL, RoutingKey(article), err)
+		if err := p.publisher.SendWithKey(*batch, key); err != nil {
+			return fmt.Errorf("publishing batch with key %q: %w", key, err)
 		}
 	}
 
-	slog.Debug("batch published", "client", clientID, "articles", len(articles))
+	slog.Debug("batch published", "client", clientID, "articles", len(articles), "groups", len(keys))
 	return nil
 }
 
-// RoutingKey builds the topic routing key for an article:
-// pre2021.language.has_abstract.has_bio (all booleans as "true"/"false").
-func RoutingKey(a model.Article) string {
+func groupByRoutingKey(articles []model.Article) (map[string][]model.Article, []string) {
+	groups := make(map[string][]model.Article)
+	var keys []string
+	for _, article := range articles {
+		key := RoutingKey(article)
+		if _, seen := groups[key]; !seen {
+			keys = append(keys, key)
+		}
+		groups[key] = append(groups[key], article)
+	}
+	return groups, keys
+}
+
+func RoutingKey(article model.Article) string {
 	return strings.Join([]string{
-		strconv.FormatBool(modifiedBefore2021(a.DateModified)),
-		a.Language,
-		strconv.FormatBool(hasAbstract(a.Abstract)),
-		strconv.FormatBool(hasBioSection(a.Sections)),
+		strconv.FormatBool(modifiedBefore2021(article.DateModified)),
+		article.Language,
+		strconv.FormatBool(hasAbstract(article.Abstract)),
+		strconv.FormatBool(hasBioSection(article.Sections)),
 	}, ".")
 }
 
