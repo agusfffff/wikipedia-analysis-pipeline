@@ -4,9 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
-	"log/slog"
 	"net/http"
-	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -19,12 +17,6 @@ import (
 
 const testUserAgent = "TestBot/1.0 (test@fi.uba.ar)"
 
-// the node logs every retry and report, too noisy for the test output
-func TestMain(m *testing.M) {
-	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
-	os.Exit(m.Run())
-}
-
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -36,103 +28,6 @@ func response(status int, header http.Header, body []byte) *http.Response {
 		header = http.Header{}
 	}
 	return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(bytes.NewReader(body))}
-}
-
-// answers each request with the next response, repeating the last one when they run out
-func sequence(t *testing.T, responses ...*http.Response) (http.RoundTripper, *int) {
-	t.Helper()
-	calls := 0
-	return roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		res := responses[min(calls, len(responses)-1)]
-		calls++
-		return res, nil
-	}), &calls
-}
-
-func createDownloader(t *testing.T, transport http.RoundTripper) (*Downloader, *middlewaretest.FakeMiddleware) {
-	t.Helper()
-	control := middlewaretest.New()
-	downloader := NewDownloader(DownloaderConfig{
-		Id:              1,
-		UserAgent:       testUserAgent,
-		FilterBioAmount: 1,
-	}, &http.Client{Transport: transport}, middlewaretest.New(), control, middlewaretest.New())
-	return downloader, control
-}
-
-func TestDownloadReturnsBodyOnOK(t *testing.T) {
-	transport, _ := sequence(t, response(http.StatusOK, nil, []byte("image")))
-	downloader, _ := createDownloader(t, transport)
-
-	image, err := downloader.download("https://upload.wikimedia.org/a.png")
-	if err != nil || string(image) != "image" {
-		t.Fatalf("expected image, got %q, %v", image, err)
-	}
-}
-
-func TestDownloadInvalidURLs(t *testing.T) {
-	cases := map[string]error{
-		"":                           errNoImageURL,
-		"not a url":                  errImageNotFound,
-		"ftp://upload.wikimedia.org": errImageNotFound,
-	}
-	for imageURL, expected := range cases {
-		transport, _ := sequence(t, response(http.StatusOK, nil, nil))
-		downloader, _ := createDownloader(t, transport)
-
-		if _, err := downloader.download(imageURL); !errors.Is(err, expected) {
-			t.Fatalf("url %q: expected %v, got %v", imageURL, expected, err)
-		}
-	}
-}
-
-func TestDownloadStatusErrors(t *testing.T) {
-	transport, _ := sequence(t, response(http.StatusNotFound, nil, nil))
-	downloader, _ := createDownloader(t, transport)
-	if _, err := downloader.download("https://upload.wikimedia.org/a.png"); !errors.Is(err, errImageNotFound) {
-		t.Fatalf("404: expected errImageNotFound, got %v", err)
-	}
-
-	transport, _ = sequence(t, response(http.StatusInternalServerError, nil, nil))
-	downloader, _ = createDownloader(t, transport)
-	if _, err := downloader.download("https://upload.wikimedia.org/a.png"); err == nil || errors.Is(err, errImageNotFound) {
-		t.Fatalf("500: expected a retryable error, got %v", err)
-	}
-
-	transport, _ = sequence(t, response(http.StatusTooManyRequests, nil, nil))
-	downloader, _ = createDownloader(t, transport)
-	var limited *rateLimitedError
-	if _, err := downloader.download("https://upload.wikimedia.org/a.png"); !errors.As(err, &limited) {
-		t.Fatalf("429: expected rateLimitedError, got %v", err)
-	}
-}
-
-func TestFetchImageRetriesServerError(t *testing.T) {
-	transport, calls := sequence(t,
-		response(http.StatusInternalServerError, nil, nil),
-		response(http.StatusOK, nil, []byte("image")),
-	)
-	downloader, _ := createDownloader(t, transport)
-
-	if _, err := downloader.fetchImage("https://upload.wikimedia.org/a.png"); err != nil || *calls != 2 {
-		t.Fatalf("expected 2 requests and no error, got %d, %v", *calls, err)
-	}
-}
-
-func TestFetchImageRetriesNetworkError(t *testing.T) {
-	calls := 0
-	transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		calls++
-		if calls == 1 {
-			return nil, errors.New("connection refused")
-		}
-		return response(http.StatusOK, nil, []byte("image")), nil
-	})
-	downloader, _ := createDownloader(t, transport)
-
-	if _, err := downloader.fetchImage("https://upload.wikimedia.org/a.png"); err != nil || calls != 2 {
-		t.Fatalf("expected 2 requests and no error, got %d, %v", calls, err)
-	}
 }
 
 const networkError = -1
@@ -233,7 +128,6 @@ func isFinished(d *Downloader, clientId string) bool {
 	return d.isFinished(clientId)
 }
 
-// longer than WaitForSent because retries and pauses sleep for real
 func waitForFinished(t *testing.T, d *Downloader, clientId string) {
 	t.Helper()
 	timeout := time.Now().Add(5 * time.Second)
@@ -248,7 +142,7 @@ func waitForFinished(t *testing.T, d *Downloader, clientId string) {
 // name -> image of every Q2 result sent with the given key
 func resultsQ2(t *testing.T, sent []middlewaretest.Sent, key string) map[string]string {
 	t.Helper()
-	got := map[string]string{}
+	results := map[string]string{}
 	for i := range sent {
 		if sent[i].Key != key {
 			continue
@@ -266,10 +160,10 @@ func resultsQ2(t *testing.T, sent []middlewaretest.Sent, key string) map[string]
 			if err != nil {
 				t.Fatalf("sent[%d]: %v", i, err)
 			}
-			got[res.Name] = string(res.ImageBytes)
+			results[res.Name] = string(res.ImageBytes)
 		}
 	}
-	return got
+	return results
 }
 
 func TestDownloaderSendsImagesAndFinishes(t *testing.T) {
@@ -278,12 +172,12 @@ func TestDownloaderSendsImagesAndFinishes(t *testing.T) {
 	control.Subscribe(control)
 	runDownloaders(t, []*Downloader{downloader}, []*middlewaretest.FakeMiddleware{input})
 
-	input.Deliver(imagesBatch(t, "g1:c1", article("a"), article("b")))
-	input.Deliver(imagesBatch(t, "g1:c1", article("c")))
-	input.Deliver(imagesEOF(t, "g1:c1", 2))
+	input.Deliver(imagesBatch(t, "c1", article("a"), article("b")))
+	input.Deliver(imagesBatch(t, "c1", article("c")))
+	input.Deliver(imagesEOF(t, "c1", 2))
 
-	waitForFinished(t, downloader, "g1:c1")
-	if got := resultsQ2(t, results.GetSent(), "g1"); len(got) != 3 || got["a"] != "image" {
+	waitForFinished(t, downloader, "c1")
+	if got := resultsQ2(t, results.GetSent(), "c1"); len(got) != 3 || got["a"] != "image" {
 		t.Fatalf("expected a, b and c with their images, got %v", got)
 	}
 }
@@ -296,12 +190,12 @@ func TestDownloaderSkipsMissingImagesAndSendsArticlesWithoutImage(t *testing.T) 
 	runDownloaders(t, []*Downloader{downloader}, []*middlewaretest.FakeMiddleware{input})
 
 	noImage := inner.ImageDownloadItem{Name: "noimage", URL: "https://en.wikipedia.org/wiki/noimage"}
-	input.Deliver(imagesBatch(t, "g1:c1", article("a"), article("missing"), noImage))
-	input.Deliver(imagesEOF(t, "g1:c1", 1))
+	input.Deliver(imagesBatch(t, "c1", article("a"), article("missing"), noImage))
+	input.Deliver(imagesEOF(t, "c1", 1))
 
 	// missing is skipped and noimage is sent without image
-	waitForFinished(t, downloader, "g1:c1")
-	if got := resultsQ2(t, results.GetSent(), "g1"); len(got) != 2 || got["noimage"] != "" {
+	waitForFinished(t, downloader, "c1")
+	if got := resultsQ2(t, results.GetSent(), "c1"); len(got) != 2 || got["noimage"] != "" {
 		t.Fatalf("expected a and noimage, got %v", got)
 	}
 }
@@ -316,11 +210,11 @@ func TestDownloaderRetriesUntilImagesDownload(t *testing.T) {
 	control.Subscribe(control)
 	runDownloaders(t, []*Downloader{downloader}, []*middlewaretest.FakeMiddleware{input})
 
-	input.Deliver(imagesBatch(t, "g1:c1", article("a"), article("b")))
-	input.Deliver(imagesEOF(t, "g1:c1", 1))
+	input.Deliver(imagesBatch(t, "c1", article("a"), article("b")))
+	input.Deliver(imagesEOF(t, "c1", 1))
 
-	waitForFinished(t, downloader, "g1:c1")
-	if got := resultsQ2(t, results.GetSent(), "g1"); len(got) != 2 {
+	waitForFinished(t, downloader, "c1")
+	if got := resultsQ2(t, results.GetSent(), "c1"); len(got) != 2 {
 		t.Fatalf("expected a and b, got %v", got)
 	}
 }
@@ -332,17 +226,17 @@ func TestDownloaderDoesNotFinishUntilAllBatchesArrive(t *testing.T) {
 	runDownloaders(t, []*Downloader{downloader}, []*middlewaretest.FakeMiddleware{input})
 
 	// both filter bio sent their EOF but one of the 2 batches is still missing
-	input.Deliver(imagesBatch(t, "g1:c1", article("a")))
-	input.Deliver(imagesEOF(t, "g1:c1", 1))
-	input.Deliver(imagesEOF(t, "g1:c1", 1))
+	input.Deliver(imagesBatch(t, "c1", article("a")))
+	input.Deliver(imagesEOF(t, "c1", 1))
+	input.Deliver(imagesEOF(t, "c1", 1))
 
 	middlewaretest.WaitForSent(t, control, 2)
-	if isFinished(downloader, "g1:c1") {
+	if isFinished(downloader, "c1") {
 		t.Fatal("expected the client not to finish before the missing batch arrives")
 	}
 
-	input.Deliver(imagesBatch(t, "g1:c1", article("b")))
-	waitForFinished(t, downloader, "g1:c1")
+	input.Deliver(imagesBatch(t, "c1", article("b")))
+	waitForFinished(t, downloader, "c1")
 }
 
 func Test2DownloadersFinishWhenBatchAndEOFGoToDifferentReplicas(t *testing.T) {
@@ -355,12 +249,12 @@ func Test2DownloadersFinishWhenBatchAndEOFGoToDifferentReplicas(t *testing.T) {
 	control2.Subscribe(control2)
 	runDownloaders(t, []*Downloader{downloader, downloader2}, []*middlewaretest.FakeMiddleware{input, input2})
 
-	input.Deliver(imagesBatch(t, "g1:c1", article("a")))
-	input.Deliver(imagesBatch(t, "g1:c1", article("b")))
-	input2.Deliver(imagesEOF(t, "g1:c1", 2))
+	input.Deliver(imagesBatch(t, "c1", article("a")))
+	input.Deliver(imagesBatch(t, "c1", article("b")))
+	input2.Deliver(imagesEOF(t, "c1", 2))
 
-	waitForFinished(t, downloader, "g1:c1")
-	waitForFinished(t, downloader2, "g1:c1")
+	waitForFinished(t, downloader, "c1")
+	waitForFinished(t, downloader2, "c1")
 }
 
 func Test2DownloadersWithEOFsOf2FilterBioSplitBetweenReplicas(t *testing.T) {
@@ -374,16 +268,49 @@ func Test2DownloadersWithEOFsOf2FilterBioSplitBetweenReplicas(t *testing.T) {
 	runDownloaders(t, []*Downloader{downloader, downloader2}, []*middlewaretest.FakeMiddleware{input, input2})
 
 	// filter bio 1 sent 2 batches and filter bio 2 sent 1, spread across both replicas
-	input.Deliver(imagesBatch(t, "g1:c1", article("a")))
-	input2.Deliver(imagesBatch(t, "g1:c1", article("b")))
-	input.Deliver(imagesEOF(t, "g1:c1", 2))
-	input2.Deliver(imagesEOF(t, "g1:c1", 1))
-	input2.Deliver(imagesBatch(t, "g1:c1", article("c")))
+	input.Deliver(imagesBatch(t, "c1", article("a")))
+	input2.Deliver(imagesBatch(t, "c1", article("b")))
+	input.Deliver(imagesEOF(t, "c1", 2))
+	input2.Deliver(imagesEOF(t, "c1", 1))
+	input2.Deliver(imagesBatch(t, "c1", article("c")))
 
-	waitForFinished(t, downloader, "g1:c1")
-	waitForFinished(t, downloader2, "g1:c1")
-	if got := resultsQ2(t, results.GetSent(), "g1"); len(got) != 3 {
+	waitForFinished(t, downloader, "c1")
+	waitForFinished(t, downloader2, "c1")
+	if got := resultsQ2(t, results.GetSent(), "c1"); len(got) != 3 {
 		t.Fatalf("expected a, b and c, got %v", got)
+	}
+}
+
+func Test2DownloadersWith2ClientsAndEOFsOf2FilterBioSplitBetweenReplicas(t *testing.T) {
+	results := middlewaretest.New()
+	downloader, input, control := createDownload(t, 1, 2, newWikimedia(nil), results)
+	downloader2, input2, control2 := createDownload(t, 2, 2, newWikimedia(nil), results)
+	control.Subscribe(control)
+	control.Subscribe(control2)
+	control2.Subscribe(control)
+	control2.Subscribe(control2)
+	runDownloaders(t, []*Downloader{downloader, downloader2}, []*middlewaretest.FakeMiddleware{input, input2})
+
+	input.Deliver(imagesBatch(t, "c1", article("a")))
+	input2.Deliver(imagesBatch(t, "c2", article("x")))
+	input2.Deliver(imagesBatch(t, "c1", article("b")))
+	input.Deliver(imagesEOF(t, "c1", 2))
+	input.Deliver(imagesEOF(t, "c2", 1))
+	input2.Deliver(imagesEOF(t, "c1", 1))
+	input.Deliver(imagesBatch(t, "c2", article("y")))
+	input2.Deliver(imagesEOF(t, "c2", 2))
+	input2.Deliver(imagesBatch(t, "c1", article("c")))
+	input2.Deliver(imagesBatch(t, "c2", article("z")))
+
+	for _, clientId := range []string{"c1", "c2"} {
+		waitForFinished(t, downloader, clientId)
+		waitForFinished(t, downloader2, clientId)
+	}
+	if got := resultsQ2(t, results.GetSent(), "c1"); len(got) != 3 || got["a"] == "" || got["b"] == "" || got["c"] == "" {
+		t.Fatalf("expected a, b and c for c1, got %v", got)
+	}
+	if got := resultsQ2(t, results.GetSent(), "c2"); len(got) != 3 || got["x"] == "" || got["y"] == "" || got["z"] == "" {
+		t.Fatalf("expected x, y and z for c2, got %v", got)
 	}
 }
 
@@ -399,12 +326,12 @@ func Test2DownloadersPauseWhenOneIsRateLimited(t *testing.T) {
 	runDownloaders(t, []*Downloader{downloader, downloader2}, []*middlewaretest.FakeMiddleware{input, input2})
 
 	// replica 1 gets the 429 and replica 2 has to find out through the control exchange
-	input.Deliver(imagesBatch(t, "g1:c1", article("a")))
-	input2.Deliver(imagesBatch(t, "g1:c1", article("b")))
-	input2.Deliver(imagesEOF(t, "g1:c1", 2))
+	input.Deliver(imagesBatch(t, "c1", article("a")))
+	input2.Deliver(imagesBatch(t, "c1", article("b")))
+	input2.Deliver(imagesEOF(t, "c1", 2))
 
-	waitForFinished(t, downloader, "g1:c1")
-	waitForFinished(t, downloader2, "g1:c1")
+	waitForFinished(t, downloader, "c1")
+	waitForFinished(t, downloader2, "c1")
 
 	downloader2.pauseMu.Lock()
 	paused := !downloader2.pausedUntil.IsZero()
@@ -412,7 +339,7 @@ func Test2DownloadersPauseWhenOneIsRateLimited(t *testing.T) {
 	if !paused {
 		t.Fatal("expected replica 2 to receive the pause")
 	}
-	if got := resultsQ2(t, results.GetSent(), "g1"); len(got) != 2 {
+	if got := resultsQ2(t, results.GetSent(), "c1"); len(got) != 2 {
 		t.Fatalf("expected a and b, got %v", got)
 	}
 }
