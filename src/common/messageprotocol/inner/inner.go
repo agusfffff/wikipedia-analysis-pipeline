@@ -21,7 +21,17 @@ const (
 	InnerMsgQueryResult        byte = 0x0C
 	InnerMsgStageEOF           byte = 0x0D
 	InnerMsgCountWordsSum      byte = 0x0E
+	InnerMsgDownloadPause      byte = 0x0F
 )
+
+// MessageType returns the type identifier of a message, so a consumer that receives
+// several types on the same queue knows which deserializer to use. It returns 0 for an empty message.
+func MessageType(message *middleware.Message) byte {
+	if len(message.Body) == 0 {
+		return 0
+	}
+	return message.Body[0]
+}
 
 // Articles Batch (Gateway -> Articles queue -> Parser)
 
@@ -124,11 +134,13 @@ func DeserializeBioBatch(message *middleware.Message) (string, []BioItem, bool, 
 // Image Download Batch (FilterBio -> Images queue -> ImageDownloader)
 
 // SerializeImageDownloadBatch serializes biography articles in binary format.
-func SerializeImageDownloadBatch(clientID string, items []ImageDownloadItem, isEOF bool) (*middleware.Message, error) {
+// expected is only meaningful when isEOF: the number of data batches sent for the client.
+func SerializeImageDownloadBatch(clientID string, items []ImageDownloadItem, isEOF bool, expected uint32) (*middleware.Message, error) {
 	w := newBinaryWriter()
 	w.WriteByte(InnerMsgImageDownloadBatch)
 	w.WriteString(clientID)
 	w.WriteBool(isEOF)
+	w.WriteUint32(expected)
 	w.WriteUint32(uint32(len(items)))
 
 	for _, item := range items {
@@ -141,14 +153,15 @@ func SerializeImageDownloadBatch(clientID string, items []ImageDownloadItem, isE
 }
 
 // DeserializeImageDownloadBatch extracts image download items from a binary middleware message.
-func DeserializeImageDownloadBatch(message *middleware.Message) (string, []ImageDownloadItem, bool, error) {
+func DeserializeImageDownloadBatch(message *middleware.Message) (string, []ImageDownloadItem, bool, uint32, error) {
 	r := newBinaryReader([]byte(message.Body))
 	if err := r.ExpectByte(InnerMsgImageDownloadBatch); err != nil {
-		return "", nil, false, err
+		return "", nil, false, 0, err
 	}
 
 	clientID := r.ReadString()
 	isEOF := r.ReadBool()
+	expected := r.ReadUint32()
 	count := r.ReadUint32()
 
 	items := make([]ImageDownloadItem, count)
@@ -160,9 +173,9 @@ func DeserializeImageDownloadBatch(message *middleware.Message) (string, []Image
 		}
 	}
 	if err := r.Err(); err != nil {
-		return "", nil, false, err
+		return "", nil, false, 0, err
 	}
-	return clientID, items, isEOF, nil
+	return clientID, items, isEOF, expected, nil
 }
 
 // Abstract Batch (Parser -> Abstract queue -> Tokenizer)
@@ -608,4 +621,33 @@ func DeserializeStageEOF(message *middleware.Message) (string, int, uint32, uint
 		return "", 0, 0, 0, 0, err
 	}
 	return clientID, replicaID, received, eofs, expected, nil
+}
+
+// Download Pause (ImagesDownloader replica -> ImagesDownloader control exchange)
+
+// SerializeDownloadPause serializes the notice a replica sends when Wikimedia answers 429:
+// no replica downloads until the until time (unix milliseconds).
+func SerializeDownloadPause(replicaID int, until int64) (*middleware.Message, error) {
+	w := newBinaryWriter()
+	w.WriteByte(InnerMsgDownloadPause)
+	w.WriteUint32(uint32(replicaID))
+	w.WriteInt64(until)
+
+	return w.ToMessage(), nil
+}
+
+// DeserializeDownloadPause extracts a download pause from a binary middleware message.
+func DeserializeDownloadPause(message *middleware.Message) (int, int64, error) {
+	r := newBinaryReader([]byte(message.Body))
+	if err := r.ExpectByte(InnerMsgDownloadPause); err != nil {
+		return 0, 0, err
+	}
+
+	replicaID := int(r.ReadUint32())
+	until := r.ReadInt64()
+
+	if err := r.Err(); err != nil {
+		return 0, 0, err
+	}
+	return replicaID, until, nil
 }

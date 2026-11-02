@@ -102,7 +102,10 @@ services:
       - RABBIT_PORT=5672
       - IMAGES_QUEUE=Images
       - RESULTS_EXCHANGE=results
-      - MAX_CONCURRENT_REQUESTS=3
+      - REPLICA_ID=1
+      - IMAGES_DOWNLOADER_PREFIX=images_downloader
+      - FILTER_BIO_AMOUNT=1
+      - LOG_LEVEL=info
       - USER_AGENT=WikimediaArticleAnalysisBot/1.0 (contact@fiuba.uba.ar)
     depends_on:
       rabbitmq:
