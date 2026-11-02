@@ -50,6 +50,21 @@ func TestRoutingKey(t *testing.T) {
 			expected: "true.en.true.false",
 		},
 		{
+			name:     "epoch millis after 2020 is not pre2021",
+			article:  model.Article{DateModified: "1730379520000", Language: "en", Sections: `[]`, Abstract: "abs"},
+			expected: "false.en.true.false",
+		},
+		{
+			name:     "epoch millis in 2020 is pre2021",
+			article:  model.Article{DateModified: "1577836800000", Language: "en", Sections: `[]`, Abstract: "abs"},
+			expected: "true.en.true.false",
+		},
+		{
+			name:     "epoch millis in 2021 is not pre2021",
+			article:  model.Article{DateModified: "1609459200000", Language: "en", Sections: `[]`, Abstract: "abs"},
+			expected: "false.en.true.false",
+		},
+		{
 			name:     "unparseable date means not pre2021",
 			article:  model.Article{DateModified: "fecha-rara", Language: "en", Sections: `[]`, Abstract: "abs"},
 			expected: "false.en.true.false",

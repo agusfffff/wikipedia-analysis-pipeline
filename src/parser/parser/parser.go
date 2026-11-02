@@ -81,6 +81,11 @@ func modifiedBefore2021(dateModified string) bool {
 }
 
 func extractYear(s string) (int, bool) {
+	// The dataset stores date_modified as a parquet TIMESTAMP, which the
+	// reader surfaces as epoch milliseconds in string form.
+	if millis, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64); err == nil && millis > 1_000_000_000_000 {
+		return time.UnixMilli(millis).UTC().Year(), true
+	}
 	if len(s) >= 4 {
 		if year, err := strconv.Atoi(s[:4]); err == nil {
 			return year, true

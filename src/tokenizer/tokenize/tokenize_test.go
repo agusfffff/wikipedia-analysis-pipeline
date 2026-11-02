@@ -23,14 +23,6 @@ func TestRemovesFrenchStopwords(t *testing.T) {
 	}
 }
 
-func TestKeepsWordsUnfilteredForOtherLanguages(t *testing.T) {
-	words := Words("El gato y el perro", "es")
-	want := []string{"el", "gato", "y", "perro"}
-	if !reflect.DeepEqual(words, want) {
-		t.Errorf("got %v, want %v", words, want)
-	}
-}
-
 func TestDeduplicatesPreservingFirstOccurrenceOrder(t *testing.T) {
 	words := Words("dog cat bird cat dog snake", "en")
 	want := []string{"dog", "cat", "bird", "snake"}

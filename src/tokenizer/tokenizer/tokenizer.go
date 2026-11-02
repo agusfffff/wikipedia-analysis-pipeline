@@ -15,14 +15,10 @@ var AbstractBindingKeys = []string{"*.en.true.*", "*.fr.true.*"}
 type Tokenizer struct {
 	input  middleware.Middleware
 	output middleware.Middleware
-	// articleNumbers assigns a local 1-based article number per client, since
-	// ParsedArticle carries no dataset numbering. TotalArticles is propagated
-	// as 0 (unknown until the client ends); downstream must rely on EOF.
-	articleNumbers map[string]uint32
 }
 
 func New(input middleware.Middleware, output middleware.Middleware) *Tokenizer {
-	return &Tokenizer{input: input, output: output, articleNumbers: make(map[string]uint32)}
+	return &Tokenizer{input: input, output: output}
 }
 
 // Run consumes the input queue until it is stopped or disconnected.
@@ -40,35 +36,26 @@ func (t *Tokenizer) handleMessage(msg middleware.Message, ack func(), nack func(
 		return
 	}
 
-	item := inner.AbstractItem{
-		URL:           article.URL,
-		Language:      article.Language,
-		DateModified:  article.DateModified,
-		Abstract:      article.Abstract,
-		ArticleNumber: t.nextArticleNumber(clientID),
-		TotalArticles: 0,
+	item := inner.TokenizedArticle{
+		URL:          article.URL,
+		Language:     article.Language,
+		DateModified: article.DateModified,
+		Words:        tokenize.Words(article.Abstract, article.Language),
 	}
 
-	slog.Debug("parsed article received", "client", clientID, "url", article.URL)
-	for _, wordItem := range tokenize.WordItems(item) {
-		message, err := inner.SerializeWordItem(clientID, wordItem)
-		if err != nil {
-			slog.Error("while serializing word item", "client", clientID, "url", article.URL, "err", err)
-			nack()
-			return
-		}
-		if err := t.output.Send(*message); err != nil {
-			slog.Error("while publishing word item", "client", clientID, "url", article.URL, "err", err)
-			nack()
-			return
-		}
+	slog.Debug("parsed article received", "client", clientID, "url", article.URL, "words", len(item.Words))
+	message, err := inner.SerializeWordsBatch(clientID, []inner.TokenizedArticle{item}, false)
+	if err != nil {
+		slog.Error("while serializing words batch", "client", clientID, "url", article.URL, "err", err)
+		nack()
+		return
+	}
+	if err := t.output.Send(*message); err != nil {
+		slog.Error("while publishing words batch", "client", clientID, "url", article.URL, "err", err)
+		nack()
+		return
 	}
 	ack()
-}
-
-func (t *Tokenizer) nextArticleNumber(clientID string) uint32 {
-	t.articleNumbers[clientID]++
-	return t.articleNumbers[clientID]
 }
 
 func (t *Tokenizer) closeAll() {

@@ -18,7 +18,7 @@ func parsedArticleMessage(t *testing.T, clientID string, article model.Article) 
 	return *msg
 }
 
-func TestPublishesOneMessagePerWordWithNumbering(t *testing.T) {
+func TestPublishesOneWordsBatchPerArticle(t *testing.T) {
 	input := middlewaretest.New()
 	output := middlewaretest.New()
 	tk := New(input, output)
@@ -38,33 +38,34 @@ func TestPublishesOneMessagePerWordWithNumbering(t *testing.T) {
 		t.Fatalf("ack = %v, nack = %v, want ack only", acked, nacked)
 	}
 
-	sent := middlewaretest.WaitForSent(t, output, 2)
-	first := sent[0].Msg
-	second := sent[1].Msg
+	sent := middlewaretest.WaitForSent(t, output, 1)
 
-	_, word1, err := inner.DeserializeWordItem(&first)
+	gotClient, items, isEOF, err := inner.DeserializeWordsBatch(&sent[0].Msg)
 	if err != nil {
-		t.Fatalf("deserialize first word item: %v", err)
+		t.Fatalf("deserialize words batch: %v", err)
 	}
-	_, word2, err := inner.DeserializeWordItem(&second)
-	if err != nil {
-		t.Fatalf("deserialize second word item: %v", err)
+	if gotClient != "client-1" || isEOF {
+		t.Errorf("client = %q, isEOF = %v, want client-1, false", gotClient, isEOF)
 	}
-
-	if word1.Word != "cat" || word2.Word != "sits" {
-		t.Errorf("words = (%q, %q), want (cat, sits)", word1.Word, word2.Word)
+	if len(items) != 1 {
+		t.Fatalf("items = %d, want 1", len(items))
 	}
-	if word1.WordNumber != 1 || word1.TotalWords != 2 || word2.WordNumber != 2 {
-		t.Errorf("numbering = (%d/%d, %d), want (1/2, 2)", word1.WordNumber, word1.TotalWords, word2.WordNumber)
+	item := items[0]
+	if item.URL != article.URL || item.Language != "en" || item.DateModified != article.DateModified {
+		t.Errorf("tokenized article lost context: %+v", item)
 	}
-	for _, w := range []inner.WordItem{word1, word2} {
-		if w.URL != article.URL || w.ArticleNumber != 1 || w.TotalArticles != 0 {
-			t.Errorf("word item lost article context: %+v", w)
+	wantWords := []string{"cat", "sits"}
+	if len(item.Words) != len(wantWords) {
+		t.Fatalf("words = %v, want %v", item.Words, wantWords)
+	}
+	for i, want := range wantWords {
+		if item.Words[i] != want {
+			t.Errorf("words[%d] = %q, want %q (all: %v)", i, item.Words[i], want, item.Words)
 		}
 	}
 }
 
-func TestAssignsLocalArticleNumbersPerClient(t *testing.T) {
+func TestPublishesOneBatchPerArticleAcrossClients(t *testing.T) {
 	input := middlewaretest.New()
 	output := middlewaretest.New()
 	tk := New(input, output)
@@ -81,24 +82,14 @@ func TestAssignsLocalArticleNumbersPerClient(t *testing.T) {
 		func() {}, func() { t.Fatal("nack on other client article") })
 
 	sent := middlewaretest.WaitForSent(t, output, 3)
-	_, first, err := inner.DeserializeWordItem(&sent[0].Msg)
-	if err != nil {
-		t.Fatalf("deserialize first: %v", err)
-	}
-	_, second, err := inner.DeserializeWordItem(&sent[1].Msg)
-	if err != nil {
-		t.Fatalf("deserialize second: %v", err)
-	}
-	_, other, err := inner.DeserializeWordItem(&sent[2].Msg)
-	if err != nil {
-		t.Fatalf("deserialize other client: %v", err)
-	}
-
-	if first.ArticleNumber != 1 || second.ArticleNumber != 2 {
-		t.Errorf("client-1 article numbers = (%d, %d), want (1, 2)", first.ArticleNumber, second.ArticleNumber)
-	}
-	if other.ArticleNumber != 1 {
-		t.Errorf("client-2 article number = %d, want 1", other.ArticleNumber)
+	for i, s := range sent {
+		_, items, _, err := inner.DeserializeWordsBatch(&s.Msg)
+		if err != nil {
+			t.Fatalf("deserialize sent[%d]: %v", i, err)
+		}
+		if len(items) != 1 {
+			t.Errorf("sent[%d] items = %d, want 1", i, len(items))
+		}
 	}
 }
 
