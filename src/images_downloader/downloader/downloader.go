@@ -233,9 +233,21 @@ func (downloader *Downloader) handleReport(clientId string, replicaId int, recei
 		return nil
 	}
 
+	if downloader.id == 1 {
+		msg, err := inner.SerializeQueryResult(clientId, model.Query2, true, "")
+		if err != nil {
+			return err
+		}
+		gatewayId, _, _ := strings.Cut(clientId, ":")
+		if err := downloader.resultsExchange.SendWithKey(*msg, gatewayId); err != nil {
+			return err
+		}
+	}
+
 	slog.Info("client finished", "client", clientId, "received", p.received, "eofs", totalEOFs, "expected", totalExpected)
 	delete(downloader.clientPartials, clientId)
 	downloader.finishedClients[clientId] = struct{}{}
+
 	return nil
 }
 
