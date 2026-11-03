@@ -221,8 +221,22 @@ func (avgfilter *AvgFilter) handleReport(clientId string, replicaId int, receive
 		return nil
 	}
 
+	if avgfilter.id == 1 {
+		msg, err := inner.SerializeQueryResult(clientId, model.Query5, true, "")
+		if err != nil {
+			return err
+		}
+
+		gatewayId, _, _ := strings.Cut(clientId, ":")
+
+		err = avgfilter.resultsExchange.SendWithKey(*msg, gatewayId)
+		if err != nil {
+			return err
+		}
+	}
 	slog.Info("client finished", "client", clientId, "received", p.received, "eofs", totalEOFs, "expected", totalExpected)
 	c.finish(clientId)
+
 	return nil
 }
 

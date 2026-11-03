@@ -9,6 +9,7 @@ import (
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/middleware/middlewaretest"
+	"tp-wikimedia/common/model"
 )
 
 func pair(url string, wordCount uint32) inner.CountWordsPair {
@@ -77,6 +78,22 @@ func resultsQ5(t *testing.T, sent []middlewaretest.Sent) map[string]uint32 {
 	return got
 }
 
+// keys of every end of Q5 sent
+func endsQ5(t *testing.T, sent []middlewaretest.Sent) []string {
+	t.Helper()
+	var keys []string
+	for i := range sent {
+		_, queryId, isEnd, _, err := inner.DeserializeQueryResult(&sent[i].Msg)
+		if err != nil {
+			t.Fatalf("sent[%d]: %v", i, err)
+		}
+		if isEnd && queryId == model.Query5 {
+			keys = append(keys, sent[i].Key)
+		}
+	}
+	return keys
+}
+
 func waitForDeleted(t *testing.T, f *middlewaretest.FakeMiddleware) {
 	t.Helper()
 	timeout := time.Now().Add(2 * time.Second)
@@ -117,18 +134,18 @@ func TestFilterConsumesQueueOnlyAfterAverage(t *testing.T) {
 	runFilters(t, []*AvgFilter{filter}, []*middlewaretest.FakeMiddleware{promedio})
 
 	// the batches arrive before the average, they must be filtered with 10 and not with 0
-	queue := queues2021.Get("g1:c1")
-	queue.Deliver(countWordsBatch(t, "g1:c1", pair("a", 5), pair("b", 15), pair("c", 10)))
-	queue.Deliver(countWordsBatch(t, "g1:c1", pair("d", 30)))
-	queue.Deliver(countWordsEOF(t, "g1:c1", 1, 2))
-	promedio.Deliver(average(t, "g1:c1", 10))
+	queue := queues2021.Get("c1")
+	queue.Deliver(countWordsBatch(t, "c1", pair("a", 5), pair("b", 15), pair("c", 10)))
+	queue.Deliver(countWordsBatch(t, "c1", pair("d", 30)))
+	queue.Deliver(countWordsEOF(t, "c1", 1, 2))
+	promedio.Deliver(average(t, "c1", 10))
 
 	waitForDeleted(t, queue)
 
 	sent := results.GetSent()
 	for i := range sent {
-		if sent[i].Key != "g1" {
-			t.Errorf("sent[%d]: expected key g1, got %s", i, sent[i].Key)
+		if sent[i].Key != "c1" {
+			t.Errorf("sent[%d]: expected key c1, got %s", i, sent[i].Key)
 		}
 	}
 	got := resultsQ5(t, sent)
@@ -151,13 +168,13 @@ func Test2FiltersFinishWhenBatchAndEOFGoToDifferentReplicas(t *testing.T) {
 	control2.Subscribe(control2)
 	runFilters(t, []*AvgFilter{filter, filter2}, []*middlewaretest.FakeMiddleware{promedio, promedio2})
 
-	promedio.Deliver(average(t, "g1:c1", 10))
-	promedio2.Deliver(average(t, "g1:c1", 10))
-	queues2021.Get("g1:c1").Deliver(countWordsBatch(t, "g1:c1", pair("a", 20)))
-	queues2021b.Get("g1:c1").Deliver(countWordsEOF(t, "g1:c1", 1, 1))
+	promedio.Deliver(average(t, "c1", 10))
+	promedio2.Deliver(average(t, "c1", 10))
+	queues2021.Get("c1").Deliver(countWordsBatch(t, "c1", pair("a", 20)))
+	queues2021b.Get("c1").Deliver(countWordsEOF(t, "c1", 1, 1))
 
-	waitForDeleted(t, queues2021.Get("g1:c1"))
-	waitForDeleted(t, queues2021b.Get("g1:c1"))
+	waitForDeleted(t, queues2021.Get("c1"))
+	waitForDeleted(t, queues2021b.Get("c1"))
 
 	got := resultsQ5(t, results.GetSent())
 	if len(got) != 1 || got["a"] != 20 {
@@ -173,22 +190,71 @@ func TestFilterDoesNotFinishUntilAllBatchesArrive(t *testing.T) {
 	runFilters(t, []*AvgFilter{filter}, []*middlewaretest.FakeMiddleware{promedio})
 
 	// both count words sent their EOF but one of the 2 batches is still missing
-	queue := queues2021.Get("g1:c1")
-	promedio.Deliver(average(t, "g1:c1", 10))
-	queue.Deliver(countWordsBatch(t, "g1:c1", pair("a", 20)))
-	queue.Deliver(countWordsEOF(t, "g1:c1", 1, 1))
-	queue.Deliver(countWordsEOF(t, "g1:c1", 2, 1))
+	queue := queues2021.Get("c1")
+	promedio.Deliver(average(t, "c1", 10))
+	queue.Deliver(countWordsBatch(t, "c1", pair("a", 20)))
+	queue.Deliver(countWordsEOF(t, "c1", 1, 1))
+	queue.Deliver(countWordsEOF(t, "c1", 2, 1))
 
 	middlewaretest.WaitForSent(t, control, 2)
 	if queue.IsDeleted() {
 		t.Fatal("expected the queue not to be deleted before the missing batch arrives")
 	}
 
-	queue.Deliver(countWordsBatch(t, "g1:c1", pair("b", 30)))
+	queue.Deliver(countWordsBatch(t, "c1", pair("b", 30)))
 	waitForDeleted(t, queue)
 
 	got := resultsQ5(t, results.GetSent())
 	if len(got) != 2 || got["a"] != 20 || got["b"] != 30 {
 		t.Errorf("expected a and b, got %v", got)
+	}
+}
+
+func Test2FiltersSendOnlyOneEnd(t *testing.T) {
+	queues2021 := middlewaretest.NewQueues()
+	queues2021b := middlewaretest.NewQueues()
+	results := middlewaretest.New()
+
+	filter, promedio, control := createFilter(t, 1, 1, queues2021, results)
+	filter2, promedio2, control2 := createFilter(t, 2, 1, queues2021b, results)
+	control.Subscribe(control)
+	control.Subscribe(control2)
+	control2.Subscribe(control)
+	control2.Subscribe(control2)
+	runFilters(t, []*AvgFilter{filter, filter2}, []*middlewaretest.FakeMiddleware{promedio, promedio2})
+
+	promedio.Deliver(average(t, "c1", 10))
+	promedio2.Deliver(average(t, "c1", 10))
+	queues2021.Get("c1").Deliver(countWordsBatch(t, "c1", pair("a", 20)))
+	queues2021b.Get("c1").Deliver(countWordsEOF(t, "c1", 1, 1))
+
+	waitForDeleted(t, queues2021.Get("c1"))
+	waitForDeleted(t, queues2021b.Get("c1"))
+
+	ends := endsQ5(t, results.GetSent())
+	if len(ends) != 1 || ends[0] != "c1" {
+		t.Errorf("expected one end of Q5 to c1, got %v", ends)
+	}
+}
+
+func TestFilterRetriesEndWhenSendFails(t *testing.T) {
+	queues2021 := middlewaretest.NewQueues()
+	results := middlewaretest.New()
+	filter, promedio, control := createFilter(t, 1, 1, queues2021, results)
+	control.Subscribe(control)
+	runFilters(t, []*AvgFilter{filter}, []*middlewaretest.FakeMiddleware{promedio})
+
+	// no article is above the average, so the only send to results is the end
+	results.FailSends(1)
+	queue := queues2021.Get("c1")
+	promedio.Deliver(average(t, "c1", 10))
+	queue.Deliver(countWordsBatch(t, "c1", pair("a", 5)))
+	queue.Deliver(countWordsEOF(t, "c1", 1, 1))
+
+	waitForDeleted(t, queue)
+
+	ends := endsQ5(t, results.GetSent())
+	if len(ends) != 1 {
+		t.Errorf("expected the end of Q5 to be sent after the failure, got %v", ends)
 	}
 }

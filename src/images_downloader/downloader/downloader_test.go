@@ -13,6 +13,7 @@ import (
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/middleware/middlewaretest"
+	"tp-wikimedia/common/model"
 )
 
 const testUserAgent = "TestBot/1.0 (test@fi.uba.ar)"
@@ -120,6 +121,22 @@ func runDownloaders(t *testing.T, downloaders []*Downloader, inputs []*middlewar
 		}
 		wg.Wait()
 	})
+}
+
+// keys of every end of Q2 sent
+func endsQ2(t *testing.T, sent []middlewaretest.Sent) []string {
+	t.Helper()
+	var keys []string
+	for i := range sent {
+		_, queryId, isEnd, _, err := inner.DeserializeQueryResult(&sent[i].Msg)
+		if err != nil {
+			t.Fatalf("sent[%d]: %v", i, err)
+		}
+		if isEnd && queryId == model.Query2 {
+			keys = append(keys, sent[i].Key)
+		}
+	}
+	return keys
 }
 
 func isFinished(d *Downloader, clientId string) bool {
@@ -365,5 +382,45 @@ func Test2DownloadersPauseWhenOneIsRateLimited(t *testing.T) {
 	}
 	if got := resultsQ2(t, results.GetSent(), "c1"); len(got) != 2 {
 		t.Fatalf("expected a and b, got %v", got)
+	}
+}
+
+func Test2DownloadersSendOnlyOneEnd(t *testing.T) {
+	results := middlewaretest.New()
+	downloader, input, control := createDownload(t, 1, 1, newWikimedia(nil), results)
+	downloader2, input2, control2 := createDownload(t, 2, 1, newWikimedia(nil), results)
+	control.Subscribe(control)
+	control.Subscribe(control2)
+	control2.Subscribe(control)
+	control2.Subscribe(control2)
+	runDownloaders(t, []*Downloader{downloader, downloader2}, []*middlewaretest.FakeMiddleware{input, input2})
+
+	input.Deliver(imagesBatch(t, "g1:c1", article("a")))
+	input2.Deliver(imagesEOF(t, "g1:c1", 1))
+
+	waitForFinished(t, downloader, "g1:c1")
+	waitForFinished(t, downloader2, "g1:c1")
+
+	ends := endsQ2(t, results.GetSent())
+	if len(ends) != 1 || ends[0] != "g1" {
+		t.Errorf("expected one end of Q2 to g1, got %v", ends)
+	}
+}
+
+func TestDownloaderRetriesEndWhenSendFails(t *testing.T) {
+	results := middlewaretest.New()
+	downloader, input, control := createDownload(t, 1, 1, newWikimedia(nil), results)
+	control.Subscribe(control)
+	runDownloaders(t, []*Downloader{downloader}, []*middlewaretest.FakeMiddleware{input})
+
+	// a client without articles, so the only send to results is the end
+	results.FailSends(1)
+	input.Deliver(imagesEOF(t, "g1:c1", 0))
+
+	waitForFinished(t, downloader, "g1:c1")
+
+	ends := endsQ2(t, results.GetSent())
+	if len(ends) != 1 {
+		t.Errorf("expected the end of Q2 to be sent after the failure, got %v", ends)
 	}
 }
