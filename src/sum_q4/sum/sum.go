@@ -20,7 +20,6 @@ type SumConfig struct {
 	MomPort         int
 	WordsExchange   string
 	WordsQueue      string
-	Top20Exchange   string
 	Top20Amount     int
 	SumPrefix       string
 	TokenizerAmount int

@@ -212,8 +212,13 @@ services:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
       - WORDS_EXCHANGE=Words
-      - SUM_PARTIALS_EXCHANGE=sum_partials
-      - PARTITIONS_R=3
+      - WORDS_QUEUE=words.sum_q4
+      - SUM_PREFIX=sum_q4
+      - TOKENIZER_AMOUNT=1
+      - TOP20_PREFIX=top20
+      - TOP20_AMOUNT=3
+      - REPLICA_ID=1
+      - LOG_LEVEL=info
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -228,11 +233,11 @@ services:
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
-      - PARTITION_ID=0
-      - PARTITIONS_R=3
-      - QUEUE_NAME=sum_0
-      - SUM_PARTIALS_EXCHANGE=sum_partials
+      - REPLICA_ID=1
+      - TOP20_PREFIX=top20
+      - SUM_AMOUNT=1
       - TOP20_PARCIAL_QUEUE=top20_parcial
+      - LOG_LEVEL=info
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -247,11 +252,11 @@ services:
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
-      - PARTITION_ID=1
-      - PARTITIONS_R=3
-      - QUEUE_NAME=sum_1
-      - SUM_PARTIALS_EXCHANGE=sum_partials
+      - REPLICA_ID=2
+      - TOP20_PREFIX=top20
+      - SUM_AMOUNT=1
       - TOP20_PARCIAL_QUEUE=top20_parcial
+      - LOG_LEVEL=info
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -266,11 +271,11 @@ services:
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
-      - PARTITION_ID=2
-      - PARTITIONS_R=3
-      - QUEUE_NAME=sum_2
-      - SUM_PARTIALS_EXCHANGE=sum_partials
+      - REPLICA_ID=3
+      - TOP20_PREFIX=top20
+      - SUM_AMOUNT=1
       - TOP20_PARCIAL_QUEUE=top20_parcial
+      - LOG_LEVEL=info
     depends_on:
       rabbitmq:
         condition: service_healthy

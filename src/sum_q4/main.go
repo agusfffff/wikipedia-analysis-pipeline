@@ -46,9 +46,9 @@ func loadConfig() (sum.SumConfig, error) {
 		return sum.SumConfig{}, errors.New("TOKENIZER_AMOUNT environment variable is required and must be a positive number")
 	}
 
-	top20Exchange := os.Getenv("TOP20_EXCHANGE")
-	if top20Exchange == "" {
-		return sum.SumConfig{}, errors.New("TOP20_EXCHANGE environment variable is required")
+	top20Prefix := os.Getenv("TOP20_PREFIX")
+	if top20Prefix == "" {
+		return sum.SumConfig{}, errors.New("TOP20_PREFIX environment variable is required")
 	}
 
 	top20Amount, err := strconv.Atoi(os.Getenv("TOP20_AMOUNT"))
@@ -62,7 +62,7 @@ func loadConfig() (sum.SumConfig, error) {
 		MomPort:         momPort,
 		WordsExchange:   wordsExchange,
 		WordsQueue:      wordsQueue,
-		Top20Exchange:   top20Exchange,
+		Top20Prefix:     top20Prefix,
 		Top20Amount:     top20Amount,
 		SumPrefix:       sumPrefix,
 		TokenizerAmount: tokenizerAmount,
@@ -84,7 +84,7 @@ func createMiddlewares(config sum.SumConfig) (middleware.Middleware, middleware.
 		return nil, nil, nil, err
 	}
 
-	top20exchange, err := middleware.CreateQueueMiddleware(config.Top20Exchange, connSettings)
+	top20exchange, err := middleware.CreateExchangeMiddleware(config.Top20Prefix, nil, connSettings)
 	if err != nil {
 		inputExchange.Close()
 		controlExchange.Close()
@@ -101,7 +101,7 @@ func run() int {
 		return 1
 	}
 
-	if err := logging.Init("count_words", config.Id); err != nil {
+	if err := logging.Init("sum_q4", config.Id); err != nil {
 		slog.Error("While initializing logs", "err", err)
 		return 1
 	}
@@ -117,7 +117,7 @@ func run() int {
 	slog.Info("node started")
 
 	if err := server.Run(); err != nil {
-		slog.Error("While running count words", "err", err)
+		slog.Error("While running sum", "err", err)
 		return 1
 	}
 
