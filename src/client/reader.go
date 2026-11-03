@@ -120,7 +120,38 @@ func NewCSVFileReader(filePath string) (*CSVReader, error) {
 	return r, nil
 }
 
+// multiReader chains several DatasetReaders, reading them in order and
+// moving to the next one when the current returns io.EOF.
+type multiReader struct {
+	readers []DatasetReader
+	idx     int
+}
+
+func (m *multiReader) ReadBatch(batchSize int) ([]model.RawArticle, error) {
+	for m.idx < len(m.readers) {
+		batch, err := m.readers[m.idx].ReadBatch(batchSize)
+		if errors.Is(err, io.EOF) {
+			_ = m.readers[m.idx].Close()
+			m.idx++
+			continue
+		}
+		return batch, err
+	}
+	return nil, io.EOF
+}
+
+func (m *multiReader) Close() error {
+	var firstErr error
+	for _, r := range m.readers {
+		if err := r.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
 // NewDatasetReader opens a dataset by path (supporting directories, .parquet, or .csv).
+// A directory is read as every supported file it contains, in name order.
 func NewDatasetReader(path string) (DatasetReader, error) {
 	info, err := os.Stat(path)
 	if err != nil {
@@ -132,17 +163,15 @@ func NewDatasetReader(path string) (DatasetReader, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to read dataset directory %s: %w", path, err)
 		}
-		// First check for parquet files (.parquet)
-		for _, entry := range entries {
-			if !entry.IsDir() && strings.HasSuffix(strings.ToLower(entry.Name()), ".parquet") {
-				return NewParquetFileReader(filepath.Join(path, entry.Name()))
-			}
+		if readers := openDirEntries(entries, path, ".parquet", func(p string) (DatasetReader, error) {
+			return NewParquetFileReader(p)
+		}); readers != nil {
+			return readers, nil
 		}
-		// Fallback check for csv files (.csv)
-		for _, entry := range entries {
-			if !entry.IsDir() && strings.HasSuffix(strings.ToLower(entry.Name()), ".csv") {
-				return NewCSVFileReader(filepath.Join(path, entry.Name()))
-			}
+		if readers := openDirEntries(entries, path, ".csv", func(p string) (DatasetReader, error) {
+			return NewCSVFileReader(p)
+		}); readers != nil {
+			return readers, nil
 		}
 		return nil, fmt.Errorf("no supported dataset files (.parquet or .csv) found in %s", path)
 	}
@@ -155,6 +184,34 @@ func NewDatasetReader(path string) (DatasetReader, error) {
 		return NewCSVFileReader(path)
 	}
 	return nil, fmt.Errorf("unsupported dataset format %q (supported: .parquet, .csv)", ext)
+}
+
+// openDirEntries builds DatasetReaders for every entry with the given suffix.
+// Entries from os.ReadDir arrive in filename order, so the dataset is read in
+// a deterministic sequence. Returns nil when no file matches.
+func openDirEntries(entries []os.DirEntry, dir, suffix string, open func(string) (DatasetReader, error)) DatasetReader {
+	var readers []DatasetReader
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), suffix) {
+			continue
+		}
+		r, err := open(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			for _, opened := range readers {
+				_ = opened.Close()
+			}
+			return nil
+		}
+		readers = append(readers, r)
+	}
+	switch len(readers) {
+	case 0:
+		return nil
+	case 1:
+		return readers[0]
+	default:
+		return &multiReader{readers: readers}
+	}
 }
 
 // Close closes the underlying dataset file if applicable.

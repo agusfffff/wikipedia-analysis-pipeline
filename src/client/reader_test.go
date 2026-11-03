@@ -251,3 +251,74 @@ func TestParquetReader_DirectoryAndFile(t *testing.T) {
 		t.Fatalf("Failed to read from file parquet dataset: len=%d, err=%v", len(batchFile), err)
 	}
 }
+
+func readAllArticles(t *testing.T, r DatasetReader, batchSize int) []model.RawArticle {
+	t.Helper()
+	var all []model.RawArticle
+	for {
+		batch, err := r.ReadBatch(batchSize)
+		if errors.Is(err, io.EOF) {
+			return all
+		}
+		if err != nil {
+			t.Fatalf("ReadBatch failed: %v", err)
+		}
+		all = append(all, batch...)
+	}
+}
+
+func TestNewDatasetReader_ReadsAllParquetFilesInDir(t *testing.T) {
+	tempDir := t.TempDir()
+	articles := sampleRawArticles()
+
+	// Two parquet files in the same directory; batchSize 2 forces reads that
+	// span the file boundary (2 + 1 in file A, then 3 in file B).
+	if err := createTestParquetFile(filepath.Join(tempDir, "a.parquet"), articles[:2]); err != nil {
+		t.Fatalf("Failed to create parquet file A: %v", err)
+	}
+	if err := createTestParquetFile(filepath.Join(tempDir, "b.parquet"), articles[2:]); err != nil {
+		t.Fatalf("Failed to create parquet file B: %v", err)
+	}
+
+	reader, err := NewDatasetReader(tempDir)
+	if err != nil {
+		t.Fatalf("NewDatasetReader(dir) failed: %v", err)
+	}
+	defer reader.Close()
+
+	got := readAllArticles(t, reader, 2)
+	if len(got) != len(articles) {
+		t.Fatalf("Expected %d articles across both files, got %d", len(articles), len(got))
+	}
+	for i, want := range articles {
+		if got[i].Identifier != want.Identifier || got[i].Name != want.Name {
+			t.Errorf("Article %d = %+v, want %+v", i, got[i], want)
+		}
+	}
+}
+
+func TestNewDatasetReader_ReadsAllCSVFilesInDir(t *testing.T) {
+	tempDir := t.TempDir()
+	rows := strings.Split(strings.TrimSuffix(sampleCSVContent(), "\n"), "\n")
+
+	if err := os.WriteFile(filepath.Join(tempDir, "a.csv"), []byte(strings.Join(rows[:2], "\n")+"\n"), 0644); err != nil {
+		t.Fatalf("Failed to create csv file A: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(tempDir, "b.csv"), []byte(rows[0]+"\n"+strings.Join(rows[2:], "\n")+"\n"), 0644); err != nil {
+		t.Fatalf("Failed to create csv file B: %v", err)
+	}
+
+	reader, err := NewDatasetReader(tempDir)
+	if err != nil {
+		t.Fatalf("NewDatasetReader(dir) failed: %v", err)
+	}
+	defer reader.Close()
+
+	got := readAllArticles(t, reader, 2)
+	if len(got) != 3 {
+		t.Fatalf("Expected 3 articles across both csv files, got %d", len(got))
+	}
+	if got[2].Identifier != 1003 {
+		t.Errorf("Article 3 = %+v, want Isaac Newton (1003)", got[2])
+	}
+}

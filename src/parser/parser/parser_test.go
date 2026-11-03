@@ -106,6 +106,31 @@ func startParser(t *testing.T, input middleware.Middleware, publisher middleware
 	})
 }
 
+func TestForwardsEOFToEofKey(t *testing.T) {
+	input := middlewaretest.New()
+	publisher := middlewaretest.New()
+	startParser(t, input, publisher)
+
+	eof, err := inner.SerializeArticlesBatch("c1", nil, true)
+	if err != nil {
+		t.Fatalf("serializing EOF batch: %v", err)
+	}
+	input.Deliver(*eof)
+
+	sent := middlewaretest.WaitForSent(t, publisher, 1)
+	if sent[0].Key != "eof" {
+		t.Errorf("EOF published with key %q, want %q", sent[0].Key, "eof")
+	}
+
+	clientID, articles, isEOF, err := inner.DeserializeParsedArticlesBatch(&sent[0].Msg)
+	if err != nil {
+		t.Fatalf("deserializing forwarded EOF: %v", err)
+	}
+	if clientID != "c1" || !isEOF || len(articles) != 0 {
+		t.Errorf("forwarded EOF = (client %q, isEOF %v, %d articles), want (c1, true, 0)", clientID, isEOF, len(articles))
+	}
+}
+
 func TestPublishesOneBatchPerRoutingKey(t *testing.T) {
 	input := middlewaretest.New()
 	publisher := middlewaretest.New()

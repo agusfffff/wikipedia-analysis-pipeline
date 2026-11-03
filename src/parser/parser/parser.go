@@ -13,6 +13,10 @@ import (
 	"tp-wikimedia/common/model"
 )
 
+// EOFRoutingKey is the topic routing key used to forward a client's end of
+// stream to every results node regardless of its article filters.
+const EOFRoutingKey = "eof"
+
 var bioSectionNames = map[string]bool{
 	"biography":  true,
 	"biographie": true,
@@ -46,7 +50,14 @@ func (p *Parser) process(msg middleware.Message) error {
 	}
 
 	if isEOF {
-		slog.Info("EOF received, nothing published", "client", clientID)
+		slog.Info("EOF received, forwarding to results nodes", "client", clientID)
+		eofMsg, err := inner.SerializeParsedArticlesBatch(clientID, nil, true)
+		if err != nil {
+			return fmt.Errorf("serializing EOF batch for client %s: %w", clientID, err)
+		}
+		if err := p.publisher.SendWithKey(*eofMsg, EOFRoutingKey); err != nil {
+			return fmt.Errorf("publishing EOF batch for client %s: %w", clientID, err)
+		}
 		return nil
 	}
 

@@ -52,6 +52,26 @@ services:
     networks:
       - distri_net
 
+  results_q1:
+    build:
+      context: ./src
+      dockerfile: results_q1/Dockerfile
+    container_name: results_q1
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - PARSED_ARTICLES_EXCHANGE=parsed_articles
+      - Q1_QUEUE=q1_results
+      - RESULTS_EXCHANGE=results
+      - GATEWAY_ROUTING_KEY=gateway_1
+      - REPLICA_ID=1
+      - NUM_REPLICAS=1
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - distri_net
+
   tokenizer:
     build:
       context: ./src
