@@ -16,15 +16,32 @@ services:
     networks:
       - distri_net
 
+  router:
+    build:
+      context: ./src
+      dockerfile: router/Dockerfile
+    container_name: router
+    ports:
+      - "8000:8000"
+    environment:
+      - ROUTER_PORT=8000
+      - GATEWAY_HOSTS=gateway_1:8001,gateway_2:8002
+    depends_on:
+      - gateway_1
+      - gateway_2
+    networks:
+      - distri_net
+
   gateway_1:
     build:
       context: ./src
       dockerfile: gateway/Dockerfile
     container_name: gateway_1
     ports:
-      - "8000:8000"
+      - "8001:8001"
     environment:
-      - GATEWAY_PORT=8000
+      - GATEWAY_ID=gateway_1
+      - GATEWAY_PORT=8001
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
       - ARTICLES_QUEUE=Articles
@@ -42,9 +59,10 @@ services:
       dockerfile: gateway/Dockerfile
     container_name: gateway_2
     ports:
-      - "8001:8000"
+      - "8002:8002"
     environment:
-      - GATEWAY_PORT=8000
+      - GATEWAY_ID=gateway_2
+      - GATEWAY_PORT=8002
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
       - ARTICLES_QUEUE=Articles
@@ -393,8 +411,8 @@ services:
       dockerfile: client/Dockerfile
     container_name: client_1
     environment:
-      - GATEWAY_HOSTS=gateway_1,gateway_2
-      - GATEWAY_PORT=8000
+      - ROUTER_HOST=router
+      - ROUTER_PORT=8000
       - DATA_DIR=/data
       - OUTPUT_DIR=/output/client_1
       - BATCH_SIZE=500
@@ -402,8 +420,7 @@ services:
       - ./datasets:/data:ro
       - ./output:/output:rw
     depends_on:
-      - gateway_1
-      - gateway_2
+      - router
     networks:
       - distri_net
 
@@ -413,8 +430,8 @@ services:
       dockerfile: client/Dockerfile
     container_name: client_2
     environment:
-      - GATEWAY_HOSTS=gateway_1,gateway_2
-      - GATEWAY_PORT=8000
+      - ROUTER_HOST=router
+      - ROUTER_PORT=8000
       - DATA_DIR=/data
       - OUTPUT_DIR=/output/client_2
       - BATCH_SIZE=500
@@ -422,8 +439,7 @@ services:
       - ./datasets:/data:ro
       - ./output:/output:rw
     depends_on:
-      - gateway_1
-      - gateway_2
+      - router
     networks:
       - distri_net
 
@@ -433,8 +449,8 @@ services:
       dockerfile: client/Dockerfile
     container_name: client_3
     environment:
-      - GATEWAY_HOSTS=gateway_1,gateway_2
-      - GATEWAY_PORT=8000
+      - ROUTER_HOST=router
+      - ROUTER_PORT=8000
       - DATA_DIR=/data
       - OUTPUT_DIR=/output/client_3
       - BATCH_SIZE=500
@@ -442,8 +458,7 @@ services:
       - ./datasets:/data:ro
       - ./output:/output:rw
     depends_on:
-      - gateway_1
-      - gateway_2
+      - router
     networks:
       - distri_net
 

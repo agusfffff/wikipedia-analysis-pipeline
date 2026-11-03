@@ -16,15 +16,31 @@ services:
     networks:
       - distri_net
 
+  router:
+    build:
+      context: ./src
+      dockerfile: router/Dockerfile
+    container_name: router
+    ports:
+      - "8000:8000"
+    environment:
+      - ROUTER_PORT=8000
+      - GATEWAY_HOSTS=gateway:8001
+    depends_on:
+      - gateway
+    networks:
+      - distri_net
+
   gateway:
     build:
       context: ./src
       dockerfile: gateway/Dockerfile
     container_name: gateway
     ports:
-      - "8000:8000"
+      - "8001:8001"
     environment:
-      - GATEWAY_PORT=8000
+      - GATEWAY_ID=gateway
+      - GATEWAY_PORT=8001
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
       - ARTICLES_QUEUE=Articles
@@ -355,8 +371,8 @@ services:
       dockerfile: client/Dockerfile
     container_name: client_1
     environment:
-      - GATEWAY_HOSTS=gateway
-      - GATEWAY_PORT=8000
+      - ROUTER_HOST=router
+      - ROUTER_PORT=8000
       - DATA_DIR=/data
       - OUTPUT_DIR=/output
       - BATCH_SIZE=500
@@ -364,7 +380,7 @@ services:
       - ./datasets:/data:ro
       - ./output:/output:rw
     depends_on:
-      - gateway
+      - router
     networks:
       - distri_net
 
