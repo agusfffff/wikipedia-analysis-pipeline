@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"strconv"
 	"sync"
+	"tp-wikimedia/common/stageeof"
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/shutdown"
@@ -25,25 +26,12 @@ type CountWordsConfig struct {
 	TokenizerAmount  int
 }
 
-type report struct {
-	received uint32
-	eofs     uint32
-	expected uint32
-}
-
 // partial is the state of a client
-// The counters only cover what was received: the client is finished when
-// the sum of the reports of every replica closes (EOFs of every tokenizer consumed and
-// sum of expected from tokenizers == sum of received by every countwords)
 type partial struct {
 	queue2021 middleware.Middleware
 	sent2020  uint32
 	sent2021  uint32
-	received  uint32
-	closed    bool
-	eofs      uint32
-	expected  uint32
-	reports   map[int]report
+	eof       stageeof.Client
 }
 
 type CountWords struct {
@@ -133,7 +121,8 @@ func (countwords *CountWords) handleControlMessage(msg middleware.Message, ack f
 	}
 	slog.Debug("report received", "client", clientId, "origin", replicaId, "received", received, "eofs", eofs, "expected", expected)
 
-	err = countwords.handleReport(clientId, replicaId, received, eofs, expected)
+	report := stageeof.Report{Received: received, EOFs: eofs, Expected: expected}
+	err = countwords.handleReport(clientId, replicaId, report)
 	if err != nil {
 		slog.Error("While handling control message", "client", clientId, "err", err)
 		nack()
@@ -158,21 +147,17 @@ func (countwords *CountWords) handleEndOfRecordMessage(clientId string, expected
 	if err != nil {
 		return err
 	}
-	next := *p
-	next.closed = true
-	next.eofs++
-	next.expected += expected
-	if err := countwords.sendReport(clientId, &next); err != nil {
+	next := p.eof.EOF(expected)
+	if err := countwords.sendReport(clientId, next.Report()); err != nil {
 		return fmt.Errorf("while sending report: %w", err)
 	}
-	*p = next
+	p.eof = next
 	return nil
 }
 
-// (keeps the last count of each replica if repeated)
-// When all the Tokenizer EOFs are consumed and received == expected (every batch of the
-// client was processed): this replica sends its own EOF to both queues and sets client as finished
-func (countwords *CountWords) handleReport(clientId string, replicaId int, received, eofs, expected uint32) error {
+// When every batch of the client was processed: this replica sends its own EOF
+// to both queues and sets client as finished
+func (countwords *CountWords) handleReport(clientId string, replicaId int, report stageeof.Report) error {
 	countwords.mu.Lock()
 	defer countwords.mu.Unlock()
 
@@ -185,30 +170,18 @@ func (countwords *CountWords) handleReport(clientId string, replicaId int, recei
 		return err
 	}
 
-	last, ok := p.reports[replicaId]
-	if !ok || received >= last.received && eofs >= last.eofs {
-		p.reports[replicaId] = report{received: received, eofs: eofs, expected: expected}
-	}
-
-	if !p.closed {
-		if err := countwords.sendReport(clientId, p); err != nil {
+	next, publish, done := p.eof.Merge(replicaId, report)
+	if publish {
+		if err := countwords.sendReport(clientId, next.Report()); err != nil {
 			return err
 		}
-		p.closed = true
 	}
-
-	var totalReceived, totalEOFs, totalExpected uint32
-	for _, r := range p.reports {
-		totalReceived += r.received
-		totalEOFs += r.eofs
-		totalExpected += r.expected
-	}
-	if totalEOFs != uint32(countwords.tokenizerAmount) || totalReceived != totalExpected {
+	p.eof = next
+	if !done {
 		return nil
 	}
 
-	slog.Info("client flushed", "client", clientId, "received", p.received, "eofs", totalEOFs,
-		"expected", totalExpected, "sent2020", p.sent2020, "sent2021", p.sent2021)
+	slog.Info("client flushed", "client", clientId, "report", p.eof.Report(), "sent2020", p.sent2020, "sent2021", p.sent2021)
 	if err := countwords.sendEOFs(clientId, p); err != nil {
 		return err
 	}
@@ -222,8 +195,8 @@ func (countwords *CountWords) handleReport(clientId string, replicaId int, recei
 }
 
 // publishes the count to every replica (including this one)
-func (countwords *CountWords) sendReport(clientId string, p *partial) error {
-	message, err := inner.SerializeStageEOF(clientId, countwords.id, p.received, p.eofs, p.expected)
+func (countwords *CountWords) sendReport(clientId string, r stageeof.Report) error {
+	message, err := inner.SerializeStageEOF(clientId, countwords.id, r.Received, r.EOFs, r.Expected)
 	if err != nil {
 		return err
 	}
@@ -305,13 +278,13 @@ func (countwords *CountWords) handleDataMessage(clientId string, items []inner.T
 		next.sent2021++
 	}
 
-	next.received++
-
-	if next.closed {
-		if err := countwords.sendReport(clientId, &next); err != nil {
+	eof, publish := next.eof.Received()
+	if publish {
+		if err := countwords.sendReport(clientId, eof.Report()); err != nil {
 			return err
 		}
 	}
+	next.eof = eof
 
 	*p = next
 	return nil
@@ -331,7 +304,7 @@ func (countwords *CountWords) getPartial(clientId string) (*partial, error) {
 		if err != nil {
 			return nil, err
 		}
-		p = &partial{queue2021: queue, reports: make(map[int]report)}
+		p = &partial{queue2021: queue, eof: stageeof.New(countwords.tokenizerAmount)}
 		countwords.clientPartials[clientId] = p
 	}
 	return p, nil

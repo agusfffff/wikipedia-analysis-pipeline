@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"tp-wikimedia/common/stageeof"
 	"tp-wikimedia/common/messageprotocol/external"
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
@@ -55,22 +56,6 @@ type DownloaderConfig struct {
 	FilterBioAmount  int
 }
 
-type report struct {
-	received uint32
-	eofs     uint32
-	expected uint32
-}
-
-// partial keeps eofs and expected only for the EOFs this replica consumed: the totals come
-// from adding up the reports of every replica
-type partial struct {
-	received uint32
-	closed   bool
-	eofs     uint32
-	expected uint32
-	reports  map[int]report
-}
-
 type Downloader struct {
 	id              int
 	userAgent       string
@@ -80,7 +65,7 @@ type Downloader struct {
 	controlExchange middleware.Middleware
 	resultsExchange middleware.Middleware
 	mu              sync.Mutex
-	clientPartials  map[string]*partial
+	clientPartials  map[string]*stageeof.Client
 	finishedClients map[string]struct{}
 	pauseMu         sync.Mutex
 	pausedUntil     time.Time
@@ -95,7 +80,7 @@ func NewDownloader(config DownloaderConfig, httpClient *http.Client, inputQueue,
 		inputQueue:      inputQueue,
 		controlExchange: controlExchange,
 		resultsExchange: resultsExchange,
-		clientPartials:  make(map[string]*partial),
+		clientPartials:  make(map[string]*stageeof.Client),
 		finishedClients: make(map[string]struct{}),
 	}
 }
@@ -166,8 +151,8 @@ func (downloader *Downloader) handleControlMessage(msg middleware.Message, ack f
 		return
 	}
 	slog.Debug("report received", "client", clientId, "origin", replicaId, "received", received, "eofs", eofs, "expected", expected)
-
-	err = downloader.handleReport(clientId, replicaId, received, eofs, expected)
+	report := stageeof.Report{Received: received, EOFs: eofs, Expected: expected}
+	err = downloader.handleReport(clientId, replicaId, report)
 	if err != nil {
 		slog.Error("While handling control message", "client", clientId, "err", err)
 		nack()
@@ -189,20 +174,16 @@ func (downloader *Downloader) handleEndOfRecordMessage(clientId string, expected
 	}
 
 	p := downloader.getPartial(clientId)
-	next := *p
-	next.closed = true
-	next.eofs++
-	next.expected += expected
-	if err := downloader.sendReport(clientId, &next); err != nil {
+	next := p.EOF(expected)
+	if err := downloader.sendReport(clientId, next.Report()); err != nil {
 		return fmt.Errorf("while sending report: %w", err)
 	}
 	*p = next
 	return nil
 }
 
-// keeps the last count of each replica: When all the EOFs are recv and
-// received == expected, every batch of the client was processed
-func (downloader *Downloader) handleReport(clientId string, replicaId int, received, eofs, expected uint32) error {
+// When every batch of the client was processed: this replica sends the end of Q2 and sets client as finished
+func (downloader *Downloader) handleReport(clientId string, replicaId int, report stageeof.Report) error {
 	downloader.mu.Lock()
 	defer downloader.mu.Unlock()
 
@@ -211,25 +192,14 @@ func (downloader *Downloader) handleReport(clientId string, replicaId int, recei
 	}
 
 	p := downloader.getPartial(clientId)
-	last, ok := p.reports[replicaId]
-	if !ok || received >= last.received && eofs >= last.eofs {
-		p.reports[replicaId] = report{received: received, eofs: eofs, expected: expected}
-	}
-
-	if !p.closed {
-		if err := downloader.sendReport(clientId, p); err != nil {
+	next, publish, done := p.Merge(replicaId, report)
+	if publish {
+		if err := downloader.sendReport(clientId, next.Report()); err != nil {
 			return err
 		}
-		p.closed = true
 	}
-
-	var totalReceived, totalEOFs, totalExpected uint32
-	for _, r := range p.reports {
-		totalReceived += r.received
-		totalEOFs += r.eofs
-		totalExpected += r.expected
-	}
-	if totalEOFs != uint32(downloader.filterBioAmount) || totalReceived != totalExpected {
+	*p = next
+	if !done {
 		return nil
 	}
 
@@ -244,7 +214,7 @@ func (downloader *Downloader) handleReport(clientId string, replicaId int, recei
 		}
 	}
 
-	slog.Info("client finished", "client", clientId, "received", p.received, "eofs", totalEOFs, "expected", totalExpected)
+	slog.Info("client finished", "client", clientId, "report", p.Report())
 	delete(downloader.clientPartials, clientId)
 	downloader.finishedClients[clientId] = struct{}{}
 
@@ -252,8 +222,8 @@ func (downloader *Downloader) handleReport(clientId string, replicaId int, recei
 }
 
 // publishes the count to every replica (including this one)
-func (downloader *Downloader) sendReport(clientId string, p *partial) error {
-	message, err := inner.SerializeStageEOF(clientId, downloader.id, p.received, p.eofs, p.expected)
+func (downloader *Downloader) sendReport(clientId string, r stageeof.Report) error {
+	message, err := inner.SerializeStageEOF(clientId, downloader.id, r.Received, r.EOFs, r.Expected)
 	if err != nil {
 		return err
 	}
@@ -295,15 +265,12 @@ func (downloader *Downloader) handleDataMessage(clientId string, items []inner.I
 	defer downloader.mu.Unlock()
 
 	p := downloader.getPartial(clientId)
-	next := *p
-	next.received++
-
-	if next.closed {
-		if err := downloader.sendReport(clientId, &next); err != nil {
+	next, publish := p.Received()
+	if publish {
+		if err := downloader.sendReport(clientId, next.Report()); err != nil {
 			return err
 		}
 	}
-
 	*p = next
 	return nil
 }
@@ -452,10 +419,11 @@ func (downloader *Downloader) isFinished(clientId string) bool {
 }
 
 // must be called with mu held
-func (downloader *Downloader) getPartial(clientId string) *partial {
+func (downloader *Downloader) getPartial(clientId string) *stageeof.Client {
 	p, ok := downloader.clientPartials[clientId]
 	if !ok {
-		p = &partial{reports: make(map[int]report)}
+		c := stageeof.New(downloader.filterBioAmount)
+		p = &c
 		downloader.clientPartials[clientId] = p
 	}
 	return p

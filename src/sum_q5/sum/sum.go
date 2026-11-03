@@ -5,6 +5,7 @@ import (
 	"hash/fnv"
 	"log/slog"
 	"sync"
+	"tp-wikimedia/common/stageeof"
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/shutdown"
@@ -24,22 +25,10 @@ type SumConfig struct {
 	CountWordsAmount int
 }
 
-type report struct {
-	received uint32
-	eofs     uint32
-	expected uint32
-}
-
-// partial keeps eofs and expected only for the EOFs this replica consumed: the totals come
-// from adding up the reports of every replica
 type partial struct {
-	sum      int64
-	n        int64
-	received uint32
-	closed   bool
-	eofs     uint32
-	expected uint32
-	reports  map[int]report
+	sum int64
+	n   int64
+	eof stageeof.Client
 }
 
 type Sum struct {
@@ -128,8 +117,8 @@ func (sum *Sum) handleControlMessage(msg middleware.Message, ack func(), nack fu
 		return
 	}
 	slog.Debug("report received", "client", clientId, "origin", replicaId, "received", received, "eofs", eofs, "expected", expected)
-
-	err = sum.handleReport(clientId, replicaId, received, eofs, expected)
+	report := stageeof.Report{Received: received, EOFs: eofs, Expected: expected}
+	err = sum.handleReport(clientId, replicaId, report)
 	if err != nil {
 		slog.Error("While handling control message", "client", clientId, "err", err)
 		nack()
@@ -153,21 +142,16 @@ func (sum *Sum) handleEndOfRecordMessage(clientId string, expected uint32) error
 	}
 
 	p := sum.getPartial(clientId)
-	next := *p
-	next.closed = true
-	next.eofs++
-	next.expected += expected
-	if err := sum.sendReport(clientId, &next); err != nil {
+	next := p.eof.EOF(expected)
+	if err := sum.sendReport(clientId, next.Report()); err != nil {
 		return fmt.Errorf("while sending report: %w", err)
 	}
-	*p = next
+	p.eof = next
 	return nil
 }
 
-// keeps the last count of each replica: When all the CountWords EOFs are consumed and
-// received ==  expected, every batch of the client was processed: this replica
-// flushes and sets client as finished
-func (sum *Sum) handleReport(clientId string, replicaId int, received, eofs, expected uint32) error {
+// When every batch of the client was processed: this replica flushes and sets client as finished
+func (sum *Sum) handleReport(clientId string, replicaId int, report stageeof.Report) error {
 	sum.mu.Lock()
 	defer sum.mu.Unlock()
 
@@ -176,30 +160,18 @@ func (sum *Sum) handleReport(clientId string, replicaId int, received, eofs, exp
 	}
 
 	p := sum.getPartial(clientId)
-	last, ok := p.reports[replicaId]
-	if !ok || received >= last.received && eofs >= last.eofs {
-		p.reports[replicaId] = report{received: received, eofs: eofs, expected: expected}
-	}
-
-	if !p.closed {
-		if err := sum.sendReport(clientId, p); err != nil {
+	next, publish, done := p.eof.Merge(replicaId, report)
+	if publish {
+		if err := sum.sendReport(clientId, next.Report()); err != nil {
 			return err
 		}
-		p.closed = true
 	}
-
-	var totalReceived, totalEOFs, totalExpected uint32
-	for _, r := range p.reports {
-		totalReceived += r.received
-		totalEOFs += r.eofs
-		totalExpected += r.expected
-	}
-	if totalEOFs != uint32(sum.countWordsAmount) || totalReceived != totalExpected {
+	p.eof = next
+	if !done {
 		return nil
 	}
 
-	slog.Info("client flushed", "client", clientId, "received", p.received, "eofs", totalEOFs,
-		"expected", totalExpected, "sum", p.sum, "n", p.n)
+	slog.Info("client flushed", "client", clientId, "report", p.eof.Report(), "sum", p.sum, "n", p.n)
 	if err := sum.sendToJoin(clientId, p); err != nil {
 		return err
 	}
@@ -209,8 +181,8 @@ func (sum *Sum) handleReport(clientId string, replicaId int, received, eofs, exp
 }
 
 // publishes the count to every replica (including this one)
-func (sum *Sum) sendReport(clientId string, p *partial) error {
-	message, err := inner.SerializeStageEOF(clientId, sum.id, p.received, p.eofs, p.expected)
+func (sum *Sum) sendReport(clientId string, r stageeof.Report) error {
+	message, err := inner.SerializeStageEOF(clientId, sum.id, r.Received, r.EOFs, r.Expected)
 	if err != nil {
 		return err
 	}
@@ -250,13 +222,13 @@ func (sum *Sum) handleDataMessage(clientId string, batchSum int64, n int64) erro
 
 	next.sum += batchSum
 	next.n += n
-	next.received++
-
-	if next.closed {
-		if err := sum.sendReport(clientId, &next); err != nil {
+	eof, publish := next.eof.Received()
+	if publish {
+		if err := sum.sendReport(clientId, eof.Report()); err != nil {
 			return err
 		}
 	}
+	next.eof = eof
 
 	*p = next
 	return nil
@@ -272,7 +244,7 @@ func (sum *Sum) isFinished(clientId string) bool {
 func (sum *Sum) getPartial(clientId string) *partial {
 	p, ok := sum.clientPartials[clientId]
 	if !ok {
-		p = &partial{reports: make(map[int]report)}
+		p = &partial{eof: stageeof.New(sum.countWordsAmount)}
 		sum.clientPartials[clientId] = p
 	}
 	return p
