@@ -320,12 +320,14 @@ func DeserializeSplitWordsBatch(message *middleware.Message) (string, int, []Wor
 // Sum Q4 Batch (SumQ4 -> sum_partials exchange -> Top20Reducer)
 
 // SerializeSumQ4Batch serializes partitioned word counts in binary format.
-func SerializeSumQ4Batch(clientID string, partition int, counts []WordCountPair, isEOF bool) (*middleware.Message, error) {
+// The EOF carries in expected the batches this replica sent to the partition.
+func SerializeSumQ4Batch(clientID string, origin int, counts []WordCountPair, isEOF bool, expected uint32) (*middleware.Message, error) {
 	w := newBinaryWriter()
 	w.WriteByte(InnerMsgSumQ4Batch)
 	w.WriteString(clientID)
-	w.WriteUint32(uint32(partition))
+	w.WriteUint32(uint32(origin))
 	w.WriteBool(isEOF)
+	w.WriteUint32(expected)
 	w.WriteUint32(uint32(len(counts)))
 
 	for _, count := range counts {
@@ -337,15 +339,16 @@ func SerializeSumQ4Batch(clientID string, partition int, counts []WordCountPair,
 }
 
 // DeserializeSumQ4Batch extracts word count pairs from a binary middleware message.
-func DeserializeSumQ4Batch(message *middleware.Message) (string, int, []WordCountPair, bool, error) {
+func DeserializeSumQ4Batch(message *middleware.Message) (string, int, []WordCountPair, bool, uint32, error) {
 	r := newBinaryReader([]byte(message.Body))
 	if err := r.ExpectByte(InnerMsgSumQ4Batch); err != nil {
-		return "", 0, nil, false, err
+		return "", 0, nil, false, 0, err
 	}
 
 	clientID := r.ReadString()
-	partition := int(r.ReadUint32())
+	origin := int(r.ReadUint32())
 	isEOF := r.ReadBool()
+	expected := r.ReadUint32()
 	count := r.ReadUint32()
 
 	counts := make([]WordCountPair, count)
@@ -356,9 +359,9 @@ func DeserializeSumQ4Batch(message *middleware.Message) (string, int, []WordCoun
 		}
 	}
 	if err := r.Err(); err != nil {
-		return "", 0, nil, false, err
+		return "", 0, nil, false, 0, err
 	}
-	return clientID, partition, counts, isEOF, nil
+	return clientID, origin, counts, isEOF, expected, nil
 }
 
 // Top 20 Local Batch (Top20Reducer -> top20_parcial queue -> Top20Joiner)
