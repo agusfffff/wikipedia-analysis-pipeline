@@ -143,7 +143,7 @@ func (downloader *Downloader) handleMessage(msg middleware.Message, ack func(), 
 // handle the reports and the pauses for a 429 from replicas
 // if a replica receives a 429, all of them have to pause
 func (downloader *Downloader) handleControlMessage(msg middleware.Message, ack func(), nack func()) {
-	if inner.MessageType(&msg) == inner.InnerMsgDownloadPause {
+	if inner.MessageType(&msg) == inner.MsgDownloadPause {
 		downloader.handlePauseMessage(msg)
 		ack()
 		return

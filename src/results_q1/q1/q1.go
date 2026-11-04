@@ -89,7 +89,7 @@ func (r *ResultsQ1) process(msg middleware.Message) error {
 	}
 
 	switch msg.Body[0] {
-	case inner.InnerMsgParsedEOF:
+	case inner.MsgParsedEOF:
 		clientID, replicaID, q1, _, _, err := inner.DeserializeParsedEOF(&msg)
 		if err != nil {
 			return fmt.Errorf("deserializing ParsedEOF: %w", err)
@@ -98,7 +98,7 @@ func (r *ResultsQ1) process(msg middleware.Message) error {
 		res := r.tracker.RecordUpstreamEOF(clientID, strconv.Itoa(replicaID), q1)
 		return r.act(clientID, res)
 
-	case inner.InnerMsgParsedArticlesBatch:
+	case inner.MsgParsedArticlesBatch:
 		clientID, articles, isEOF, err := inner.DeserializeParsedArticlesBatch(&msg)
 		if err != nil {
 			return fmt.Errorf("deserializing parsed articles batch: %w", err)
@@ -112,7 +112,7 @@ func (r *ResultsQ1) process(msg middleware.Message) error {
 		return r.act(clientID, res)
 
 	default:
-		if msg.Body[0] == inner.InnerMsgStageEOF {
+		if msg.Body[0] == inner.MsgStageEOF:
 			return r.handleReportMessage(msg)
 		}
 		slog.Warn("unknown message type, dropping", "type", msg.Body[0])
