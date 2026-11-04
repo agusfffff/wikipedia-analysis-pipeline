@@ -46,7 +46,6 @@ services:
       - RABBIT_PORT=5672
       - ARTICLES_QUEUE=Articles
       - RESULTS_EXCHANGE=results
-      - CONTROL_EXCHANGE=control
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -66,7 +65,6 @@ services:
       - RABBIT_PORT=5672
       - ARTICLES_QUEUE=Articles
       - RESULTS_EXCHANGE=results
-      - CONTROL_EXCHANGE=control
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -117,7 +115,6 @@ services:
       - PARSED_ARTICLES_EXCHANGE=parsed_articles
       - Q1_QUEUE=q1_results
       - RESULTS_EXCHANGE=results
-      - GATEWAY_ROUTING_KEY=gateway_1
       - REPLICA_ID=1
       - CONTROL_EXCHANGE=q1_control
       - PARSER_QUANTITY=2
@@ -138,7 +135,6 @@ services:
       - ABSTRACT_QUEUE=Abstract
       - WORDS_EXCHANGE=Words
       - REPLICA_ID=1
-      - NUM_REPLICAS=1
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -155,7 +151,6 @@ services:
       - ABSTRACT_QUEUE=Abstract
       - WORDS_EXCHANGE=Words
       - REPLICA_ID=2
-      - NUM_REPLICAS=1
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -173,7 +168,6 @@ services:
       - BIO_QUEUE=Bio
       - IMAGES_QUEUE=Images
       - REPLICA_ID=1
-      - NUM_REPLICAS=1
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -439,7 +433,7 @@ services:
     environment:
       - ROUTER_HOST=router
       - ROUTER_PORT=8000
-      - DATA_DIR=/data
+      - DATA_DIR=/data/full
       - OUTPUT_DIR=/output/client_1
       - BATCH_SIZE=500
     volumes:
@@ -458,7 +452,7 @@ services:
     environment:
       - ROUTER_HOST=router
       - ROUTER_PORT=8000
-      - DATA_DIR=/data
+      - DATA_DIR=/data/full
       - OUTPUT_DIR=/output/client_2
       - BATCH_SIZE=500
     volumes:
@@ -477,7 +471,7 @@ services:
     environment:
       - ROUTER_HOST=router
       - ROUTER_PORT=8000
-      - DATA_DIR=/data
+      - DATA_DIR=/data/full
       - OUTPUT_DIR=/output/client_3
       - BATCH_SIZE=500
     volumes:

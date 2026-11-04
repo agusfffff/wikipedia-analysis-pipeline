@@ -130,19 +130,37 @@ def rabbitmq():
     }
 
 
+def router(gateway_addrs):
+    return {
+        "build": {"context": "./src", "dockerfile": "router/Dockerfile"},
+        "container_name": "router",
+        "ports": ["8000:8000"],
+        "environment": [
+            "ROUTER_PORT=8000",
+            f"GATEWAY_HOSTS={','.join(gateway_addrs)}",
+        ],
+        "depends_on": [addr.split(":")[0] for addr in gateway_addrs],
+        "networks": [NETWORK],
+    }
+
+
 def build_services(cfg):
     services = {"rabbitmq": rabbitmq()}
 
     gateways = [f"gateway_{i}" for i in range(1, cfg["GATEWAY_QUANTITY"] + 1)]
+    gateway_addrs = []
     for i, name in enumerate(gateways, start=1):
-        # every gateway answers on the same port 8000 internally; on the host
-        # each one gets its own port starting at 8000 for external access
+        # gateways are only reachable through the router: no host ports, and
+        # each one listens on its own internal port (8001, 8002, ...)
+        port = 8000 + i
+        gateway_addrs.append(f"{name}:{port}")
         services[name] = node("gateway", RABBIT_ENV + [
-            "GATEWAY_PORT=8000",
+            f"GATEWAY_PORT={port}",
             f"GATEWAY_ID={name}",
             "ARTICLES_QUEUE=Articles",
             "RESULTS_EXCHANGE=results",
-        ], ports=[f"{8000 + i - 1}:8000"])
+        ])
+    services["router"] = router(gateway_addrs)
 
     for i in range(1, cfg["PARSER_QUANTITY"] + 1):
         services[f"parser_{i}"] = node("parser", RABBIT_ENV + [
@@ -181,7 +199,10 @@ def build_services(cfg):
         services[f"images_downloader_{i}"] = node("images_downloader", RABBIT_ENV + [
             "IMAGES_QUEUE=Images",
             "RESULTS_EXCHANGE=results",
-            "MAX_CONCURRENT_REQUESTS=3",
+            f"FILTER_BIO_AMOUNT={cfg['FILTER_BIO_QUANTITY']}",
+            f"REPLICA_ID={i}",
+            "IMAGES_DOWNLOADER_PREFIX=images_downloader",
+            "LOG_LEVEL=info",
             "USER_AGENT=WikimediaArticleAnalysisBot/1.0 (contact@fiuba.uba.ar)",
         ])
 
@@ -227,8 +248,13 @@ def build_services(cfg):
     for i in range(1, cfg["COUNT_WORDS_QUANTITY"] + 1):
         services[f"count_words_{i}"] = node("count_words", RABBIT_ENV + [
             "WORDS_EXCHANGE=Words",
+            "WORDS_QUEUE=words.count_words",
             "QUEUE_2020=2020",
             "QUEUE_2021=2021",
+            "COUNT_WORDS_PREFIX=count_words",
+            f"TOKENIZER_AMOUNT={cfg['TOKENIZER_QUANTITY']}",
+            f"REPLICA_ID={i}",
+            "LOG_LEVEL=info",
         ])
 
     for i in range(1, cfg["SUM_Q5_QUANTITY"] + 1):
@@ -256,19 +282,23 @@ def build_services(cfg):
             "QUEUE_2021=2021",
             "PROMEDIO_EXCHANGE=promedio",
             "RESULTS_EXCHANGE=results",
+            "FILTER_PREFIX=filter_q5",
+            f"COUNT_WORDS_AMOUNT={cfg['COUNT_WORDS_QUANTITY']}",
+            f"REPLICA_ID={i}",
+            "LOG_LEVEL=info",
         ])
 
     for i in range(1, cfg["CLIENT_QUANTITY"] + 1):
         client = node("client", [
-            f"GATEWAY_HOSTS={','.join(gateways)}",
-            "GATEWAY_PORT=8000",
+            "ROUTER_HOST=router",
+            "ROUTER_PORT=8000",
             f"DATA_DIR={cfg['CLIENT_DATA_DIR']}",
             "OUTPUT_DIR=/output",
             "BATCH_SIZE=500",
         ], ports=None, depends_on_rabbit=False)
         # each client gets its own output directory so their CSVs never collide
         client["volumes"] = ["./datasets:/data:ro", f"./output/client_{i}:/output:rw"]
-        client["depends_on"] = gateways
+        client["depends_on"] = ["router"]
         services[f"client_{i}"] = client
 
     return services
