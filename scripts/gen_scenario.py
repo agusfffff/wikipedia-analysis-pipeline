@@ -283,12 +283,20 @@ def build_services(cfg):
         services[f"filter_q5_{i}"] = node("filter_q5", RABBIT_ENV + [
             "QUEUE_2021=2021",
             "PROMEDIO_EXCHANGE=promedio",
-            "RESULTS_EXCHANGE=results",
+            "Q5_QUEUE=q5_results",
             "FILTER_PREFIX=filter_q5",
             f"COUNT_WORDS_AMOUNT={cfg['COUNT_WORDS_QUANTITY']}",
             f"REPLICA_ID={i}",
             "LOG_LEVEL=info",
         ])
+
+    services["results_q5"] = node("results_q5", RABBIT_ENV + [
+        "Q5_QUEUE=q5_results",
+        "RESULTS_EXCHANGE=results",
+        "CONTROL_EXCHANGE=q5_control",
+        f"FILTER_QUANTITY={cfg['FILTER_Q5_QUANTITY']}",
+        "REPLICA_ID=1",
+    ])
 
     for i in range(1, cfg["CLIENT_QUANTITY"] + 1):
         client = node("client", [

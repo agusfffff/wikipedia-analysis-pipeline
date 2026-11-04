@@ -372,11 +372,30 @@ services:
       - RABBIT_PORT=5672
       - QUEUE_2021=2021
       - PROMEDIO_EXCHANGE=promedio
-      - RESULTS_EXCHANGE=results
+      - Q5_QUEUE=q5_results
       - FILTER_PREFIX=filter_q5
       - COUNT_WORDS_AMOUNT=1
       - REPLICA_ID=1
       - LOG_LEVEL=info
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - distri_net
+
+  results_q5:
+    build:
+      context: ./src
+      dockerfile: results_q5/Dockerfile
+    container_name: results_q5
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - Q5_QUEUE=q5_results
+      - RESULTS_EXCHANGE=results
+      - CONTROL_EXCHANGE=q5_control
+      - FILTER_QUANTITY=1
+      - REPLICA_ID=1
     depends_on:
       rabbitmq:
         condition: service_healthy
