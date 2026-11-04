@@ -2,6 +2,7 @@ package tokenizer
 
 import (
 	"log/slog"
+	"sync"
 
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
@@ -13,12 +14,14 @@ import (
 var AbstractBindingKeys = []string{"*.en.true.*", "*.fr.true.*"}
 
 type Tokenizer struct {
-	input  middleware.Middleware
-	output middleware.Middleware
+	input        middleware.Middleware
+	output       middleware.Middleware
+	mu           sync.Mutex
+	sentBatches  map[string]uint32
 }
 
 func New(input middleware.Middleware, output middleware.Middleware) *Tokenizer {
-	return &Tokenizer{input: input, output: output}
+	return &Tokenizer{input: input, output: output, sentBatches: make(map[string]uint32)}
 }
 
 // Run consumes the input queue until it is stopped or disconnected.
@@ -47,7 +50,15 @@ func (t *Tokenizer) handleMessage(msg middleware.Message, ack func(), nack func(
 	}
 
 	slog.Debug("parsed articles batch received", "client", clientID, "articles", len(articles), "isEOF", isEOF)
-	message, err := inner.SerializeWordsBatch(clientID, items, isEOF)
+	t.mu.Lock()
+	expected := t.sentBatches[clientID]
+	if isEOF {
+		delete(t.sentBatches, clientID)
+	} else {
+		t.sentBatches[clientID]++
+	}
+	t.mu.Unlock()
+	message, err := inner.SerializeWordsBatch(clientID, items, isEOF, expected)
 	if err != nil {
 		slog.Error("while serializing words batch", "client", clientID, "err", err)
 		nack()

@@ -7,9 +7,6 @@ import (
 	"tp-wikimedia/common/shutdown"
 )
 
-// promedioKey is the routing key every FilterQ5 replica binds to, so each one gets the average
-const promedioKey = "promedio"
-
 type JoinConfig struct {
 	Id               int
 	MomHost          string
@@ -109,7 +106,7 @@ func (join *Join) sendToFilters(clientId string) error {
 		return err
 	}
 
-	if err := join.filtersExchange.SendWithKey(*message, promedioKey); err != nil {
+	if err := join.filtersExchange.Send(*message); err != nil {
 		return err
 	}
 

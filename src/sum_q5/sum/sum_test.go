@@ -1,7 +1,6 @@
 package sum
 
 import (
-	"fmt"
 	"sync"
 	"testing"
 	"tp-wikimedia/common/messageprotocol/inner"
@@ -9,22 +8,22 @@ import (
 	"tp-wikimedia/common/middleware/middlewaretest"
 )
 
-func countWordsBatch(t *testing.T, clientId, sourceID string, wordCounts ...uint32) middleware.Message {
+func countWordsBatch(t *testing.T, clientId string, wordCounts ...uint32) middleware.Message {
 	t.Helper()
-	items := make([]inner.CountWordsPair, len(wordCounts))
-	for i, count := range wordCounts {
-		items[i] = inner.CountWordsPair{URL: fmt.Sprintf("url_%d", i), WordCount: count}
+	var batchSum int64
+	for _, count := range wordCounts {
+		batchSum += int64(count)
 	}
-	msg, err := inner.SerializeCountWordsBatch(clientId, "2020", items, false, 0, sourceID)
+	msg, err := inner.SerializeCountWordsSum(clientId, 1, batchSum, int64(len(wordCounts)), false, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return *msg
 }
 
-func countWordsEOF(t *testing.T, clientId, sourceID string, expected uint32) middleware.Message {
+func countWordsEOF(t *testing.T, clientId string, expected uint32) middleware.Message {
 	t.Helper()
-	msg, err := inner.SerializeCountWordsBatch(clientId, "2020", nil, true, expected, sourceID)
+	msg, err := inner.SerializeCountWordsSum(clientId, 1, 0, 0, true, expected)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,10 +72,10 @@ func Test2SumsReceiveBatchesAndSendToJoin(t *testing.T) {
 		wg.Wait()
 	})
 
-	input.Deliver(countWordsBatch(t, "c1", "cw1", 3, 5, 2))
-	input2.Deliver(countWordsBatch(t, "c1", "cw1", 3, 4))
+	input.Deliver(countWordsBatch(t, "c1", 3, 5, 2))
+	input2.Deliver(countWordsBatch(t, "c1", 3, 4))
 
-	input.Deliver(countWordsEOF(t, "c1", "cw1", 2))
+	input.Deliver(countWordsEOF(t, "c1", 2))
 	middlewaretest.WaitForSent(t, control, 1)
 	middlewaretest.WaitForSent(t, control2, 1)
 
@@ -153,16 +152,16 @@ func Test3SumsInterleaveClientEOFsAcross2Joins(t *testing.T) {
 
 	// c1: A sends 2 batches and B sends 1 -> sum 13, n 4
 	// c2: A sends 1 batch and B sends 2 -> sum 21, n 6
-	inputs[0].Deliver(countWordsBatch(t, "c1", "cwA", 3, 5))
-	inputs[1].Deliver(countWordsEOF(t, "c1", "cwA", 2))
-	inputs[2].Deliver(countWordsBatch(t, "c2", "cwA", 6, 1, 3))
-	inputs[0].Deliver(countWordsEOF(t, "c2", "cwA", 1))
-	inputs[1].Deliver(countWordsBatch(t, "c2", "cwB", 2, 2))
-	inputs[2].Deliver(countWordsEOF(t, "c1", "cwB", 1))
-	inputs[0].Deliver(countWordsBatch(t, "c2", "cwA", 7))
-	inputs[1].Deliver(countWordsBatch(t, "c1", "cwB", 4))
-	inputs[2].Deliver(countWordsBatch(t, "c1", "cwA", 1))
-	inputs[1].Deliver(countWordsEOF(t, "c2", "cwB", 2))
+	inputs[0].Deliver(countWordsBatch(t, "c1", 3, 5))
+	inputs[1].Deliver(countWordsEOF(t, "c1", 2))
+	inputs[2].Deliver(countWordsBatch(t, "c2", 6, 1, 3))
+	inputs[0].Deliver(countWordsEOF(t, "c2", 1))
+	inputs[1].Deliver(countWordsBatch(t, "c2", 2, 2))
+	inputs[2].Deliver(countWordsEOF(t, "c1", 1))
+	inputs[0].Deliver(countWordsBatch(t, "c2", 7))
+	inputs[1].Deliver(countWordsBatch(t, "c1", 4))
+	inputs[2].Deliver(countWordsBatch(t, "c1", 1))
+	inputs[1].Deliver(countWordsEOF(t, "c2", 2))
 
 	sent := middlewaretest.WaitForSent(t, join, 6)
 	if len(sent) != 6 {
@@ -229,8 +228,8 @@ func TestSumRequeuesEOFWhenReportFailsAndCountsItOnce(t *testing.T) {
 		wg.Wait()
 	})
 
-	input.Deliver(countWordsBatch(t, "c1", "cw1", 3, 5))
-	input.Deliver(countWordsEOF(t, "c1", "cw1", 1))
+	input.Deliver(countWordsBatch(t, "c1", 3, 5))
+	input.Deliver(countWordsEOF(t, "c1", 1))
 
 	sent := middlewaretest.WaitForSent(t, join, 1)
 	_, _, total, n, err := inner.DeserializeSumQ5Partial(&sent[0].Msg)

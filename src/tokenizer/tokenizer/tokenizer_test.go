@@ -38,7 +38,7 @@ func TestPublishesOneWordsBatchPerInputBatch(t *testing.T) {
 
 	sent := middlewaretest.WaitForSent(t, output, 1)
 
-	gotClient, items, isEOF, err := inner.DeserializeWordsBatch(&sent[0].Msg)
+	gotClient, items, isEOF, _, err := inner.DeserializeWordsBatch(&sent[0].Msg)
 	if err != nil {
 		t.Fatalf("deserialize words batch: %v", err)
 	}
@@ -85,7 +85,7 @@ func TestPropagatesEOFBatch(t *testing.T) {
 	}
 
 	sent := middlewaretest.WaitForSent(t, output, 1)
-	_, items, isEOF, err := inner.DeserializeWordsBatch(&sent[0].Msg)
+	_, items, isEOF, _, err := inner.DeserializeWordsBatch(&sent[0].Msg)
 	if err != nil {
 		t.Fatalf("deserialize words batch: %v", err)
 	}

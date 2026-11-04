@@ -79,7 +79,7 @@ func main() {
 		logFatal("while creating input middleware", err)
 	}
 
-	output, err := middleware.CreateFanoutExchangeMiddleware(cfg.wordsExchange, connSettings)
+	output, err := middleware.CreateFanoutExchangeMiddleware(cfg.wordsExchange, "", connSettings)
 	if err != nil {
 		logFatal("while creating output middleware", err)
 	}

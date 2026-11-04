@@ -16,15 +16,32 @@ services:
     networks:
       - distri_net
 
+  router:
+    build:
+      context: ./src
+      dockerfile: router/Dockerfile
+    container_name: router
+    ports:
+      - "8000:8000"
+    environment:
+      - ROUTER_PORT=8000
+      - GATEWAY_HOSTS=gateway_1:8001,gateway_2:8002
+    depends_on:
+      - gateway_1
+      - gateway_2
+    networks:
+      - distri_net
+
   gateway_1:
     build:
       context: ./src
       dockerfile: gateway/Dockerfile
     container_name: gateway_1
     ports:
-      - "8000:8000"
+      - "8001:8001"
     environment:
-      - GATEWAY_PORT=8000
+      - GATEWAY_ID=gateway_1
+      - GATEWAY_PORT=8001
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
       - ARTICLES_QUEUE=Articles
@@ -35,16 +52,16 @@ services:
         condition: service_healthy
     networks:
       - distri_net
-      - GATEWAY_ID=gateway_1
   gateway_2:
     build:
       context: ./src
       dockerfile: gateway/Dockerfile
     container_name: gateway_2
     ports:
-      - "8000:8000"
+      - "8002:8002"
     environment:
-      - GATEWAY_PORT=8000
+      - GATEWAY_ID=gateway_2
+      - GATEWAY_PORT=8002
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
       - ARTICLES_QUEUE=Articles
@@ -55,7 +72,6 @@ services:
         condition: service_healthy
     networks:
       - distri_net
-      - GATEWAY_ID=gateway_2
 
   parser_1:
     build:
@@ -174,7 +190,10 @@ services:
       - RABBIT_PORT=5672
       - IMAGES_QUEUE=Images
       - RESULTS_EXCHANGE=results
-      - MAX_CONCURRENT_REQUESTS=3
+      - REPLICA_ID=1
+      - IMAGES_DOWNLOADER_PREFIX=images_downloader
+      - FILTER_BIO_AMOUNT=1
+      - LOG_LEVEL=info
       - USER_AGENT=WikimediaArticleAnalysisBot/1.0 (contact@fiuba.uba.ar)
     depends_on:
       rabbitmq:
@@ -191,7 +210,10 @@ services:
       - RABBIT_PORT=5672
       - IMAGES_QUEUE=Images
       - RESULTS_EXCHANGE=results
-      - MAX_CONCURRENT_REQUESTS=3
+      - REPLICA_ID=2
+      - IMAGES_DOWNLOADER_PREFIX=images_downloader
+      - FILTER_BIO_AMOUNT=1
+      - LOG_LEVEL=info
       - USER_AGENT=WikimediaArticleAnalysisBot/1.0 (contact@fiuba.uba.ar)
     depends_on:
       rabbitmq:
@@ -335,8 +357,13 @@ services:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
       - WORDS_EXCHANGE=Words
+      - WORDS_QUEUE=words.count_words
       - QUEUE_2020=2020
       - QUEUE_2021=2021
+      - COUNT_WORDS_PREFIX=count_words
+      - TOKENIZER_AMOUNT=1
+      - REPLICA_ID=1
+      - LOG_LEVEL=info
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -394,67 +421,73 @@ services:
       - QUEUE_2021=2021
       - PROMEDIO_EXCHANGE=promedio
       - RESULTS_EXCHANGE=results
+      - FILTER_PREFIX=filter_q5
+      - COUNT_WORDS_AMOUNT=1
+      - REPLICA_ID=1
+      - LOG_LEVEL=info
     depends_on:
       rabbitmq:
         condition: service_healthy
     networks:
       - distri_net
 
-  client:
+  client_1:
     build:
       context: ./src
       dockerfile: client/Dockerfile
     container_name: client_1
     environment:
-      - GATEWAY_HOSTS=gateway_1,gateway_2
-      - GATEWAY_PORT=8000
+      - ROUTER_HOST=router
+      - ROUTER_PORT=8000
       - DATA_DIR=/data
-      - OUTPUT_DIR=/output
+      - OUTPUT_DIR=/output/client_1
       - BATCH_SIZE=500
     volumes:
       - ./datasets:/data:ro
       - ./output:/output:rw
     depends_on:
-      - gateway
+      - router
+    networks:
+      - distri_net
+
+  client_2:
+    build:
+      context: ./src
+      dockerfile: client/Dockerfile
+    container_name: client_2
+    environment:
+      - ROUTER_HOST=router
+      - ROUTER_PORT=8000
+      - DATA_DIR=/data
+      - OUTPUT_DIR=/output/client_2
+      - BATCH_SIZE=500
+    volumes:
+      - ./datasets:/data:ro
+      - ./output:/output:rw
+    depends_on:
+      - router
+    networks:
+      - distri_net
+
+  client_3:
+    build:
+      context: ./src
+      dockerfile: client/Dockerfile
+    container_name: client_3
+    environment:
+      - ROUTER_HOST=router
+      - ROUTER_PORT=8000
+      - DATA_DIR=/data
+      - OUTPUT_DIR=/output/client_3
+      - BATCH_SIZE=500
+    volumes:
+      - ./datasets:/data:ro
+      - ./output:/output:rw
+    depends_on:
+      - router
     networks:
       - distri_net
 
 networks:
   distri_net:
     driver: bridge
-  client_2:
-    build:
-      context: ./src
-      dockerfile: client/Dockerfile
-    container_name: client_2_1
-    environment:
-      - GATEWAY_HOSTS=gateway_1,gateway_2
-      - GATEWAY_PORT=8000
-      - DATA_DIR=/data
-      - OUTPUT_DIR=/output
-      - BATCH_SIZE=500
-    volumes:
-      - ./datasets:/data:ro
-      - ./output:/output:rw
-    depends_on:
-      - gateway
-    networks:
-      - distri_net
-  client:
-    build:
-      context: ./src
-      dockerfile: client/Dockerfile
-    container_name: client_3
-    environment:
-      - GATEWAY_HOSTS=gateway_1,gateway_2
-      - GATEWAY_PORT=8000
-      - DATA_DIR=/data
-      - OUTPUT_DIR=/output
-      - BATCH_SIZE=500
-    volumes:
-      - ./datasets:/data:ro
-      - ./output:/output:rw
-    depends_on:
-      - gateway
-    networks:
-      - distri_net

@@ -16,6 +16,20 @@ type FakeMiddleware struct {
 	failSends   int
 	sendSeq     int
 	failAtSeq   int
+	deleted     bool
+}
+
+func (f *FakeMiddleware) Delete() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deleted = true
+	return nil
+}
+
+func (f *FakeMiddleware) IsDeleted() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.deleted
 }
 
 type Sent struct {
@@ -116,4 +130,29 @@ func (f *FakeMiddleware) FailSendAt(n int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.failAtSeq = n
+}
+
+// FakeQueues returns the same fake for the same name, like the broker does with a declared queue
+type FakeQueues struct {
+	mu     sync.Mutex
+	queues map[string]*FakeMiddleware
+}
+
+func NewQueues() *FakeQueues {
+	return &FakeQueues{queues: make(map[string]*FakeMiddleware)}
+}
+
+func (f *FakeQueues) Get(name string) *FakeMiddleware {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	q, ok := f.queues[name]
+	if !ok {
+		q = New()
+		f.queues[name] = q
+	}
+	return q
+}
+
+func (f *FakeQueues) Create(name string) (middleware.Middleware, error) {
+	return f.Get(name), nil
 }

@@ -16,38 +16,35 @@ services:
     networks:
       - distri_net
 
-  gateway_1:
+  router:
     build:
       context: ./src
-      dockerfile: gateway/Dockerfile
-    environment:
-      - RABBIT_HOST=rabbitmq
-      - RABBIT_PORT=5672
-      - GATEWAY_PORT=8000
-      - GATEWAY_ID=gateway_1
-      - ARTICLES_QUEUE=Articles
-      - RESULTS_EXCHANGE=results
+      dockerfile: router/Dockerfile
+    container_name: router
     ports:
       - "8000:8000"
+    environment:
+      - ROUTER_PORT=8000
+      - GATEWAY_HOSTS=gateway:8001
     depends_on:
-      rabbitmq:
-        condition: service_healthy
+      - gateway
     networks:
       - distri_net
 
-  gateway_2:
+  gateway:
     build:
       context: ./src
       dockerfile: gateway/Dockerfile
+    container_name: gateway
+    ports:
+      - "8001:8001"
     environment:
+      - GATEWAY_ID=gateway
+      - GATEWAY_PORT=8001
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
-      - GATEWAY_PORT=8000
-      - GATEWAY_ID=gateway_2
       - ARTICLES_QUEUE=Articles
       - RESULTS_EXCHANGE=results
-    ports:
-      - "8001:8000"
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -202,7 +199,10 @@ services:
       - RABBIT_PORT=5672
       - IMAGES_QUEUE=Images
       - RESULTS_EXCHANGE=results
-      - MAX_CONCURRENT_REQUESTS=3
+      - REPLICA_ID=1
+      - IMAGES_DOWNLOADER_PREFIX=images_downloader
+      - FILTER_BIO_AMOUNT=1
+      - LOG_LEVEL=info
       - USER_AGENT=WikimediaArticleAnalysisBot/1.0 (contact@fiuba.uba.ar)
     depends_on:
       rabbitmq:
@@ -374,8 +374,13 @@ services:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
       - WORDS_EXCHANGE=Words
+      - WORDS_QUEUE=words.count_words
       - QUEUE_2020=2020
       - QUEUE_2021=2021
+      - COUNT_WORDS_PREFIX=count_words
+      - TOKENIZER_AMOUNT=1
+      - REPLICA_ID=1
+      - LOG_LEVEL=info
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -430,6 +435,10 @@ services:
       - QUEUE_2021=2021
       - PROMEDIO_EXCHANGE=promedio
       - RESULTS_EXCHANGE=results
+      - FILTER_PREFIX=filter_q5
+      - COUNT_WORDS_AMOUNT=1
+      - REPLICA_ID=1
+      - LOG_LEVEL=info
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -441,19 +450,18 @@ services:
       context: ./src
       dockerfile: client/Dockerfile
     environment:
-      - GATEWAY_HOSTS=gateway_1,gateway_2
-      - GATEWAY_PORT=8000
-      - DATA_DIR=/data/demo/en/data
+      - ROUTER_HOST=router
+      - ROUTER_PORT=8000
+      - DATA_DIR=/data
       - OUTPUT_DIR=/output
       - BATCH_SIZE=500
+    volumes:
+      - ./datasets:/data:ro
+      - ./output:/output:rw
+    depends_on:
+      - router
     networks:
       - distri_net
-    volumes:
-      - "./datasets:/data:ro"
-      - "./output/client_1:/output:rw"
-    depends_on:
-      - gateway_1
-      - gateway_2
 networks:
 
   distri_net:

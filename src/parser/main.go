@@ -75,7 +75,7 @@ func createMiddlewares(config Config) (middleware.Middleware, middleware.Middlew
 		return nil, nil, nil, err
 	}
 
-	controlExchange, err := middleware.CreateFanoutExchangeMiddleware(config.ControlExchange, connSettings)
+	controlExchange, err := middleware.CreateFanoutExchangeMiddleware(config.ControlExchange, "", connSettings)
 	if err != nil {
 		inputQueue.Close()
 		topicExchange.Close()

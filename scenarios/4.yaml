@@ -16,15 +16,31 @@ services:
     networks:
       - distri_net
 
+  router:
+    build:
+      context: ./src
+      dockerfile: router/Dockerfile
+    container_name: router
+    ports:
+      - "8000:8000"
+    environment:
+      - ROUTER_PORT=8000
+      - GATEWAY_HOSTS=gateway:8001
+    depends_on:
+      - gateway
+    networks:
+      - distri_net
+
   gateway:
     build:
       context: ./src
       dockerfile: gateway/Dockerfile
     container_name: gateway
     ports:
-      - "8000:8000"
+      - "8001:8001"
     environment:
-      - GATEWAY_PORT=8000
+      - GATEWAY_ID=gateway
+      - GATEWAY_PORT=8001
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
       - ARTICLES_QUEUE=Articles
@@ -120,7 +136,10 @@ services:
       - RABBIT_PORT=5672
       - IMAGES_QUEUE=Images
       - RESULTS_EXCHANGE=results
-      - MAX_CONCURRENT_REQUESTS=3
+      - REPLICA_ID=1
+      - IMAGES_DOWNLOADER_PREFIX=images_downloader
+      - FILTER_BIO_AMOUNT=1
+      - LOG_LEVEL=info
       - USER_AGENT=WikimediaArticleAnalysisBot/1.0 (contact@fiuba.uba.ar)
     depends_on:
       rabbitmq:
@@ -264,8 +283,13 @@ services:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
       - WORDS_EXCHANGE=Words
+      - WORDS_QUEUE=words.count_words
       - QUEUE_2020=2020
       - QUEUE_2021=2021
+      - COUNT_WORDS_PREFIX=count_words
+      - TOKENIZER_AMOUNT=1
+      - REPLICA_ID=1
+      - LOG_LEVEL=info
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -323,6 +347,10 @@ services:
       - QUEUE_2021=2021
       - PROMEDIO_EXCHANGE=promedio
       - RESULTS_EXCHANGE=results
+      - FILTER_PREFIX=filter_q5
+      - COUNT_WORDS_AMOUNT=1
+      - REPLICA_ID=1
+      - LOG_LEVEL=info
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -335,8 +363,8 @@ services:
       dockerfile: client/Dockerfile
     container_name: client_1
     environment:
-      - GATEWAY_HOSTS=gateway
-      - GATEWAY_PORT=8000
+      - ROUTER_HOST=router
+      - ROUTER_PORT=8000
       - DATA_DIR=/data
       - OUTPUT_DIR=/output
       - BATCH_SIZE=500
@@ -344,46 +372,11 @@ services:
       - ./datasets:/data:ro
       - ./output:/output:rw
     depends_on:
-      - gateway
+      - router
     networks:
       - distri_net
+
 
 networks:
   distri_net:
     driver: bridge
-  words_shared_2:
-    build:
-      context: ./src
-      dockerfile: words_shared/Dockerfile
-    container_name: words_shared_2
-    environment:
-      - RABBIT_HOST=rabbitmq
-      - RABBIT_PORT=5672
-      - PARTITION_ID=2
-      - PARTITIONS_R=3
-      - QUEUE_NAME=q3_2
-      - SPLIT_WORDS_EXCHANGE=split_words
-      - RESULTS_EXCHANGE=results
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    networks:
-      - distri_net
-  top20_reducer_2:
-    build:
-      context: ./src
-      dockerfile: top20_reducer/Dockerfile
-    container_name: top20_reducer_2
-    environment:
-      - RABBIT_HOST=rabbitmq
-      - RABBIT_PORT=5672
-      - PARTITION_ID=2
-      - PARTITIONS_R=3
-      - QUEUE_NAME=sum_2
-      - SUM_PARTIALS_EXCHANGE=sum_partials
-      - TOP20_PARCIAL_QUEUE=top20_parcial
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    networks:
-      - distri_net

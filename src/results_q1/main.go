@@ -98,7 +98,7 @@ func main() {
 	}
 	defer output.Close()
 
-	control, err := middleware.CreateFanoutExchangeMiddleware(cfg.controlExchange, connSettings)
+	control, err := middleware.CreateFanoutExchangeMiddleware(cfg.controlExchange, "", connSettings)
 	if err != nil {
 		logFatal("while creating control middleware", err)
 	}
