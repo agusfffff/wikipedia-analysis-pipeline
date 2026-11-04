@@ -96,7 +96,6 @@ func TestJoinMergesTheTopsOfEveryReducer(t *testing.T) {
 func TestJoinKeepsOnlyTheTop20(t *testing.T) {
 	input, sink := createJoin(t, 2)
 
-	// reducer 1: w01 -> 1 ... w11 -> 11, reducer 2: w12 -> 12 ... w21 -> 21
 	var first, second []model.Q4Result
 	for i := 1; i <= 11; i++ {
 		first = append(first, word(fmt.Sprintf("w%02d", i), uint32(i)))
@@ -131,8 +130,6 @@ func TestJoinBreaksTie(t *testing.T) {
 	}
 }
 
-// c2 is a barrier: the fake consumes in order, so once its top is sent every
-// message of c1 delivered before it was already handled
 func TestJoinWaitsForTheTopOfEveryReducer(t *testing.T) {
 	input, sink := createJoin(t, 2)
 
@@ -156,7 +153,6 @@ func TestJoinWaitsForTheTopOfEveryReducer(t *testing.T) {
 func TestJoinIgnoresARepeatedTopOfTheSameReducer(t *testing.T) {
 	input, sink := createJoin(t, 2)
 
-	// the repeated top of reducer 1 must not count as the top of reducer 2
 	input.Deliver(localTop(t, "c1", 1, word("x", 1)))
 	input.Deliver(localTop(t, "c1", 1, word("x", 1)))
 
@@ -181,7 +177,6 @@ func TestJoinIgnoresTopsOfAFinishedClient(t *testing.T) {
 	input.Deliver(localTop(t, "c1", 1, word("x", 1)))
 	middlewaretest.WaitForSent(t, sink, 1)
 
-	// a repeated top must not open c1 again
 	input.Deliver(localTop(t, "c1", 1, word("x", 1)))
 
 	input.Deliver(localTop(t, "c2", 1, word("z", 1)))
@@ -197,7 +192,6 @@ func TestJoinRetriesTheTopWhenTheSendFails(t *testing.T) {
 
 	input.Deliver(localTop(t, "c1", 1, word("x", 2)))
 
-	// the top is nacked and redelivered: it must count once so the client still closes
 	got := tops(t, middlewaretest.WaitForSent(t, sink, 1))
 	if len(got) != 1 || len(got[0].items) != 1 || got[0].items[0] != word("x", 2) {
 		t.Errorf("expected one top with x=2 after the retry, got %v", got)
