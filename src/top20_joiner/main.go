@@ -37,18 +37,18 @@ func loadConfig() (join.JoinConfig, error) {
 		return join.JoinConfig{}, errors.New("JOIN_PREFIX environment variable is required")
 	}
 
-	sinkExchange := os.Getenv("SINK_EXCHANGE")
-	if sinkExchange == "" {
-		return join.JoinConfig{}, errors.New("SINK_EXCHANGE environment variable is required")
+	resultsExchange := os.Getenv("RESULTS_EXCHANGE")
+	if resultsExchange == "" {
+		return join.JoinConfig{}, errors.New("RESULTS_EXCHANGE environment variable is required")
 	}
 
 	return join.JoinConfig{
-		Id:             id,
-		MomHost:        momHost,
-		MomPort:        momPort,
-		JoinPrefix:     joinPrefix,
-		SinkExchange:   sinkExchange,
-		ReducersAmount: reducersAmount,
+		Id:              id,
+		MomHost:         momHost,
+		MomPort:         momPort,
+		JoinPrefix:      joinPrefix,
+		ResultsExchange: resultsExchange,
+		ReducersAmount:  reducersAmount,
 	}, nil
 }
 
@@ -61,13 +61,13 @@ func createMiddlewares(config join.JoinConfig) (middleware.Middleware, middlewar
 		return nil, nil, err
 	}
 
-	sinkExchange, err := middleware.CreateFanoutExchangeMiddleware(config.SinkExchange, "", connSettings)
+	resultsExchange, err := middleware.CreateExchangeMiddleware(config.ResultsExchange, nil, connSettings)
 	if err != nil {
 		inputExchange.Close()
 		return nil, nil, err
 	}
 
-	return inputExchange, sinkExchange, nil
+	return inputExchange, resultsExchange, nil
 }
 
 func run() int {
@@ -82,13 +82,13 @@ func run() int {
 		return 1
 	}
 
-	inputExchange, sinkExchange, err := createMiddlewares(config)
+	inputExchange, resultsExchange, err := createMiddlewares(config)
 	if err != nil {
 		slog.Error("While creating middlewares", "err", err)
 		return 1
 	}
 
-	server := join.NewJoin(config, inputExchange, sinkExchange)
+	server := join.NewJoin(config, inputExchange, resultsExchange)
 
 	slog.Info("node started")
 

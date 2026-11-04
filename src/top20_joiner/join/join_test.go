@@ -28,8 +28,8 @@ func word(word string, count uint32) model.Q4Result {
 func createJoin(t *testing.T, reducersAmount int) (*middlewaretest.FakeMiddleware, *middlewaretest.FakeMiddleware) {
 	t.Helper()
 	input := middlewaretest.New()
-	sink := middlewaretest.New()
-	join := NewJoin(JoinConfig{Id: 1, ReducersAmount: reducersAmount}, input, sink)
+	results := middlewaretest.New()
+	join := NewJoin(JoinConfig{Id: 1, ReducersAmount: reducersAmount}, input, results)
 
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -43,7 +43,7 @@ func createJoin(t *testing.T, reducersAmount int) (*middlewaretest.FakeMiddlewar
 		input.StopConsuming()
 		wg.Wait()
 	})
-	return input, sink
+	return input, results
 }
 
 type finalTop struct {
@@ -55,9 +55,12 @@ func tops(t *testing.T, sent []middlewaretest.Sent) []finalTop {
 	t.Helper()
 	got := make([]finalTop, 0, len(sent))
 	for i := range sent {
-		clientId, queryId, _, payload, err := inner.DeserializeQueryResult(&sent[i].Msg)
+		clientId, queryId, isEnd, payload, err := inner.DeserializeQueryResult(&sent[i].Msg)
 		if err != nil {
 			t.Fatalf("sent: %v", err)
+		}
+		if isEnd {
+			continue
 		}
 		if queryId != model.Query4 {
 			t.Errorf("sent: expected query 4, got %v", queryId)
@@ -81,12 +84,12 @@ func tops(t *testing.T, sent []middlewaretest.Sent) []finalTop {
 }
 
 func TestJoinMergesTheTopsOfEveryReducer(t *testing.T) {
-	input, sink := createJoin(t, 2)
+	input, results := createJoin(t, 2)
 
 	input.Deliver(localTop(t, "c1", 1, word("x", 5), word("y", 1)))
 	input.Deliver(localTop(t, "c1", 2, word("z", 3)))
 
-	got := tops(t, middlewaretest.WaitForSent(t, sink, 1))[0].items
+	got := tops(t, middlewaretest.WaitForSent(t, results, 1))[0].items
 	want := []model.Q4Result{word("x", 5), word("z", 3), word("y", 1)}
 	if len(got) != 3 || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
 		t.Errorf("expected %v, got %v", want, got)
@@ -94,7 +97,7 @@ func TestJoinMergesTheTopsOfEveryReducer(t *testing.T) {
 }
 
 func TestJoinKeepsOnlyTheTop20(t *testing.T) {
-	input, sink := createJoin(t, 2)
+	input, results := createJoin(t, 2)
 
 	var first, second []model.Q4Result
 	for i := 1; i <= 11; i++ {
@@ -106,7 +109,7 @@ func TestJoinKeepsOnlyTheTop20(t *testing.T) {
 	input.Deliver(localTop(t, "c1", 1, first...))
 	input.Deliver(localTop(t, "c1", 2, second...))
 
-	got := tops(t, middlewaretest.WaitForSent(t, sink, 1))[0].items
+	got := tops(t, middlewaretest.WaitForSent(t, results, 1))[0].items
 	if len(got) != 20 {
 		t.Fatalf("expected 20 words, got %d: %v", len(got), got)
 	}
@@ -119,52 +122,52 @@ func TestJoinKeepsOnlyTheTop20(t *testing.T) {
 }
 
 func TestJoinBreaksTie(t *testing.T) {
-	input, sink := createJoin(t, 2)
+	input, results := createJoin(t, 2)
 
 	input.Deliver(localTop(t, "c1", 1, word("b", 5)))
 	input.Deliver(localTop(t, "c1", 2, word("a", 5)))
 
-	got := tops(t, middlewaretest.WaitForSent(t, sink, 1))[0].items
+	got := tops(t, middlewaretest.WaitForSent(t, results, 1))[0].items
 	if got[0] != word("a", 5) || got[1] != word("b", 5) {
 		t.Errorf("expected a before b, got %v", got)
 	}
 }
 
 func TestJoinWaitsForTheTopOfEveryReducer(t *testing.T) {
-	input, sink := createJoin(t, 2)
+	input, results := createJoin(t, 2)
 
 	input.Deliver(localTop(t, "c1", 1, word("x", 1)))
 
 	input.Deliver(localTop(t, "c2", 1, word("z", 1)))
 	input.Deliver(localTop(t, "c2", 2, word("w", 1)))
 
-	got := tops(t, middlewaretest.WaitForSent(t, sink, 1))
+	got := tops(t, middlewaretest.WaitForSent(t, results, 2))
 	if len(got) != 1 || got[0].clientId != "c2" {
 		t.Fatalf("expected only c2 to be sent while c1 waits for reducer 2, got %v", got)
 	}
 
 	input.Deliver(localTop(t, "c1", 2, word("y", 1)))
-	got = tops(t, middlewaretest.WaitForSent(t, sink, 2))
+	got = tops(t, middlewaretest.WaitForSent(t, results, 4))
 	if got[1].clientId != "c1" {
 		t.Errorf("expected c1 after the top of reducer 2, got %v", got[1])
 	}
 }
 
 func TestJoinIgnoresARepeatedTopOfTheSameReducer(t *testing.T) {
-	input, sink := createJoin(t, 2)
+	input, results := createJoin(t, 2)
 
 	input.Deliver(localTop(t, "c1", 1, word("x", 1)))
 	input.Deliver(localTop(t, "c1", 1, word("x", 1)))
 
 	input.Deliver(localTop(t, "c2", 1, word("z", 1)))
 	input.Deliver(localTop(t, "c2", 2, word("w", 1)))
-	got := tops(t, middlewaretest.WaitForSent(t, sink, 1))
+	got := tops(t, middlewaretest.WaitForSent(t, results, 2))
 	if got[0].clientId != "c2" {
 		t.Fatalf("expected c1 to wait for reducer 2, got %v", got)
 	}
 
 	input.Deliver(localTop(t, "c1", 2, word("y", 1)))
-	got = tops(t, middlewaretest.WaitForSent(t, sink, 2))
+	got = tops(t, middlewaretest.WaitForSent(t, results, 4))
 	want := []model.Q4Result{word("x", 1), word("y", 1)}
 	if got[1].clientId != "c1" || len(got[1].items) != 2 || got[1].items[0] != want[0] || got[1].items[1] != want[1] {
 		t.Errorf("expected c1 with %v, got %v", want, got[1])
@@ -172,28 +175,48 @@ func TestJoinIgnoresARepeatedTopOfTheSameReducer(t *testing.T) {
 }
 
 func TestJoinIgnoresTopsOfAFinishedClient(t *testing.T) {
-	input, sink := createJoin(t, 1)
+	input, results := createJoin(t, 1)
 
 	input.Deliver(localTop(t, "c1", 1, word("x", 1)))
-	middlewaretest.WaitForSent(t, sink, 1)
+	middlewaretest.WaitForSent(t, results, 2)
 
 	input.Deliver(localTop(t, "c1", 1, word("x", 1)))
 
 	input.Deliver(localTop(t, "c2", 1, word("z", 1)))
-	got := tops(t, middlewaretest.WaitForSent(t, sink, 2))
+	got := tops(t, middlewaretest.WaitForSent(t, results, 4))
 	if len(got) != 2 || got[1].clientId != "c2" {
 		t.Errorf("expected c1 to be sent once and then c2, got %v", got)
 	}
 }
 
 func TestJoinRetriesTheTopWhenTheSendFails(t *testing.T) {
-	input, sink := createJoin(t, 1)
-	sink.FailSends(1)
+	input, results := createJoin(t, 1)
+	results.FailSends(1)
 
 	input.Deliver(localTop(t, "c1", 1, word("x", 2)))
 
-	got := tops(t, middlewaretest.WaitForSent(t, sink, 1))
+	got := tops(t, middlewaretest.WaitForSent(t, results, 2))
 	if len(got) != 1 || len(got[0].items) != 1 || got[0].items[0] != word("x", 2) {
 		t.Errorf("expected one top with x=2 after the retry, got %v", got)
+	}
+}
+
+func TestJoinSendsTheTopAndThenTheEndToTheGatewayOfTheClient(t *testing.T) {
+	input, results := createJoin(t, 1)
+
+	input.Deliver(localTop(t, "gw1:c1", 1, word("x", 2)))
+
+	sent := middlewaretest.WaitForSent(t, results, 2)
+	for i, s := range sent {
+		if s.Key != "gw1" {
+			t.Errorf("message %d: expected key gw1, got %q", i, s.Key)
+		}
+	}
+	if got := tops(t, sent); len(got) != 1 || got[0].items[0] != word("x", 2) {
+		t.Errorf("expected the top with x=2, got %v", got)
+	}
+	clientId, queryId, isEnd, _, err := inner.DeserializeQueryResult(&sent[1].Msg)
+	if err != nil || clientId != "gw1:c1" || queryId != model.Query4 || !isEnd {
+		t.Errorf("expected end of query 4 for gw1:c1, got client %q query %v end %v err %v", clientId, queryId, isEnd, err)
 	}
 }

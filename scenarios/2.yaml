@@ -271,7 +271,7 @@ services:
       - RABBIT_PORT=5672
       - REPLICA_ID=1
       - JOIN_PREFIX=top20_join
-      - SINK_EXCHANGE=syncer_q4
+      - RESULTS_EXCHANGE=results
       - TOP20REDUCERS_AMOUNT=2
       - LOG_LEVEL=info
     depends_on:

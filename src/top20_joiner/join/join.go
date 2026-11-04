@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"log/slog"
 	"slices"
+	"strings"
 	"tp-wikimedia/common/messageprotocol/external"
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
@@ -12,12 +13,12 @@ import (
 )
 
 type JoinConfig struct {
-	Id             int
-	MomHost        string
-	MomPort        int
-	JoinPrefix     string
-	SinkExchange   string
-	ReducersAmount int
+	Id              int
+	MomHost         string
+	MomPort         int
+	JoinPrefix      string
+	ResultsExchange string
+	ReducersAmount  int
 }
 
 type partial struct {
@@ -27,16 +28,16 @@ type partial struct {
 
 type Join struct {
 	inputExchange   middleware.Middleware
-	sinkExchange    middleware.Middleware
+	resultsExchange middleware.Middleware
 	reducersAmount  int
 	clientPartials  map[string]*partial
 	finishedClients map[string]struct{}
 }
 
-func NewJoin(config JoinConfig, inputExchange, sinkExchange middleware.Middleware) *Join {
+func NewJoin(config JoinConfig, inputExchange, resultsExchange middleware.Middleware) *Join {
 	return &Join{
 		inputExchange:   inputExchange,
-		sinkExchange:    sinkExchange,
+		resultsExchange: resultsExchange,
 		reducersAmount:  config.ReducersAmount,
 		clientPartials:  make(map[string]*partial),
 		finishedClients: make(map[string]struct{}),
@@ -142,8 +143,25 @@ func (join *Join) sendTop20(clientId string, p *partial) error {
 	if err != nil {
 		return err
 	}
+	endMsg, err := inner.SerializeQueryResult(clientId, model.Query4, true, "")
+	if err != nil {
+		return err
+	}
 
-	return join.sinkExchange.Send(*msg)
+	key := gatewayKey(clientId)
+	if err := join.resultsExchange.SendWithKey(*msg, key); err != nil {
+		return err
+	}
+	return join.resultsExchange.SendWithKey(*endMsg, key)
+}
+
+// gatewayKey routes the result to the gateway that owns the client: the
+// prefix of the client ID up to the first ":"
+func gatewayKey(clientId string) string {
+	if before, _, ok := strings.Cut(clientId, ":"); ok {
+		return before
+	}
+	return clientId
 }
 
 func isSmaller(a model.Q4Result, bWord string, bCount uint32) bool {
@@ -154,7 +172,7 @@ func isSmaller(a model.Q4Result, bWord string, bCount uint32) bool {
 }
 
 func (join *Join) closeAll() {
-	middlewares := []middleware.Middleware{join.inputExchange, join.sinkExchange}
+	middlewares := []middleware.Middleware{join.inputExchange, join.resultsExchange}
 
 	for _, m := range middlewares {
 		err := m.Close()
