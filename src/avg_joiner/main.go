@@ -17,9 +17,9 @@ func loadConfig() (join.JoinConfig, error) {
 		return join.JoinConfig{}, errors.New("REPLICA_ID environment variable is required and must be a positive number")
 	}
 
-	sumAmount, err := strconv.Atoi(os.Getenv("SUM_AMOUNT"))
-	if err != nil || sumAmount <= 0 {
-		return join.JoinConfig{}, errors.New("SUM_AMOUNT environment variable is required and must be a positive number")
+	sumQuantity, err := strconv.Atoi(os.Getenv("SUM_QUANTITY"))
+	if err != nil || sumQuantity <= 0 {
+		return join.JoinConfig{}, errors.New("SUM_QUANTITY environment variable is required and must be a positive number")
 	}
 
 	momPort, err := strconv.Atoi(os.Getenv("RABBIT_PORT"))
@@ -48,7 +48,7 @@ func loadConfig() (join.JoinConfig, error) {
 		MomPort:          momPort,
 		JoinPrefix:       joinPrefix,
 		PromedioExchange: promedioExchange,
-		SumAmount:        sumAmount,
+		SumQuantity:      sumQuantity,
 	}, nil
 }
 

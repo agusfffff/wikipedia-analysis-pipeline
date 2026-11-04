@@ -35,14 +35,14 @@ services:
         condition: service_healthy
     networks:
       - distri_net
-
+      - GATEWAY_ID=gateway_1
   gateway_2:
     build:
       context: ./src
       dockerfile: gateway/Dockerfile
     container_name: gateway_2
     ports:
-      - "8001:8000"
+      - "8000:8000"
     environment:
       - GATEWAY_PORT=8000
       - RABBIT_HOST=rabbitmq
@@ -55,41 +55,56 @@ services:
         condition: service_healthy
     networks:
       - distri_net
+      - GATEWAY_ID=gateway_2
 
   parser_1:
     build:
       context: ./src
       dockerfile: parser/Dockerfile
-    container_name: parser_1
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
       - ARTICLES_QUEUE=Articles
-      - BIO_QUEUE=Bio
-      - ABSTRACT_QUEUE=Abstract
-      - RESULTS_EXCHANGE=results
+      - PARSED_ARTICLES_EXCHANGE=parsed_articles
+      - CONTROL_EXCHANGE=parser_control
       - REPLICA_ID=1
-      - NUM_REPLICAS=2
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - distri_net
+  parser_2:
+    build:
+      context: ./src
+      dockerfile: parser/Dockerfile
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - ARTICLES_QUEUE=Articles
+      - PARSED_ARTICLES_EXCHANGE=parsed_articles
+      - CONTROL_EXCHANGE=parser_control
+      - REPLICA_ID=2
     depends_on:
       rabbitmq:
         condition: service_healthy
     networks:
       - distri_net
 
-  parser_2:
+  results_q1:
     build:
       context: ./src
-      dockerfile: parser/Dockerfile
-    container_name: parser_2
+      dockerfile: results_q1/Dockerfile
+    container_name: results_q1
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
-      - ARTICLES_QUEUE=Articles
-      - BIO_QUEUE=Bio
-      - ABSTRACT_QUEUE=Abstract
+      - PARSED_ARTICLES_EXCHANGE=parsed_articles
+      - Q1_QUEUE=q1_results
       - RESULTS_EXCHANGE=results
-      - REPLICA_ID=2
-      - NUM_REPLICAS=2
+      - GATEWAY_ROUTING_KEY=gateway_1
+      - REPLICA_ID=1
+      - CONTROL_EXCHANGE=q1_control
+      - PARSER_QUANTITY=2
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -100,32 +115,31 @@ services:
     build:
       context: ./src
       dockerfile: tokenizer/Dockerfile
-    container_name: tokenizer_1
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
+      - PARSED_ARTICLES_EXCHANGE=parsed_articles
       - ABSTRACT_QUEUE=Abstract
       - WORDS_EXCHANGE=Words
       - REPLICA_ID=1
-      - NUM_REPLICAS=2
+      - NUM_REPLICAS=1
     depends_on:
       rabbitmq:
         condition: service_healthy
     networks:
       - distri_net
-
   tokenizer_2:
     build:
       context: ./src
       dockerfile: tokenizer/Dockerfile
-    container_name: tokenizer_2
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
+      - PARSED_ARTICLES_EXCHANGE=parsed_articles
       - ABSTRACT_QUEUE=Abstract
       - WORDS_EXCHANGE=Words
       - REPLICA_ID=2
-      - NUM_REPLICAS=2
+      - NUM_REPLICAS=1
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -160,14 +174,13 @@ services:
       - RABBIT_PORT=5672
       - IMAGES_QUEUE=Images
       - RESULTS_EXCHANGE=results
-      - MAX_CONCURRENT_REQUESTS=2
+      - MAX_CONCURRENT_REQUESTS=3
       - USER_AGENT=WikimediaArticleAnalysisBot/1.0 (contact@fiuba.uba.ar)
     depends_on:
       rabbitmq:
         condition: service_healthy
     networks:
       - distri_net
-
   images_downloader_2:
     build:
       context: ./src
@@ -178,7 +191,7 @@ services:
       - RABBIT_PORT=5672
       - IMAGES_QUEUE=Images
       - RESULTS_EXCHANGE=results
-      - MAX_CONCURRENT_REQUESTS=1
+      - MAX_CONCURRENT_REQUESTS=3
       - USER_AGENT=WikimediaArticleAnalysisBot/1.0 (contact@fiuba.uba.ar)
     depends_on:
       rabbitmq:
@@ -342,8 +355,8 @@ services:
       - JOIN_PREFIX=agg
       - REPLICA_ID=1
       - SUM_PREFIX=sum_q5
-      - JOIN_AMOUNT=1
-      - COUNT_WORDS_AMOUNT=1
+      - JOIN_QUANTITY=1
+      - COUNT_WORDS_QUANTITY=1
       - LOG_LEVEL=info
     depends_on:
       rabbitmq:
@@ -361,7 +374,7 @@ services:
       - RABBIT_PORT=5672
       - JOIN_PREFIX=agg
       - PROMEDIO_EXCHANGE=promedio
-      - SUM_AMOUNT=1
+      - SUM_QUANTITY=1
       - REPLICA_ID=1
       - LOG_LEVEL=info
     depends_on:
@@ -387,7 +400,7 @@ services:
     networks:
       - distri_net
 
-  client_1:
+  client:
     build:
       context: ./src
       dockerfile: client/Dockerfile
@@ -396,38 +409,38 @@ services:
       - GATEWAY_HOSTS=gateway_1,gateway_2
       - GATEWAY_PORT=8000
       - DATA_DIR=/data
-      - OUTPUT_DIR=/output/client_1
+      - OUTPUT_DIR=/output
       - BATCH_SIZE=500
     volumes:
       - ./datasets:/data:ro
       - ./output:/output:rw
     depends_on:
-      - gateway_1
-      - gateway_2
+      - gateway
     networks:
       - distri_net
 
+networks:
+  distri_net:
+    driver: bridge
   client_2:
     build:
       context: ./src
       dockerfile: client/Dockerfile
-    container_name: client_2
+    container_name: client_2_1
     environment:
       - GATEWAY_HOSTS=gateway_1,gateway_2
       - GATEWAY_PORT=8000
       - DATA_DIR=/data
-      - OUTPUT_DIR=/output/client_2
+      - OUTPUT_DIR=/output
       - BATCH_SIZE=500
     volumes:
       - ./datasets:/data:ro
       - ./output:/output:rw
     depends_on:
-      - gateway_1
-      - gateway_2
+      - gateway
     networks:
       - distri_net
-
-  client_3:
+  client:
     build:
       context: ./src
       dockerfile: client/Dockerfile
@@ -436,17 +449,12 @@ services:
       - GATEWAY_HOSTS=gateway_1,gateway_2
       - GATEWAY_PORT=8000
       - DATA_DIR=/data
-      - OUTPUT_DIR=/output/client_3
+      - OUTPUT_DIR=/output
       - BATCH_SIZE=500
     volumes:
       - ./datasets:/data:ro
       - ./output:/output:rw
     depends_on:
-      - gateway_1
-      - gateway_2
+      - gateway
     networks:
       - distri_net
-
-networks:
-  distri_net:
-    driver: bridge

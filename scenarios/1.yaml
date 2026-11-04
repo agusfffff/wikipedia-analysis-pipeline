@@ -40,16 +40,34 @@ services:
     build:
       context: ./src
       dockerfile: parser/Dockerfile
-    container_name: parser
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
       - ARTICLES_QUEUE=Articles
-      - BIO_QUEUE=Bio
-      - ABSTRACT_QUEUE=Abstract
-      - RESULTS_EXCHANGE=results
+      - PARSED_ARTICLES_EXCHANGE=parsed_articles
+      - CONTROL_EXCHANGE=parser_control
       - REPLICA_ID=1
-      - NUM_REPLICAS=1
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - distri_net
+
+  results_q1:
+    build:
+      context: ./src
+      dockerfile: results_q1/Dockerfile
+    container_name: results_q1
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - PARSED_ARTICLES_EXCHANGE=parsed_articles
+      - Q1_QUEUE=q1_results
+      - RESULTS_EXCHANGE=results
+      - GATEWAY_ROUTING_KEY=gateway_1
+      - REPLICA_ID=1
+      - CONTROL_EXCHANGE=q1_control
+      - PARSER_QUANTITY=1
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -60,10 +78,10 @@ services:
     build:
       context: ./src
       dockerfile: tokenizer/Dockerfile
-    container_name: tokenizer
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
+      - PARSED_ARTICLES_EXCHANGE=parsed_articles
       - ABSTRACT_QUEUE=Abstract
       - WORDS_EXCHANGE=Words
       - REPLICA_ID=1
@@ -266,8 +284,8 @@ services:
       - JOIN_PREFIX=agg
       - REPLICA_ID=1
       - SUM_PREFIX=sum_q5
-      - JOIN_AMOUNT=1
-      - COUNT_WORDS_AMOUNT=1
+      - JOIN_QUANTITY=1
+      - COUNT_WORDS_QUANTITY=1
       - LOG_LEVEL=info
     depends_on:
       rabbitmq:
@@ -285,7 +303,7 @@ services:
       - RABBIT_PORT=5672
       - JOIN_PREFIX=agg
       - PROMEDIO_EXCHANGE=promedio
-      - SUM_AMOUNT=1
+      - SUM_QUANTITY=1
       - REPLICA_ID=1
       - LOG_LEVEL=info
     depends_on:

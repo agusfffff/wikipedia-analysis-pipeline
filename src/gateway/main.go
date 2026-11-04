@@ -92,7 +92,7 @@ func NewServer(cfg Config) (*Server, error) {
 // NewServerWithMiddleware constructs a Server using existing middleware instances (useful for testing and injection).
 func NewServerWithMiddleware(cfg Config, articlesProducer middleware.Middleware, resultsConsumer middleware.Middleware) *Server {
 	sessionManager := NewSessionManager()
-	ingestionHandler := NewIngestionHandler(articlesProducer)
+	ingestionHandler := NewIngestionHandler(articlesProducer, cfg.GatewayID)
 	resultHandler := NewResultHandler(sessionManager)
 
 	return &Server{
@@ -175,7 +175,9 @@ func (s *Server) handleClient(conn net.Conn) {
 			_ = conn.Close()
 			return
 		}
-		clientID = id
+		// prefix the client ID with this gateway's ID: downstream results are
+		// routed to the gateway that owns the client via this prefix
+		clientID = fmt.Sprintf("%s:%s", s.config.GatewayID, id)
 		_ = conn.SetDeadline(time.Time{})
 
 		// Acknowledge handshake so the client can proceed to stream article batches
@@ -217,7 +219,11 @@ func (s *Server) handleClient(conn net.Conn) {
 	}
 
 	// Stream rest of ingestion batches until MsgEndOfRecords
-	if err := s.ingestionHandler.HandleClientIngestion(session); err != nil {
+	alreadySent := 0
+	if firstBatchIsPending {
+		alreadySent = 1
+	}
+	if err := s.ingestionHandler.HandleClientIngestion(session, alreadySent); err != nil {
 		if !errors.Is(err, io.EOF) {
 			log.Printf("[Gateway %s] Ingestion error for client %s: %v", s.config.GatewayID, clientID, err)
 		}

@@ -8,7 +8,6 @@ import (
 
 	"tp-wikimedia/common/logging"
 	"tp-wikimedia/common/middleware"
-	"tp-wikimedia/common/shutdown"
 	"tp-wikimedia/parser/parser"
 )
 
@@ -18,6 +17,7 @@ type Config struct {
 	MomPort                int
 	InputQueue             string
 	ParsedArticlesExchange string
+	ControlExchange        string
 }
 
 func loadConfig() (Config, error) {
@@ -46,30 +46,43 @@ func loadConfig() (Config, error) {
 		return Config{}, errors.New("PARSED_ARTICLES_EXCHANGE environment variable is required")
 	}
 
+	controlExchange := os.Getenv("CONTROL_EXCHANGE")
+	if controlExchange == "" {
+		return Config{}, errors.New("CONTROL_EXCHANGE environment variable is required")
+	}
+
 	return Config{
 		Id:                     id,
 		MomHost:                momHost,
 		MomPort:                momPort,
 		InputQueue:             inputQueue,
 		ParsedArticlesExchange: parsedArticlesExchange,
+		ControlExchange:        controlExchange,
 	}, nil
 }
 
-func createMiddlewares(config Config) (middleware.Middleware, middleware.Middleware, error) {
+func createMiddlewares(config Config) (middleware.Middleware, middleware.Middleware, middleware.Middleware, error) {
 	connSettings := middleware.ConnSettings{Hostname: config.MomHost, Port: config.MomPort}
 
 	inputQueue, err := middleware.CreateQueueMiddleware(config.InputQueue, connSettings)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	topicExchange, err := middleware.CreateTopicExchangeMiddleware(config.ParsedArticlesExchange, connSettings)
 	if err != nil {
 		inputQueue.Close()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
-	return inputQueue, topicExchange, nil
+	controlExchange, err := middleware.CreateFanoutExchangeMiddleware(config.ControlExchange, connSettings)
+	if err != nil {
+		inputQueue.Close()
+		topicExchange.Close()
+		return nil, nil, nil, err
+	}
+
+	return inputQueue, topicExchange, controlExchange, nil
 }
 
 func run() int {
@@ -84,19 +97,18 @@ func run() int {
 		return 1
 	}
 
-	inputQueue, topicExchange, err := createMiddlewares(config)
+	inputQueue, topicExchange, controlExchange, err := createMiddlewares(config)
 	if err != nil {
 		slog.Error("While creating middlewares", "err", err)
 		return 1
 	}
 	defer inputQueue.Close()
 	defer topicExchange.Close()
+	defer controlExchange.Close()
 
-	shutdown.StopConsumingOnSignal(inputQueue)
+	slog.Info("node started", "input", config.InputQueue, "exchange", config.ParsedArticlesExchange, "control", config.ControlExchange)
 
-	slog.Info("node started", "input", config.InputQueue, "exchange", config.ParsedArticlesExchange)
-
-	if err := parser.NewParser(topicExchange).Run(inputQueue); err != nil {
+	if err := parser.NewParser(topicExchange, controlExchange, config.Id).Run(inputQueue); err != nil {
 		slog.Error("While running parser", "err", err)
 		return 1
 	}

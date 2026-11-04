@@ -8,33 +8,24 @@ import (
 
 	"tp-wikimedia/common/logging"
 	"tp-wikimedia/common/middleware"
-	"tp-wikimedia/common/shutdown"
 	"tp-wikimedia/results_q1/q1"
 )
 
 type config struct {
 	replicaID              int
-	numReplicas            int
 	momHost                string
 	momPort                int
 	parsedArticlesExchange string
 	inputQueue             string
 	resultsExchange        string
-	gatewayRoutingKey      string
+	controlExchange        string
+	parserQuantity         int
 }
 
 func loadConfig() (config, error) {
 	id, err := strconv.Atoi(os.Getenv("REPLICA_ID"))
 	if err != nil || id <= 0 {
 		return config{}, errors.New("REPLICA_ID environment variable is required and must be a positive number")
-	}
-
-	numReplicas := 1
-	if raw := os.Getenv("NUM_REPLICAS"); raw != "" {
-		numReplicas, err = strconv.Atoi(raw)
-		if err != nil || numReplicas <= 0 {
-			return config{}, errors.New("NUM_REPLICAS environment variable must be a positive number")
-		}
 	}
 
 	momPort, err := strconv.Atoi(os.Getenv("RABBIT_PORT"))
@@ -62,20 +53,25 @@ func loadConfig() (config, error) {
 		return config{}, errors.New("RESULTS_EXCHANGE environment variable is required")
 	}
 
-	gatewayRoutingKey := os.Getenv("GATEWAY_ROUTING_KEY")
-	if gatewayRoutingKey == "" {
-		return config{}, errors.New("GATEWAY_ROUTING_KEY environment variable is required")
+	controlExchange := os.Getenv("CONTROL_EXCHANGE")
+	if controlExchange == "" {
+		return config{}, errors.New("CONTROL_EXCHANGE environment variable is required")
+	}
+
+	parserQuantity, err := strconv.Atoi(os.Getenv("PARSER_QUANTITY"))
+	if err != nil || parserQuantity <= 0 {
+		return config{}, errors.New("PARSER_QUANTITY environment variable is required and must be a positive number")
 	}
 
 	return config{
 		replicaID:              id,
-		numReplicas:            numReplicas,
 		momHost:                momHost,
 		momPort:                momPort,
 		parsedArticlesExchange: parsedArticlesExchange,
 		inputQueue:             inputQueue,
 		resultsExchange:        resultsExchange,
-		gatewayRoutingKey:      gatewayRoutingKey,
+		controlExchange:        controlExchange,
+		parserQuantity:         parserQuantity,
 	}, nil
 }
 
@@ -89,10 +85,6 @@ func main() {
 		logFatal("while initializing logging", err)
 	}
 
-	if cfg.numReplicas > 1 {
-		slog.Warn("NUM_REPLICAS > 1 splits each client's articles across replicas, which breaks Q1 accumulation; run a single instance until client partitioning is added to the routing key")
-	}
-
 	connSettings := middleware.ConnSettings{Hostname: cfg.momHost, Port: cfg.momPort}
 
 	input, err := middleware.CreateTopicConsumerMiddleware(cfg.parsedArticlesExchange, cfg.inputQueue, q1.BindingKeys, connSettings)
@@ -100,16 +92,20 @@ func main() {
 		logFatal("while creating input middleware", err)
 	}
 
-	output, err := middleware.CreateExchangeMiddleware(cfg.resultsExchange, []string{cfg.gatewayRoutingKey}, connSettings)
+	output, err := middleware.CreateExchangeMiddleware(cfg.resultsExchange, nil, connSettings)
 	if err != nil {
 		logFatal("while creating output middleware", err)
 	}
 	defer output.Close()
 
-	shutdown.StopConsumingOnSignal(input)
+	control, err := middleware.CreateFanoutExchangeMiddleware(cfg.controlExchange, connSettings)
+	if err != nil {
+		logFatal("while creating control middleware", err)
+	}
+	defer control.Close()
 
-	slog.Info("results_q1 started", "input_exchange", cfg.parsedArticlesExchange, "queue", cfg.inputQueue, "results_exchange", cfg.resultsExchange, "gateway_key", cfg.gatewayRoutingKey)
-	if err := q1.New(input, output).Run(); err != nil {
+	slog.Info("results_q1 started", "input_exchange", cfg.parsedArticlesExchange, "queue", cfg.inputQueue, "results_exchange", cfg.resultsExchange, "control", cfg.controlExchange)
+	if err := q1.New(input, output, control, cfg.replicaID, cfg.parserQuantity).Run(); err != nil {
 		slog.Error("results_q1 stopped with error", "err", err)
 	}
 }

@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""Genera un docker-compose.yaml a partir de un .env con la cantidad de
+instancias de cada nodo del pipeline.
+
+Uso:
+    python3 scripts/gen_scenario.py [env-file] [output]
+
+Por defecto lee .env del root del repo y escribe docker-compose.yaml, listo
+para `docker compose up`.
+
+Cada variable define cuantas instancias de ese nodo se crean; todas las
+etapas stateful reciben ademas la cantidad de sus productores upstream para
+la coordinacion de EOF (stagesync):
+  - results_q1 espera PARSER_QUANTITY closure reports
+  - sum_q5 espera COUNT_WORDS_QUANTITY EOFs y reparte entre AVG_JOINER_QUANTITY joiners
+  - avg_joiner espera SUM_Q5_QUANTITY parciales
+"""
+
+import os
+import re
+import sys
+
+import yaml
+
+DEFAULTS = {
+    "GATEWAY_QUANTITY": 1,
+    "PARSER_QUANTITY": 1,
+    "RESULTS_Q1_QUANTITY": 1,
+    "TOKENIZER_QUANTITY": 1,
+    "FILTER_BIO_QUANTITY": 1,
+    "IMAGES_DOWNLOADER_QUANTITY": 1,
+    "SPLIT_WORDS_QUANTITY": 1,
+    "PARTITIONS_R": 2,
+    "COUNT_WORDS_QUANTITY": 1,
+    "SUM_Q5_QUANTITY": 1,
+    "AVG_JOINER_QUANTITY": 1,
+    "FILTER_Q5_QUANTITY": 1,
+    "CLIENT_QUANTITY": 1,
+    "CLIENT_DATA_DIR": "/data/full",
+}
+
+NETWORK = "distri_net"
+RABBIT_ENV = ["RABBIT_HOST=rabbitmq", "RABBIT_PORT=5672"]
+
+
+class ComposeDumper(yaml.Dumper):
+    """Dumps sequences indented under their key, matching the hand-written
+    compose style (PyYAML defaults to indentless sequences)."""
+
+    def increase_indent(self, flow=False, indentless=False):
+        return super().increase_indent(flow, False)
+
+
+def _str_representer(dumper, data):
+    # quote strings that YAML could misparse (e.g. "5672:5672" ports) or that
+    # the hand-written compose quoted
+    if ":" in data:
+        return dumper.represent_scalar("tag:yaml.org,2002:str", data, style='"')
+    return dumper.represent_scalar("tag:yaml.org,2002:str", data)
+
+
+ComposeDumper.add_representer(str, _str_representer)
+
+
+class FlowSeq(list):
+    """A list that dumps in flow style with quoted items, e.g.
+    test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]"""
+
+
+def _flowseq_representer(dumper, data):
+    node = yaml.SequenceNode("tag:yaml.org,2002:seq", [], flow_style=True)
+    for item in data:
+        if isinstance(item, str):
+            node.value.append(dumper.represent_scalar("tag:yaml.org,2002:str", item, style='"'))
+        else:
+            node.value.append(dumper.represent_data(item))
+    return node
+
+
+ComposeDumper.add_representer(FlowSeq, _flowseq_representer)
+
+
+def load_config(path):
+    cfg = dict(DEFAULTS)
+    if os.path.exists(path):
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, value = line.partition("=")
+                cfg[key.strip()] = value.strip().strip('"').strip("'")
+    for key, default in DEFAULTS.items():
+        if isinstance(default, int):
+            try:
+                cfg[key] = int(cfg[key])
+            except ValueError:
+                sys.exit(f"{key} debe ser un entero, got {cfg[key]!r}")
+            if cfg[key] < 1:
+                sys.exit(f"{key} debe ser >= 1, got {cfg[key]}")
+    return cfg
+
+
+def node(dockerfile, env, ports=None, depends_on_rabbit=True):
+    service = {
+        "build": {"context": "./src", "dockerfile": f"{dockerfile}/Dockerfile"},
+        "environment": env,
+    }
+    if ports:
+        service["ports"] = ports
+    if depends_on_rabbit:
+        service["depends_on"] = {"rabbitmq": {"condition": "service_healthy"}}
+    service["networks"] = [NETWORK]
+    return service
+
+
+def rabbitmq():
+    return {
+        "build": {"context": "./src", "dockerfile": "rabbitmq/Dockerfile"},
+        "container_name": "rabbitmq",
+        "hostname": "rabbitmq",
+        "ports": ["5672:5672", "15672:15672"],
+        "healthcheck": {
+            "test": FlowSeq(["CMD", "rabbitmq-diagnostics", "-q", "ping"]),
+            "interval": "5s",
+            "timeout": "5s",
+            "retries": 5,
+        },
+        "networks": [NETWORK],
+    }
+
+
+def build_services(cfg):
+    services = {"rabbitmq": rabbitmq()}
+
+    gateways = [f"gateway_{i}" for i in range(1, cfg["GATEWAY_QUANTITY"] + 1)]
+    for i, name in enumerate(gateways, start=1):
+        # every gateway answers on the same port 8000 internally; on the host
+        # each one gets its own port starting at 8000 for external access
+        services[name] = node("gateway", RABBIT_ENV + [
+            "GATEWAY_PORT=8000",
+            f"GATEWAY_ID={name}",
+            "ARTICLES_QUEUE=Articles",
+            "RESULTS_EXCHANGE=results",
+        ], ports=[f"{8000 + i - 1}:8000"])
+
+    for i in range(1, cfg["PARSER_QUANTITY"] + 1):
+        services[f"parser_{i}"] = node("parser", RABBIT_ENV + [
+            "ARTICLES_QUEUE=Articles",
+            "PARSED_ARTICLES_EXCHANGE=parsed_articles",
+            "CONTROL_EXCHANGE=parser_control",
+            f"REPLICA_ID={i}",
+        ])
+
+    for i in range(1, cfg["RESULTS_Q1_QUANTITY"] + 1):
+        services[f"results_q1_{i}"] = node("results_q1", RABBIT_ENV + [
+            "PARSED_ARTICLES_EXCHANGE=parsed_articles",
+            "Q1_QUEUE=q1_results",
+            "RESULTS_EXCHANGE=results",
+            "CONTROL_EXCHANGE=q1_control",
+            f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
+            f"REPLICA_ID={i}",
+        ])
+
+    for i in range(1, cfg["TOKENIZER_QUANTITY"] + 1):
+        services[f"tokenizer_{i}"] = node("tokenizer", RABBIT_ENV + [
+            "PARSED_ARTICLES_EXCHANGE=parsed_articles",
+            "ABSTRACT_QUEUE=Abstract",
+            "WORDS_EXCHANGE=Words",
+            f"REPLICA_ID={i}",
+        ])
+
+    for i in range(1, cfg["FILTER_BIO_QUANTITY"] + 1):
+        services[f"filter_bio_{i}"] = node("filter_bio", RABBIT_ENV + [
+            "BIO_QUEUE=Bio",
+            "IMAGES_QUEUE=Images",
+            f"REPLICA_ID={i}",
+        ])
+
+    for i in range(1, cfg["IMAGES_DOWNLOADER_QUANTITY"] + 1):
+        services[f"images_downloader_{i}"] = node("images_downloader", RABBIT_ENV + [
+            "IMAGES_QUEUE=Images",
+            "RESULTS_EXCHANGE=results",
+            "MAX_CONCURRENT_REQUESTS=3",
+            "USER_AGENT=WikimediaArticleAnalysisBot/1.0 (contact@fiuba.uba.ar)",
+        ])
+
+    for i in range(1, cfg["SPLIT_WORDS_QUANTITY"] + 1):
+        services[f"split_words_{i}"] = node("split_words", RABBIT_ENV + [
+            "WORDS_EXCHANGE=Words",
+            "SPLIT_WORDS_EXCHANGE=split_words",
+            f"PARTITIONS_R={cfg['PARTITIONS_R']}",
+        ])
+
+    r = cfg["PARTITIONS_R"]
+    for j in range(r):
+        services[f"words_shared_{j}"] = node("words_shared", RABBIT_ENV + [
+            f"PARTITION_ID={j}",
+            f"PARTITIONS_R={r}",
+            f"QUEUE_NAME=q3_{j}",
+            "SPLIT_WORDS_EXCHANGE=split_words",
+            "RESULTS_EXCHANGE=results",
+        ])
+
+    for i in range(1, cfg["SPLIT_WORDS_QUANTITY"] + 1):
+        services[f"sum_q4_{i}"] = node("sum_q4", RABBIT_ENV + [
+            "WORDS_EXCHANGE=Words",
+            "SUM_PARTIALS_EXCHANGE=sum_partials",
+            f"PARTITIONS_R={r}",
+        ])
+
+    for j in range(r):
+        services[f"top20_reducer_{j}"] = node("top20_reducer", RABBIT_ENV + [
+            f"PARTITION_ID={j}",
+            f"PARTITIONS_R={r}",
+            f"QUEUE_NAME=sum_{j}",
+            "SUM_PARTIALS_EXCHANGE=sum_partials",
+            "TOP20_PARCIAL_QUEUE=top20_parcial",
+        ])
+
+    services["top20_joiner"] = node("top20_joiner", RABBIT_ENV + [
+        "TOP20_PARCIAL_QUEUE=top20_parcial",
+        "RESULTS_EXCHANGE=results",
+        f"PARTITIONS_R={r}",
+    ])
+
+    for i in range(1, cfg["COUNT_WORDS_QUANTITY"] + 1):
+        services[f"count_words_{i}"] = node("count_words", RABBIT_ENV + [
+            "WORDS_EXCHANGE=Words",
+            "QUEUE_2020=2020",
+            "QUEUE_2021=2021",
+        ])
+
+    for i in range(1, cfg["SUM_Q5_QUANTITY"] + 1):
+        services[f"sum_q5_{i}"] = node("sum_q5", RABBIT_ENV + [
+            "QUEUE_2020=2020",
+            "JOIN_PREFIX=agg",
+            "SUM_PREFIX=sum_q5",
+            f"JOIN_QUANTITY={cfg['AVG_JOINER_QUANTITY']}",
+            f"COUNT_WORDS_QUANTITY={cfg['COUNT_WORDS_QUANTITY']}",
+            "LOG_LEVEL=info",
+            f"REPLICA_ID={i}",
+        ])
+
+    for i in range(1, cfg["AVG_JOINER_QUANTITY"] + 1):
+        services[f"avg_joiner_{i}"] = node("avg_joiner", RABBIT_ENV + [
+            "JOIN_PREFIX=agg",
+            "PROMEDIO_EXCHANGE=promedio",
+            f"SUM_QUANTITY={cfg['SUM_Q5_QUANTITY']}",
+            "LOG_LEVEL=info",
+            f"REPLICA_ID={i}",
+        ])
+
+    for i in range(1, cfg["FILTER_Q5_QUANTITY"] + 1):
+        services[f"filter_q5_{i}"] = node("filter_q5", RABBIT_ENV + [
+            "QUEUE_2021=2021",
+            "PROMEDIO_EXCHANGE=promedio",
+            "RESULTS_EXCHANGE=results",
+        ])
+
+    for i in range(1, cfg["CLIENT_QUANTITY"] + 1):
+        client = node("client", [
+            f"GATEWAY_HOSTS={','.join(gateways)}",
+            "GATEWAY_PORT=8000",
+            f"DATA_DIR={cfg['CLIENT_DATA_DIR']}",
+            "OUTPUT_DIR=/output",
+            "BATCH_SIZE=500",
+        ], ports=None, depends_on_rabbit=False)
+        # each client gets its own output directory so their CSVs never collide
+        client["volumes"] = ["./datasets:/data:ro", f"./output/client_{i}:/output:rw"]
+        client["depends_on"] = gateways
+        services[f"client_{i}"] = client
+
+    return services
+
+
+def separate_services(text):
+    """Insert a blank line between top-level service blocks (keys at two
+    spaces of indentation), like the hand-written compose."""
+    out = []
+    seen_first = False
+    for line in text.split("\n"):
+        if re.match(r"^  [\w-]+:$", line):
+            if seen_first:
+                out.append("")
+            seen_first = True
+        out.append(line)
+    return "\n".join(out)
+
+
+def main():
+    env_path = sys.argv[1] if len(sys.argv) > 1 else ".env"
+    out_path = sys.argv[2] if len(sys.argv) > 2 else "docker-compose.yaml"
+
+    cfg = load_config(env_path)
+    compose = {
+        "services": build_services(cfg),
+        "networks": {NETWORK: {"driver": "bridge"}},
+    }
+    text = yaml.dump(compose, Dumper=ComposeDumper, sort_keys=False, default_flow_style=False, width=120)
+    with open(out_path, "w") as f:
+        f.write(separate_services(text))
+
+    counts = ", ".join(f"{k.split('_QUANTITY')[0]}={cfg[k]}" for k in DEFAULTS if k.endswith("QUANTITY"))
+    print(f"wrote {out_path} from {env_path}: {counts}, PARTITIONS_R={cfg['PARTITIONS_R']}")
+
+
+if __name__ == "__main__":
+    main()

@@ -561,12 +561,12 @@ func CreateTopicConsumerMiddleware(exchange string, queue string, keys []string,
 }
 
 type topicConsumerMiddleware struct {
-	conn     *amqp.Connection
-	channel  *amqp.Channel
-	queue    string
-	keys     []string
-	id       string
-	mut      sync.Mutex
+	conn    *amqp.Connection
+	channel *amqp.Channel
+	queue   string
+	keys    []string
+	id      string
+	mut     sync.Mutex
 }
 
 func (t *topicConsumerMiddleware) Close() error {
@@ -704,7 +704,7 @@ func classifyError(err error) error {
 
 func dialAndConnectCh(hostname string, port int) (*amqp.Connection, *amqp.Channel, error) {
 	url := fmt.Sprintf("amqp://guest:guest@%s:%d/", hostname, port)
-	const maxRetries = 5
+	const maxRetries = 30
 	const retryDelay = 2 * time.Second
 
 	var conn *amqp.Connection
