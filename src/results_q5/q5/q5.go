@@ -1,0 +1,213 @@
+package q5
+
+import (
+	"bytes"
+	"fmt"
+	"log/slog"
+	"strconv"
+	"strings"
+	"sync"
+
+	"tp-wikimedia/common/messageprotocol/external"
+	"tp-wikimedia/common/messageprotocol/inner"
+	"tp-wikimedia/common/middleware"
+	"tp-wikimedia/common/model"
+	"tp-wikimedia/common/shutdown"
+	"tp-wikimedia/common/stagesync"
+)
+
+// ControlEOFKey is the key every replica binds its control queue to, so each
+// report reaches all of them.
+const ControlEOFKey = "eof"
+
+type ResultsQ5 struct {
+	input   middleware.Middleware
+	output  middleware.Middleware
+	control middleware.Middleware
+	tracker *stagesync.Tracker
+	mu      sync.Mutex
+	state   map[string][]model.Q5Result
+}
+
+func New(input, output, control middleware.Middleware, replicaID, filtersQuantity int) *ResultsQ5 {
+	return &ResultsQ5{
+		input:   input,
+		output:  output,
+		control: control,
+		tracker: stagesync.New(replicaID, filtersQuantity),
+		state:   make(map[string][]model.Q5Result),
+	}
+}
+
+func (r *ResultsQ5) Run() error {
+	shutdown.StopConsumingOnSignal(r.input)
+	shutdown.StopConsumingOnSignal(r.control)
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		if err := r.control.StartConsuming(r.handleControlMessage); err != nil {
+			slog.Error("while consuming control exchange", "err", err)
+		}
+	})
+
+	err := r.input.StartConsuming(r.handleMessage)
+
+	if stopErr := r.control.StopConsuming(); stopErr != nil {
+		slog.Error("while stopping control consumer", "err", stopErr)
+	}
+	wg.Wait()
+	return err
+}
+
+func (r *ResultsQ5) handleMessage(msg middleware.Message, ack func(), nack func()) {
+	if err := r.process(msg); err != nil {
+		slog.Error("processing message, will be requeued", "err", err)
+		nack()
+		return
+	}
+	ack()
+}
+
+// process dispatches an input message: the filter replicas send the articles
+// above the average as CountWords batches and, when the client closes, an EOF
+// announcing how many batches each one sent.
+func (r *ResultsQ5) process(msg middleware.Message) error {
+	if len(msg.Body) == 0 {
+		return fmt.Errorf("empty message")
+	}
+
+	switch msg.Body[0] {
+	case inner.MsgCountWordsBatch:
+		clientID, filterID, _, items, isEOF, expected, err := inner.DeserializeCountWordsBatch(&msg)
+		if err != nil {
+			return fmt.Errorf("deserializing count words batch: %w", err)
+		}
+		if isEOF {
+			slog.Info("filter EOF received", "client", clientID, "filter", filterID, "expected", expected)
+			// each filter replica sends its own EOF, so its id deduplicates redeliveries
+			return r.act(clientID, r.tracker.RecordUpstreamEOF(clientID, strconv.Itoa(filterID), expected))
+		}
+		r.accumulate(clientID, items)
+		return r.act(clientID, r.tracker.RecordData(clientID))
+
+	case inner.MsgStageEOF:
+		return r.handleReportMessage(msg)
+
+	default:
+		slog.Warn("unknown message type, dropping", "type", msg.Body[0])
+		return nil
+	}
+}
+
+func (r *ResultsQ5) accumulate(clientID string, items []inner.CountWordsPair) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.tracker.IsFinished(clientID) {
+		slog.Warn("data for an already finished client, dropping", "client", clientID)
+		return
+	}
+	for _, item := range items {
+		r.state[clientID] = append(r.state[clientID], model.Q5Result{URL: item.URL, WordCount: item.WordCount})
+	}
+}
+
+func (r *ResultsQ5) handleControlMessage(msg middleware.Message, ack func(), nack func()) {
+	if err := r.handleReportMessage(msg); err != nil {
+		slog.Error("while handling report", "err", err)
+		nack()
+		return
+	}
+	ack()
+}
+
+func (r *ResultsQ5) handleReportMessage(msg middleware.Message) error {
+	clientID, replicaID, received, eofs, expected, err := inner.DeserializeStageEOF(&msg)
+	if err != nil {
+		slog.Error("while deserializing report", "err", err)
+		return nil
+	}
+	slog.Debug("report received", "client", clientID, "origin", replicaID, "received", received, "eofs", eofs, "expected", expected)
+
+	res := r.tracker.HandleReport(clientID, stagesync.Report{ReplicaID: replicaID, Received: received, Eofs: eofs, Expected: expected})
+	return r.act(clientID, res)
+}
+
+// act publishes the report broadcast and, when the tracker closed the client,
+// flushes the accumulated results.
+func (r *ResultsQ5) act(clientID string, res stagesync.Result) error {
+	if res.Broadcast != nil {
+		if err := r.publishReport(clientID, res.Broadcast); err != nil {
+			return err
+		}
+	}
+	if !res.Closed {
+		return nil
+	}
+	slog.Info("client closed, flushing Q5 results", "client", clientID)
+	return r.flush(clientID)
+}
+
+// flush publishes every accumulated result of clientID to the results
+// exchange followed by the end-of-query marker, then drops the client's
+// state. Results are routed to the gateway that owns the client, identified
+// by the client ID prefix (see the gateway handshake). On publish error the
+// state is kept and the error is returned so the caller requeues the
+// triggering message.
+func (r *ResultsQ5) flush(clientID string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	key := gatewayKey(clientID)
+	for _, result := range r.state[clientID] {
+		msg, err := r.serializeResult(clientID, result)
+		if err != nil {
+			return err
+		}
+		if err := r.output.SendWithKey(*msg, key); err != nil {
+			return fmt.Errorf("publishing Q5 result for client %s: %w", clientID, err)
+		}
+	}
+
+	endMsg, err := inner.SerializeQueryResult(clientID, model.Query5, true, "")
+	if err != nil {
+		return fmt.Errorf("serializing end of Query5 for client %s: %w", clientID, err)
+	}
+	if err := r.output.SendWithKey(*endMsg, key); err != nil {
+		return fmt.Errorf("publishing end of Query5 for client %s: %w", clientID, err)
+	}
+
+	delete(r.state, clientID)
+	r.tracker.Finish(clientID)
+	return nil
+}
+
+// gatewayKey extracts the routing key that identifies the gateway owning the
+// client: the prefix of the client ID up to the first ":". Clients without a
+// prefix (e.g. in unit tests) route by their whole ID.
+func gatewayKey(clientID string) string {
+	if before, _, ok := strings.Cut(clientID, ":"); ok {
+		return before
+	}
+	return clientID
+}
+
+func (r *ResultsQ5) publishReport(clientID string, rep *stagesync.Report) error {
+	msg, err := inner.SerializeStageEOF(clientID, rep.ReplicaID, rep.Received, rep.Eofs, rep.Expected)
+	if err != nil {
+		return err
+	}
+	return r.control.SendWithKey(*msg, ControlEOFKey)
+}
+
+func (r *ResultsQ5) serializeResult(clientID string, result model.Q5Result) (*middleware.Message, error) {
+	var buf bytes.Buffer
+	if err := external.WriteResultQ5(&buf, &result); err != nil {
+		return nil, fmt.Errorf("serializing Q5 result payload: %w", err)
+	}
+	msg, err := inner.SerializeQueryResult(clientID, model.Query5, false, buf.String())
+	if err != nil {
+		return nil, fmt.Errorf("serializing Q5 result message: %w", err)
+	}
+	return msg, nil
+}

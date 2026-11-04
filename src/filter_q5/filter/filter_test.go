@@ -1,15 +1,12 @@
 package filter
 
 import (
-	"strings"
 	"sync"
 	"testing"
 	"time"
-	"tp-wikimedia/common/messageprotocol/external"
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/middleware/middlewaretest"
-	"tp-wikimedia/common/model"
 )
 
 func pair(url string, wordCount uint32) inner.CountWordsPair {
@@ -54,44 +51,39 @@ func createFilter(t *testing.T, id int, countWordsAmount int, queues2021 *middle
 	return filter, promedio, control
 }
 
-// URL -> word count of every Q5 result sent
+// URL -> word count of every article sent to results_q5
 func resultsQ5(t *testing.T, sent []middlewaretest.Sent) map[string]uint32 {
 	t.Helper()
 	got := map[string]uint32{}
 	for i := range sent {
-		_, _, _, payload, err := inner.DeserializeQueryResult(&sent[i].Msg)
+		_, _, _, items, isEOF, _, err := inner.DeserializeCountWordsBatch(&sent[i].Msg)
 		if err != nil {
 			t.Fatalf("sent[%d]: %v", i, err)
 		}
-		reader := strings.NewReader(payload)
-		for reader.Len() > 0 {
-			if _, err := external.ReadMsgType(reader); err != nil {
-				t.Fatalf("sent[%d]: %v", i, err)
-			}
-			res, err := external.ReadResultQ5(reader)
-			if err != nil {
-				t.Fatalf("sent[%d]: %v", i, err)
-			}
-			got[res.URL] = res.WordCount
+		if isEOF {
+			continue
+		}
+		for _, item := range items {
+			got[item.URL] = item.WordCount
 		}
 	}
 	return got
 }
 
-// keys of every end of Q5 sent
-func endsQ5(t *testing.T, sent []middlewaretest.Sent) []string {
+// filter id -> batches announced in every EOF sent to results_q5
+func eofsQ5(t *testing.T, sent []middlewaretest.Sent) map[int][]uint32 {
 	t.Helper()
-	var keys []string
+	got := map[int][]uint32{}
 	for i := range sent {
-		_, queryId, isEnd, _, err := inner.DeserializeQueryResult(&sent[i].Msg)
+		_, origin, _, _, isEOF, expected, err := inner.DeserializeCountWordsBatch(&sent[i].Msg)
 		if err != nil {
 			t.Fatalf("sent[%d]: %v", i, err)
 		}
-		if isEnd && queryId == model.Query5 {
-			keys = append(keys, sent[i].Key)
+		if isEOF {
+			got[origin] = append(got[origin], expected)
 		}
 	}
-	return keys
+	return got
 }
 
 func waitForDeleted(t *testing.T, f *middlewaretest.FakeMiddleware) {
@@ -142,13 +134,7 @@ func TestFilterConsumesQueueOnlyAfterAverage(t *testing.T) {
 
 	waitForDeleted(t, queue)
 
-	sent := results.GetSent()
-	for i := range sent {
-		if sent[i].Key != "c1" {
-			t.Errorf("sent[%d]: expected key c1, got %s", i, sent[i].Key)
-		}
-	}
-	got := resultsQ5(t, sent)
+	got := resultsQ5(t, results.GetSent())
 	if len(got) != 2 || got["b"] != 15 || got["d"] != 30 {
 		t.Errorf("expected only b and d above the average, got %v", got)
 	}
@@ -210,7 +196,7 @@ func TestFilterDoesNotFinishUntilAllBatchesArrive(t *testing.T) {
 	}
 }
 
-func Test2FiltersSendOnlyOneEnd(t *testing.T) {
+func Test2FiltersEachSendTheirEOFWithTheBatchesSent(t *testing.T) {
 	queues2021 := middlewaretest.NewQueues()
 	queues2021b := middlewaretest.NewQueues()
 	results := middlewaretest.New()
@@ -231,20 +217,20 @@ func Test2FiltersSendOnlyOneEnd(t *testing.T) {
 	waitForDeleted(t, queues2021.Get("c1"))
 	waitForDeleted(t, queues2021b.Get("c1"))
 
-	ends := endsQ5(t, results.GetSent())
-	if len(ends) != 1 || ends[0] != "c1" {
-		t.Errorf("expected one end of Q5 to c1, got %v", ends)
+	eofs := eofsQ5(t, results.GetSent())
+	if len(eofs) != 2 || len(eofs[1]) != 1 || eofs[1][0] != 1 || len(eofs[2]) != 1 || eofs[2][0] != 0 {
+		t.Errorf("expected one EOF per filter, 1 batch from filter 1 and 0 from filter 2, got %v", eofs)
 	}
 }
 
-func TestFilterRetriesEndWhenSendFails(t *testing.T) {
+func TestFilterRetriesEOFWhenSendFails(t *testing.T) {
 	queues2021 := middlewaretest.NewQueues()
 	results := middlewaretest.New()
 	filter, promedio, control := createFilter(t, 1, 1, queues2021, results)
 	control.Subscribe(control)
 	runFilters(t, []*AvgFilter{filter}, []*middlewaretest.FakeMiddleware{promedio})
 
-	// no article is above the average, so the only send to results is the end
+	// no article is above the average, so the only send to results is the EOF
 	results.FailSends(1)
 	queue := queues2021.Get("c1")
 	promedio.Deliver(average(t, "c1", 10))
@@ -253,8 +239,8 @@ func TestFilterRetriesEndWhenSendFails(t *testing.T) {
 
 	waitForDeleted(t, queue)
 
-	ends := endsQ5(t, results.GetSent())
-	if len(ends) != 1 {
-		t.Errorf("expected the end of Q5 to be sent after the failure, got %v", ends)
+	eofs := eofsQ5(t, results.GetSent())
+	if len(eofs[1]) != 1 || eofs[1][0] != 0 {
+		t.Errorf("expected one EOF with 0 batches after the failure, got %v", eofs)
 	}
 }

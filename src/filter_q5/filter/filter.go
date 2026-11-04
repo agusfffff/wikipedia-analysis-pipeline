@@ -1,17 +1,13 @@
 package filter
 
 import (
-	"bytes"
 	"fmt"
 	"log/slog"
 	"strconv"
-	"strings"
 	"sync"
 
-	"tp-wikimedia/common/messageprotocol/external"
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
-	"tp-wikimedia/common/model"
 	"tp-wikimedia/common/shutdown"
 	"tp-wikimedia/common/stagesync"
 )
@@ -26,7 +22,7 @@ type FilterConfig struct {
 	PromedioExchange string
 	CountWordsAmount int
 	FilterPrefix     string
-	ResultsExchange  string
+	ResultsQueue     string
 }
 
 type AvgFilter struct {
@@ -34,7 +30,7 @@ type AvgFilter struct {
 	countWordsAmount int
 	promedioExchange middleware.Middleware
 	controlExchange  middleware.Middleware
-	resultsExchange  middleware.Middleware
+	resultsQueue     middleware.Middleware
 	queueFactory     QueueFactory
 	mu               sync.Mutex
 	tracker          *stagesync.Tracker
@@ -48,17 +44,19 @@ type client struct {
 	average    float64
 	hasAvg     bool
 	finished   bool
+	// batches sent to results_q5, announced in the EOF
+	sent uint32
 }
 
 type QueueFactory func(clientId string) (middleware.Middleware, error)
 
-func NewFilter(config FilterConfig, queueFactory QueueFactory, promedioExchange middleware.Middleware, controlExchange middleware.Middleware, resultsExchange middleware.Middleware) *AvgFilter {
+func NewFilter(config FilterConfig, queueFactory QueueFactory, promedioExchange middleware.Middleware, controlExchange middleware.Middleware, resultsQueue middleware.Middleware) *AvgFilter {
 	return &AvgFilter{
 		id:               config.Id,
 		countWordsAmount: config.CountWordsAmount,
 		promedioExchange: promedioExchange,
 		controlExchange:  controlExchange,
-		resultsExchange:  resultsExchange,
+		resultsQueue:     resultsQueue,
 		queueFactory:     queueFactory,
 		tracker:          stagesync.New(config.Id, config.CountWordsAmount),
 		clients:          make(map[string]*client),
@@ -158,8 +156,8 @@ func (avgfilter *AvgFilter) handleControlMessage(msg middleware.Message, ack fun
 }
 
 // act publishes the report broadcast and, when the tracker closed the client,
-// finishes it: replica 1 announces the end of Query5 and the client's
-// queue 2021 is stopped and deleted.
+// finishes it: every replica sends results_q5 its EOF with the batches it
+// sent, and the client's queue 2021 is stopped and deleted.
 func (avgfilter *AvgFilter) act(clientId string, res stagesync.Result) error {
 	if res.Broadcast != nil {
 		if err := avgfilter.sendReport(clientId, res.Broadcast); err != nil {
@@ -170,20 +168,19 @@ func (avgfilter *AvgFilter) act(clientId string, res stagesync.Result) error {
 		return nil
 	}
 
-	if avgfilter.id == 1 {
-		msg, err := inner.SerializeQueryResult(clientId, model.Query5, true, "")
-		if err != nil {
-			return err
-		}
+	c := avgfilter.getClient(clientId)
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
-		gatewayId, _, _ := strings.Cut(clientId, ":")
-
-		if err := avgfilter.resultsExchange.SendWithKey(*msg, gatewayId); err != nil {
-			return err
-		}
+	msg, err := inner.SerializeCountWordsBatch(clientId, avgfilter.id, "", nil, true, c.sent)
+	if err != nil {
+		return err
 	}
-	slog.Info("client finished", "client", clientId)
-	avgfilter.getClient(clientId).finish(clientId)
+	if err := avgfilter.resultsQueue.Send(*msg); err != nil {
+		return err
+	}
+	slog.Info("client finished", "client", clientId, "sent", c.sent)
+	c.finish(clientId)
 	avgfilter.tracker.Finish(clientId)
 
 	return nil
@@ -199,28 +196,27 @@ func (avgfilter *AvgFilter) sendReport(clientId string, r *stagesync.Report) err
 	return avgfilter.controlExchange.SendWithKey(*message, ControlEOFKey)
 }
 
-func (avgfilter *AvgFilter) filterMessage(average float64, clientId string, items []inner.CountWordsPair) (bool, error) {
-	var payload bytes.Buffer
+// sends results_q5 the articles above the average, must be called with c.mu held
+func (avgfilter *AvgFilter) filterMessage(c *client, clientId string, items []inner.CountWordsPair) error {
+	var above []inner.CountWordsPair
 	for _, item := range items {
-		if float64(item.WordCount) <= average {
-			continue
-		}
-		res := model.Q5Result{URL: item.URL, WordCount: item.WordCount}
-		if err := external.WriteResultQ5(&payload, &res); err != nil {
-			return false, err
+		if float64(item.WordCount) > c.average {
+			above = append(above, item)
 		}
 	}
-
-	if payload.Len() == 0 {
-		return false, nil
+	if len(above) == 0 {
+		return nil
 	}
 
-	msg, err := inner.SerializeQueryResult(clientId, model.Query5, false, payload.String())
+	msg, err := inner.SerializeCountWordsBatch(clientId, avgfilter.id, "", above, false, 0)
 	if err != nil {
-		return false, err
+		return err
 	}
-	gatewayId, _, _ := strings.Cut(clientId, ":")
-	return true, avgfilter.resultsExchange.SendWithKey(*msg, gatewayId)
+	if err := avgfilter.resultsQueue.Send(*msg); err != nil {
+		return err
+	}
+	c.sent++
+	return nil
 }
 
 func (avgfilter *AvgFilter) handleDataMessage(clientId string, items []inner.CountWordsPair) error {
@@ -233,8 +229,7 @@ func (avgfilter *AvgFilter) handleDataMessage(clientId string, items []inner.Cou
 		return nil
 	}
 
-	_, err := avgfilter.filterMessage(c.average, clientId, items)
-	return err
+	return avgfilter.filterMessage(c, clientId, items)
 }
 
 func (c *client) finish(clientId string) {
@@ -255,7 +250,7 @@ func (c *client) finish(clientId string) {
 }
 
 func (avgfilter *AvgFilter) closeAll() {
-	middlewares := []middleware.Middleware{avgfilter.controlExchange, avgfilter.promedioExchange, avgfilter.resultsExchange}
+	middlewares := []middleware.Middleware{avgfilter.controlExchange, avgfilter.promedioExchange, avgfilter.resultsQueue}
 	avgfilter.mu.Lock()
 	for _, c := range avgfilter.clients {
 		c.mu.Lock()

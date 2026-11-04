@@ -41,9 +41,9 @@ func loadConfig() (filter.FilterConfig, error) {
 		return filter.FilterConfig{}, errors.New("FILTER_PREFIX environment variable is required")
 	}
 
-	resultsExchange := os.Getenv("RESULTS_EXCHANGE")
-	if resultsExchange == "" {
-		return filter.FilterConfig{}, errors.New("RESULTS_EXCHANGE environment variable is required")
+	resultsQueue := os.Getenv("Q5_QUEUE")
+	if resultsQueue == "" {
+		return filter.FilterConfig{}, errors.New("Q5_QUEUE environment variable is required")
 	}
 
 	countWordsAmount, err := strconv.Atoi(os.Getenv("COUNT_WORDS_AMOUNT"))
@@ -58,7 +58,7 @@ func loadConfig() (filter.FilterConfig, error) {
 		Queue2021:        queue2021,
 		PromedioExchange: promedioExchange,
 		FilterPrefix:     filterPrefix,
-		ResultsExchange:  resultsExchange,
+		ResultsQueue:     resultsQueue,
 		CountWordsAmount: countWordsAmount,
 	}, nil
 }
@@ -78,14 +78,14 @@ func createMiddlewares(config filter.FilterConfig) (middleware.Middleware, middl
 		return nil, nil, nil, err
 	}
 
-	resultsExchange, err := middleware.CreateExchangeMiddleware(config.ResultsExchange, nil, connSettings)
+	resultsQueue, err := middleware.CreateQueueMiddleware(config.ResultsQueue, connSettings)
 	if err != nil {
 		promedioExchange.Close()
 		controlExchange.Close()
 		return nil, nil, nil, err
 	}
 
-	return promedioExchange, controlExchange, resultsExchange, nil
+	return promedioExchange, controlExchange, resultsQueue, nil
 }
 
 func run() int {
@@ -100,7 +100,7 @@ func run() int {
 		return 1
 	}
 
-	promedioExchange, controlExchange, resultsExchange, err := createMiddlewares(config)
+	promedioExchange, controlExchange, resultsQueue, err := createMiddlewares(config)
 	if err != nil {
 		slog.Error("While creating middlewares", "err", err)
 		return 1
@@ -111,7 +111,7 @@ func run() int {
 		return middleware.CreateQueueMiddleware(config.Queue2021+"_"+clientId, connSettings)
 	}
 
-	server := filter.NewFilter(config, createQueue2021, promedioExchange, controlExchange, resultsExchange)
+	server := filter.NewFilter(config, createQueue2021, promedioExchange, controlExchange, resultsQueue)
 
 	slog.Info("node started")
 

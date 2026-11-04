@@ -208,8 +208,13 @@ services:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
       - WORDS_EXCHANGE=Words
-      - SUM_PARTIALS_EXCHANGE=sum_partials
-      - PARTITIONS_R=3
+      - WORDS_QUEUE=words.sum_q4
+      - SUM_PREFIX=sum_q4
+      - TOKENIZER_AMOUNT=1
+      - TOP20_PREFIX=top20
+      - TOP20_AMOUNT=3
+      - REPLICA_ID=1
+      - LOG_LEVEL=info
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -224,11 +229,12 @@ services:
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
-      - PARTITION_ID=0
-      - PARTITIONS_R=3
-      - QUEUE_NAME=sum_0
-      - SUM_PARTIALS_EXCHANGE=sum_partials
-      - TOP20_PARCIAL_QUEUE=top20_parcial
+      - REPLICA_ID=1
+      - TOP20_PREFIX=top20
+      - SUM_AMOUNT=1
+      - JOIN_PREFIX=top20_join
+      - JOIN_AMOUNT=1
+      - LOG_LEVEL=info
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -243,11 +249,32 @@ services:
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
-      - PARTITION_ID=1
-      - PARTITIONS_R=3
-      - QUEUE_NAME=sum_1
-      - SUM_PARTIALS_EXCHANGE=sum_partials
-      - TOP20_PARCIAL_QUEUE=top20_parcial
+      - REPLICA_ID=2
+      - TOP20_PREFIX=top20
+      - SUM_AMOUNT=1
+      - JOIN_PREFIX=top20_join
+      - JOIN_AMOUNT=1
+      - LOG_LEVEL=info
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - distri_net
+
+  top20_reducer_2:
+    build:
+      context: ./src
+      dockerfile: top20_reducer/Dockerfile
+    container_name: top20_reducer_2
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - REPLICA_ID=3
+      - TOP20_PREFIX=top20
+      - SUM_AMOUNT=1
+      - JOIN_PREFIX=top20_join
+      - JOIN_AMOUNT=1
+      - LOG_LEVEL=info
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -262,9 +289,11 @@ services:
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
-      - TOP20_PARCIAL_QUEUE=top20_parcial
+      - REPLICA_ID=1
+      - JOIN_PREFIX=top20_join
       - RESULTS_EXCHANGE=results
-      - PARTITIONS_R=3
+      - TOP20REDUCERS_AMOUNT=3
+      - LOG_LEVEL=info
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -343,11 +372,30 @@ services:
       - RABBIT_PORT=5672
       - QUEUE_2021=2021
       - PROMEDIO_EXCHANGE=promedio
-      - RESULTS_EXCHANGE=results
+      - Q5_QUEUE=q5_results
       - FILTER_PREFIX=filter_q5
       - COUNT_WORDS_AMOUNT=1
       - REPLICA_ID=1
       - LOG_LEVEL=info
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - distri_net
+
+  results_q5:
+    build:
+      context: ./src
+      dockerfile: results_q5/Dockerfile
+    container_name: results_q5
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - Q5_QUEUE=q5_results
+      - RESULTS_EXCHANGE=results
+      - CONTROL_EXCHANGE=q5_control
+      - FILTER_QUANTITY=1
+      - REPLICA_ID=1
     depends_on:
       rabbitmq:
         condition: service_healthy
