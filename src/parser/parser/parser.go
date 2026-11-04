@@ -313,11 +313,30 @@ func classesOf(article model.Article) []articleClass {
 	return classes
 }
 
+// project returns a copy of the article with only the fields the given query
+// class consumes. Sections never leaves the parser: it only drives routing.
+func project(class articleClass, article model.Article) model.Article {
+	switch class {
+	case classQ1:
+		return model.Article{URL: article.URL, DateModified: article.DateModified}
+	case classBio:
+		return model.Article{URL: article.URL, ImageURL: article.ImageURL, Name: article.Name}
+	case classAbstract:
+		return model.Article{
+			URL:          article.URL,
+			Language:     article.Language,
+			DateModified: article.DateModified,
+			Abstract:     article.Abstract,
+		}
+	}
+	return model.Article{}
+}
+
 func groupByClass(articles []model.Article) [ClassCount][]model.Article {
 	var groups [ClassCount][]model.Article
 	for _, article := range articles {
 		for _, class := range classesOf(article) {
-			groups[class] = append(groups[class], article)
+			groups[class] = append(groups[class], project(class, article))
 		}
 	}
 	return groups

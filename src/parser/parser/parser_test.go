@@ -140,9 +140,9 @@ func TestPublishesOneBatchPerClass(t *testing.T) {
 	input.Deliver(*batch)
 
 	wantGroups := map[articleClass][]model.Article{
-		classQ1:       {articles[0], articles[2]},
-		classBio:      {articles[0]},
-		classAbstract: {articles[0], articles[1], articles[2]},
+		classQ1:       {project(classQ1, articles[0]), project(classQ1, articles[2])},
+		classBio:      {project(classBio, articles[0])},
+		classAbstract: {project(classAbstract, articles[0]), project(classAbstract, articles[1]), project(classAbstract, articles[2])},
 	}
 	fakes := map[articleClass]*middlewaretest.FakeMiddleware{
 		classQ1:       q1,
@@ -169,6 +169,33 @@ func TestPublishesOneBatchPerClass(t *testing.T) {
 			}
 		}
 	}
+
+	// each queue carries only its class fields: everything else is zeroed
+	for _, a := range mustArticles(t, q1) {
+		if a.Name != "" || a.Language != "" || a.Sections != "" || a.ImageURL != "" || a.Abstract != "" {
+			t.Errorf("Q1 batch carries unused fields: %+v", a)
+		}
+	}
+	for _, a := range mustArticles(t, q2) {
+		if a.DateModified != "" || a.Language != "" || a.Sections != "" || a.Abstract != "" {
+			t.Errorf("Q2 batch carries unused fields: %+v", a)
+		}
+	}
+	for _, a := range mustArticles(t, q3) {
+		if a.Name != "" || a.Sections != "" || a.ImageURL != "" {
+			t.Errorf("Q3 batch carries unused fields: %+v", a)
+		}
+	}
+}
+
+func mustArticles(t *testing.T, fake *middlewaretest.FakeMiddleware) []model.Article {
+	t.Helper()
+	sent := middlewaretest.WaitForSent(t, fake, 1)
+	_, got, _, err := inner.DeserializeParsedArticlesBatch(&sent[0].Msg)
+	if err != nil {
+		t.Fatalf("deserializing batch: %v", err)
+	}
+	return got
 }
 
 func TestPublishesClosurePerQueue(t *testing.T) {
