@@ -7,6 +7,7 @@ import (
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/model"
 	"tp-wikimedia/common/shutdown"
+	"tp-wikimedia/common/stageeof"
 )
 
 type ReducerConfig struct {
@@ -21,30 +22,31 @@ type ReducerConfig struct {
 }
 
 type partial struct {
-	wordsCount  map[string]uint32
-	received    int
-	replicasEof map[int]uint32
+	wordsCount map[string]uint32
+	eof        stageeof.Client
 }
 
 type Reducer struct {
-	id             int
-	inputExchange  middleware.Middleware
-	joinExchange   middleware.Middleware
-	joinPrefix     string
-	joinAmount     int
-	sumAmount      int
-	clientPartials map[string]*partial
+	id              int
+	inputExchange   middleware.Middleware
+	joinExchange    middleware.Middleware
+	joinPrefix      string
+	joinAmount      int
+	sumAmount       int
+	clientPartials  map[string]*partial
+	finishedClients map[string]struct{}
 }
 
 func NewReducer(config ReducerConfig, inputExchange, joinExchange middleware.Middleware) *Reducer {
 	return &Reducer{
-		id:             config.Id,
-		inputExchange:  inputExchange,
-		joinExchange:   joinExchange,
-		joinPrefix:     config.JoinPrefix,
-		joinAmount:     config.JoinAmount,
-		sumAmount:      config.SumAmount,
-		clientPartials: make(map[string]*partial),
+		id:              config.Id,
+		inputExchange:   inputExchange,
+		joinExchange:    joinExchange,
+		joinPrefix:      config.JoinPrefix,
+		joinAmount:      config.JoinAmount,
+		sumAmount:       config.SumAmount,
+		clientPartials:  make(map[string]*partial),
+		finishedClients: make(map[string]struct{}),
 	}
 }
 
@@ -66,7 +68,7 @@ func (reducer *Reducer) handleMessage(msg middleware.Message, ack func(), nack f
 	slog.Debug("batch received", "client", clientId, "origin", replicaId, "wordPair", wordPair)
 
 	if isEOF {
-		err = reducer.handleEndOfRecordMessage(clientId, replicaId, expected)
+		err = reducer.handleEndOfRecordMessage(clientId, expected)
 	} else {
 		err = reducer.handleDataMessage(clientId, wordPair)
 	}
@@ -78,19 +80,36 @@ func (reducer *Reducer) handleMessage(msg middleware.Message, ack func(), nack f
 	ack()
 }
 
-func (reducer *Reducer) handleEndOfRecordMessage(clientId string, replicaId int, expected uint32) error {
-	p, ok := reducer.clientPartials[clientId]
-	if !ok {
-		p = &partial{wordsCount: make(map[string]uint32), replicasEof: make(map[int]uint32)}
-		reducer.clientPartials[clientId] = p
-	}
-	p.replicasEof[replicaId] = expected
-
-	if len(p.replicasEof) < reducer.sumAmount {
-		slog.Debug("waiting for more replicas", "client", clientId, "replicas", len(p.replicasEof), "expected", reducer.sumAmount)
+// each sum replica sends its own EOF with the batches it sent to this partition
+func (reducer *Reducer) handleEndOfRecordMessage(clientId string, expected uint32) error {
+	if reducer.isFinished(clientId) {
+		slog.Warn("EOF for an already finished client", "client", clientId)
 		return nil
 	}
 
+	p := reducer.getPartial(clientId)
+	return reducer.closeIfDone(clientId, p, p.eof.EOF(expected))
+}
+
+// merge its own report -> if every sum EOF and every batch they announced arrived
+func (reducer *Reducer) closeIfDone(clientId string, p *partial, next stageeof.Client) error {
+	next, _, done := next.Merge(reducer.id, next.Report())
+	if !done {
+		slog.Debug("waiting for more data", "client", clientId, "report", next.Report(), "expected", reducer.sumAmount)
+		p.eof = next
+		return nil
+	}
+
+	if err := reducer.sendTop20(clientId, p); err != nil {
+		return err
+	}
+	slog.Info("client flushed", "client", clientId, "report", next.Report())
+	delete(reducer.clientPartials, clientId)
+	reducer.finishedClients[clientId] = struct{}{}
+	return nil
+}
+
+func (reducer *Reducer) sendTop20(clientId string, p *partial) error {
 	const topSize = 20
 	words := p.wordsCount
 	top := make([]model.Q4Result, 0, topSize+1)
@@ -115,11 +134,7 @@ func (reducer *Reducer) handleEndOfRecordMessage(clientId string, replicaId int,
 		return err
 	}
 
-	err = reducer.joinExchange.Send(*msg)
-	if err != nil {
-		return err
-	}
-	return nil
+	return reducer.joinExchange.Send(*msg)
 }
 
 func isSmaller(a model.Q4Result, bWord string, bCount uint32) bool {
@@ -130,21 +145,31 @@ func isSmaller(a model.Q4Result, bWord string, bCount uint32) bool {
 }
 
 func (reducer *Reducer) handleDataMessage(clientId string, wordPair []inner.WordCountPair) error {
-	reducer.addPartial(clientId, wordPair)
-	return nil
-}
-
-func (reducer *Reducer) addPartial(clientId string, wordPair []inner.WordCountPair) {
-	p, ok := reducer.clientPartials[clientId]
-	if !ok {
-		p = &partial{wordsCount: make(map[string]uint32), replicasEof: make(map[int]uint32)}
-		reducer.clientPartials[clientId] = p
+	if reducer.isFinished(clientId) {
+		slog.Warn("Data for an already finished client", "client", clientId)
+		return nil
 	}
 
+	p := reducer.getPartial(clientId)
 	for _, pair := range wordPair {
 		p.wordsCount[pair.Word] += pair.Count
 	}
-	p.received++
+	next, _ := p.eof.Received()
+	return reducer.closeIfDone(clientId, p, next)
+}
+
+func (reducer *Reducer) isFinished(clientId string) bool {
+	_, ok := reducer.finishedClients[clientId]
+	return ok
+}
+
+func (reducer *Reducer) getPartial(clientId string) *partial {
+	p, ok := reducer.clientPartials[clientId]
+	if !ok {
+		p = &partial{wordsCount: make(map[string]uint32), eof: stageeof.New(reducer.sumAmount)}
+		reducer.clientPartials[clientId] = p
+	}
+	return p
 }
 
 func (reducer *Reducer) closeAll() {
