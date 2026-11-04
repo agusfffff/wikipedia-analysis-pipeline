@@ -4,14 +4,16 @@ import (
 	"bytes"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
-	"tp-wikimedia/common/stageeof"
+
 	"tp-wikimedia/common/messageprotocol/external"
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/model"
 	"tp-wikimedia/common/shutdown"
+	"tp-wikimedia/common/stagesync"
 )
 
 const ControlEOFKey = "eof"
@@ -35,6 +37,7 @@ type AvgFilter struct {
 	resultsExchange  middleware.Middleware
 	queueFactory     QueueFactory
 	mu               sync.Mutex
+	tracker          *stagesync.Tracker
 	clients          map[string]*client
 	clientsWg        sync.WaitGroup
 }
@@ -45,7 +48,6 @@ type client struct {
 	average    float64
 	hasAvg     bool
 	finished   bool
-	eof        stageeof.Client
 }
 
 type QueueFactory func(clientId string) (middleware.Middleware, error)
@@ -58,6 +60,7 @@ func NewFilter(config FilterConfig, queueFactory QueueFactory, promedioExchange 
 		controlExchange:  controlExchange,
 		resultsExchange:  resultsExchange,
 		queueFactory:     queueFactory,
+		tracker:          stagesync.New(config.Id, config.CountWordsAmount),
 		clients:          make(map[string]*client),
 	}
 }
@@ -116,9 +119,16 @@ func (avgfilter *AvgFilter) handleMessage(msg middleware.Message, ack func(), na
 	slog.Debug("batch received", "client", clientId, "origin", origin, "eof", isEOF, "articles", len(items))
 
 	if isEOF {
-		err = avgfilter.handleEndOfRecordMessage(clientId, expected)
+		slog.Info("EOF received", "client", clientId, "expected", expected, "origin", origin)
+		// each CountWords replica sends its own EOF, so origin deduplicates redeliveries
+		res := avgfilter.tracker.RecordUpstreamEOF(clientId, strconv.Itoa(origin), expected)
+		err = avgfilter.act(clientId, res)
 	} else {
 		err = avgfilter.handleDataMessage(clientId, items)
+		if err == nil {
+			res := avgfilter.tracker.RecordData(clientId)
+			err = avgfilter.act(clientId, res)
+		}
 	}
 	if err != nil {
 		slog.Error("While handling count words batch", "client", clientId, "err", err)
@@ -138,8 +148,8 @@ func (avgfilter *AvgFilter) handleControlMessage(msg middleware.Message, ack fun
 	}
 	slog.Debug("report received", "client", clientId, "origin", replicaId, "received", received, "eofs", eofs, "expected", expected)
 
-	err = avgfilter.handleReport(clientId, replicaId, stageeof.Report{Received: received, EOFs: eofs, Expected: expected})
-	if err != nil {
+	res := avgfilter.tracker.HandleReport(clientId, stagesync.Report{ReplicaID: replicaId, Received: received, Eofs: eofs, Expected: expected})
+	if err := avgfilter.act(clientId, res); err != nil {
 		slog.Error("While handling control message", "client", clientId, "err", err)
 		nack()
 		return
@@ -147,49 +157,16 @@ func (avgfilter *AvgFilter) handleControlMessage(msg middleware.Message, ack fun
 	ack()
 }
 
-// marks the client as closed and reports the count to all of them
-// the report tells the other replicas that the client was closed.
-func (avgfilter *AvgFilter) handleEndOfRecordMessage(clientId string, expected uint32) error {
-	slog.Info("EOF received", "client", clientId, "expected", expected)
-
-	c := avgfilter.getClient(clientId)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.finished {
-		slog.Warn("EOF for an already finished client", "client", clientId)
-		return nil
-	}
-
-	next := c.eof.EOF(expected)
-	if err := avgfilter.sendReport(clientId, next.Report()); err != nil {
-		return fmt.Errorf("while sending report: %w", err)
-	}
-	c.eof = next
-	return nil
-}
-
-// When all the CountWords EOFs are consumed and
-// received == expected, every batch of the client was processed by some replica.
-// the queue of the client is only consumed once its average arrived, so at that point
-// every batch was already filtered and the client is finished
-func (avgfilter *AvgFilter) handleReport(clientId string, replicaId int, report stageeof.Report) error {
-	c := avgfilter.getClient(clientId)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.finished {
-		return nil
-	}
-
-	next, publish, done := c.eof.Merge(replicaId, report)
-	if publish {
-		if err := avgfilter.sendReport(clientId, next.Report()); err != nil {
-			return err
+// act publishes the report broadcast and, when the tracker closed the client,
+// finishes it: replica 1 announces the end of Query5 and the client's
+// queue 2021 is stopped and deleted.
+func (avgfilter *AvgFilter) act(clientId string, res stagesync.Result) error {
+	if res.Broadcast != nil {
+		if err := avgfilter.sendReport(clientId, res.Broadcast); err != nil {
+			return fmt.Errorf("while sending report: %w", err)
 		}
 	}
-	c.eof = next
-	if !done {
+	if !res.Closed {
 		return nil
 	}
 
@@ -201,20 +178,20 @@ func (avgfilter *AvgFilter) handleReport(clientId string, replicaId int, report 
 
 		gatewayId, _, _ := strings.Cut(clientId, ":")
 
-		err = avgfilter.resultsExchange.SendWithKey(*msg, gatewayId)
-		if err != nil {
+		if err := avgfilter.resultsExchange.SendWithKey(*msg, gatewayId); err != nil {
 			return err
 		}
 	}
-	slog.Info("client finished", "client", clientId, "report", c.eof.Report())
-	c.finish(clientId)
+	slog.Info("client finished", "client", clientId)
+	avgfilter.getClient(clientId).finish(clientId)
+	avgfilter.tracker.Finish(clientId)
 
 	return nil
 }
 
 // publishes the count to every replica (including this one)
-func (avgfilter *AvgFilter) sendReport(clientId string, r stageeof.Report) error {
-	message, err := inner.SerializeStageEOF(clientId, avgfilter.id, r.Received, r.EOFs, r.Expected)
+func (avgfilter *AvgFilter) sendReport(clientId string, r *stagesync.Report) error {
+	message, err := inner.SerializeStageEOF(clientId, avgfilter.id, r.Received, r.Eofs, r.Expected)
 	if err != nil {
 		return err
 	}
@@ -251,27 +228,17 @@ func (avgfilter *AvgFilter) handleDataMessage(clientId string, items []inner.Cou
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if c.finished {
+	if avgfilter.tracker.IsFinished(clientId) {
 		slog.Warn("Data for an already finished client", "client", clientId)
 		return nil
 	}
 
-	if _, err := avgfilter.filterMessage(c.average, clientId, items); err != nil {
-		return err
-	}
-	next, publish := c.eof.Received()
-	if publish {
-		if err := avgfilter.sendReport(clientId, next.Report()); err != nil {
-			return err
-		}
-	}
-	c.eof = next
-	return nil
+	_, err := avgfilter.filterMessage(c.average, clientId, items)
+	return err
 }
 
 func (c *client) finish(clientId string) {
 	c.finished = true
-	c.eof = stageeof.Client{}
 	if c.inputqueue != nil {
 		if err := c.inputqueue.StopConsuming(); err != nil {
 			slog.Error("While stopping queue 2021", "client", clientId, "err", err)
@@ -355,7 +322,7 @@ func (avgfilter *AvgFilter) getClient(clientId string) *client {
 	defer avgfilter.mu.Unlock()
 	c, ok := avgfilter.clients[clientId]
 	if !ok {
-		c = &client{eof: stageeof.New(avgfilter.countWordsAmount)}
+		c = &client{}
 		avgfilter.clients[clientId] = c
 	}
 	return c

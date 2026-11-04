@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"time"
 
 	"tp-wikimedia/common/messageprotocol/external"
 )
@@ -46,12 +47,21 @@ func (c *Client) SendDataset(ctx context.Context) error {
 	}
 	log.Printf("[Client] Discovered Gateway %s:%d (Assigned ID: %s)", gwInfo.Host, gwInfo.Port, gwInfo.ClientID)
 
-	// 2. Connect to Gateway
-	gwAddr := fmt.Sprintf("%s:%d", gwInfo.Host, gwInfo.Port)
-	var dialer net.Dialer
-	conn, err := dialer.DialContext(ctx, "tcp", gwAddr)
-	if err != nil {
-		return fmt.Errorf("failed to connect to gateway at %s: %w", gwAddr, err)
+	// 2. Connect to one of the gateways, retrying while they boot
+	var conn net.Conn
+	for attempt := 1; ; attempt++ {
+		conn, err = dialAnyGateway(ctx, gatewayAddrs(gwInfo))
+		if err == nil {
+			break
+		}
+		if attempt >= 30 {
+			return fmt.Errorf("failed to connect to any gateway (%v): %w", gwInfo.Host, err)
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("failed to connect to any gateway: %w", ctx.Err())
+		case <-time.After(2 * time.Second):
+		}
 	}
 	defer conn.Close()
 

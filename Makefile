@@ -1,7 +1,6 @@
-SHELL := /bin/bash
 SCENARIO ?= 1
 
-.PHONY: all up down logs build switch clean ps
+.PHONY: all up down logs build switch gen clean ps
 
 all: build
 
@@ -16,6 +15,9 @@ logs:
 
 build:
 	docker compose build
+
+gen:
+	python3 scripts/gen_scenario.py
 
 switch:
 	@if [ -f "scenarios/$(SCENARIO).yaml" ]; then \

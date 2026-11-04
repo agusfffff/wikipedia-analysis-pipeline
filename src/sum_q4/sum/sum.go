@@ -4,11 +4,12 @@ import (
 	"fmt"
 	"hash/fnv"
 	"log/slog"
+	"strconv"
 	"sync"
 	"tp-wikimedia/common/messageprotocol/inner"
-	"tp-wikimedia/common/stageeof"
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/shutdown"
+	"tp-wikimedia/common/stagesync"
 )
 
 // ControlEOFKey is the key every replica binds its control queue to, so each report reaches all of them
@@ -30,12 +31,11 @@ type SumConfig struct {
 type partial struct {
 	// batches sent to each top20 partition, counted on every successful send
 	sentPartition map[int]uint32
-	eof           stageeof.Client
 }
 
 type Sum struct {
 	id              int
-	tokenizerAmount int
+	tracker         *stagesync.Tracker
 	inputExchange   middleware.Middleware
 	controlExchange middleware.Middleware
 	top20Exchange   middleware.Middleware
@@ -43,20 +43,18 @@ type Sum struct {
 	top20Prefix     string
 	mu              sync.Mutex
 	clientPartials  map[string]*partial
-	finishedClients map[string]struct{}
 }
 
 func NewSum(config SumConfig, inputExchange, controlExchange, top20Exchange middleware.Middleware) *Sum {
 	return &Sum{
 		id:              config.Id,
-		tokenizerAmount: config.TokenizerAmount,
+		tracker:         stagesync.New(config.Id, config.TokenizerAmount),
 		inputExchange:   inputExchange,
 		controlExchange: controlExchange,
 		top20Exchange:   top20Exchange,
 		top20Amount:     config.Top20Amount,
 		top20Prefix:     config.Top20Prefix,
 		clientPartials:  make(map[string]*partial),
-		finishedClients: make(map[string]struct{}),
 	}
 }
 
@@ -89,21 +87,23 @@ func (sum *Sum) Run() error {
 }
 
 func (sum *Sum) handleMessage(msg middleware.Message, ack func(), nack func()) {
-	clientId, items, isEOF, expected, err := inner.DeserializeWordsBatch(&msg)
+	clientId, origin, items, isEOF, expected, err := inner.DeserializeWordsBatch(&msg)
 	if err != nil {
 		slog.Error("While deserializing words batch", "client", clientId, "err", err)
 		ack()
 		return
 	}
-	slog.Debug("batch received", "client", clientId, "eof", isEOF, "articles", len(items))
+	slog.Debug("batch received", "client", clientId, "origin", origin, "eof", isEOF, "articles", len(items))
 
 	if isEOF {
-		err = sum.handleEndOfRecordMessage(clientId, expected)
+		slog.Info("EOF received", "client", clientId, "expected", expected, "origin", origin)
+		// each tokenizer replica sends its own EOF, so origin deduplicates redeliveries
+		err = sum.act(clientId, sum.tracker.RecordUpstreamEOF(clientId, strconv.Itoa(origin), expected))
 	} else {
 		err = sum.handleDataMessage(clientId, items)
 	}
 	if err != nil {
-		slog.Error("While handling count words batch", "client", clientId, "err", err)
+		slog.Error("While handling words batch", "client", clientId, "err", err)
 		nack()
 		return
 	}
@@ -120,9 +120,8 @@ func (sum *Sum) handleControlMessage(msg middleware.Message, ack func(), nack fu
 	}
 	slog.Debug("report received", "client", clientId, "origin", replicaId, "received", received, "eofs", eofs, "expected", expected)
 
-	report := stageeof.Report{Received: received, EOFs: eofs, Expected: expected}
-	err = sum.handleReport(clientId, replicaId, report)
-	if err != nil {
+	res := sum.tracker.HandleReport(clientId, stagesync.Report{ReplicaID: replicaId, Received: received, Eofs: eofs, Expected: expected})
+	if err := sum.act(clientId, res); err != nil {
 		slog.Error("While handling control message", "client", clientId, "err", err)
 		nack()
 		return
@@ -130,62 +129,34 @@ func (sum *Sum) handleControlMessage(msg middleware.Message, ack func(), nack fu
 	ack()
 }
 
-// marks the client as closed and reports the count to every replica
-func (sum *Sum) handleEndOfRecordMessage(clientId string, expected uint32) error {
-	slog.Info("EOF received", "client", clientId, "expected", expected)
-
-	sum.mu.Lock()
-	defer sum.mu.Unlock()
-
-	if sum.isFinished(clientId) {
-		slog.Warn("EOF for an already finished client", "client", clientId)
-		return nil
-	}
-
-	p := sum.getPartial(clientId)
-	next := p.eof.EOF(expected)
-	if err := sum.sendReport(clientId, next.Report()); err != nil {
-		return fmt.Errorf("while sending report: %w", err)
-	}
-	p.eof = next
-	return nil
-}
-
-// When every batch of the client was processed: this replica sends its own EOF
-// to every top20 partition and sets client as finished
-func (sum *Sum) handleReport(clientId string, replicaId int, report stageeof.Report) error {
-	sum.mu.Lock()
-	defer sum.mu.Unlock()
-
-	if sum.isFinished(clientId) {
-		return nil
-	}
-
-	p := sum.getPartial(clientId)
-	next, publish, done := p.eof.Merge(replicaId, report)
-	if publish {
-		if err := sum.sendReport(clientId, next.Report()); err != nil {
-			return err
+// act publishes the report broadcast and, when the tracker closed the client,
+// this replica's EOF to every top20 partition.
+func (sum *Sum) act(clientId string, res stagesync.Result) error {
+	if res.Broadcast != nil {
+		if err := sum.sendReport(clientId, res.Broadcast); err != nil {
+			return fmt.Errorf("while sending report: %w", err)
 		}
 	}
-	p.eof = next
-	if !done {
+	if !res.Closed {
 		return nil
 	}
 
-	slog.Info("client flushed", "client", clientId, "report", p.eof.Report(), "sent", p.sentPartition)
+	sum.mu.Lock()
+	defer sum.mu.Unlock()
+
+	p := sum.getPartial(clientId)
+	slog.Info("client flushed", "client", clientId, "sent", p.sentPartition)
 	if err := sum.sendEOFs(clientId, p); err != nil {
 		return err
 	}
-
 	delete(sum.clientPartials, clientId)
-	sum.finishedClients[clientId] = struct{}{}
+	sum.tracker.Finish(clientId)
 	return nil
 }
 
 // publishes the count to every replica (including this one)
-func (sum *Sum) sendReport(clientId string, r stageeof.Report) error {
-	message, err := inner.SerializeStageEOF(clientId, sum.id, r.Received, r.EOFs, r.Expected)
+func (sum *Sum) sendReport(clientId string, r *stagesync.Report) error {
+	message, err := inner.SerializeStageEOF(clientId, r.ReplicaID, r.Received, r.Eofs, r.Expected)
 	if err != nil {
 		return err
 	}
@@ -211,10 +182,18 @@ func (sum *Sum) sendEOFs(clientId string, p *partial) error {
 }
 
 func (sum *Sum) handleDataMessage(clientId string, items []inner.TokenizedArticle) error {
+	if err := sum.sendCounts(clientId, items); err != nil {
+		return err
+	}
+	return sum.act(clientId, sum.tracker.RecordData(clientId))
+}
+
+// counts the words of the batch and sends them to their top20 partitions
+func (sum *Sum) sendCounts(clientId string, items []inner.TokenizedArticle) error {
 	sum.mu.Lock()
 	defer sum.mu.Unlock()
 
-	if sum.isFinished(clientId) {
+	if sum.tracker.IsFinished(clientId) {
 		slog.Warn("Data for an already finished client", "client", clientId)
 		return nil
 	}
@@ -246,14 +225,6 @@ func (sum *Sum) handleDataMessage(clientId string, items []inner.TokenizedArticl
 		}
 		p.sentPartition[partition]++
 	}
-
-	next, publish := p.eof.Received()
-	if publish {
-		if err := sum.sendReport(clientId, next.Report()); err != nil {
-			return err
-		}
-	}
-	p.eof = next
 	return nil
 }
 
@@ -268,16 +239,10 @@ func (sum *Sum) partitionKey(p int) string {
 }
 
 // must be called with mu held
-func (sum *Sum) isFinished(clientId string) bool {
-	_, ok := sum.finishedClients[clientId]
-	return ok
-}
-
-// must be called with mu held
 func (sum *Sum) getPartial(clientId string) *partial {
 	p, ok := sum.clientPartials[clientId]
 	if !ok {
-		p = &partial{sentPartition: make(map[int]uint32), eof: stageeof.New(sum.tokenizerAmount)}
+		p = &partial{sentPartition: make(map[int]uint32)}
 		sum.clientPartials[clientId] = p
 	}
 

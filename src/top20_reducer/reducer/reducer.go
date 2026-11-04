@@ -5,11 +5,12 @@ import (
 	"hash/fnv"
 	"log/slog"
 	"slices"
+	"strconv"
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/model"
 	"tp-wikimedia/common/shutdown"
-	"tp-wikimedia/common/stageeof"
+	"tp-wikimedia/common/stagesync"
 )
 
 type ReducerConfig struct {
@@ -24,30 +25,27 @@ type ReducerConfig struct {
 
 type partial struct {
 	wordsCount map[string]uint32
-	eof        stageeof.Client
 }
 
 type Reducer struct {
 	id              int
+	tracker         *stagesync.Tracker
 	inputExchange   middleware.Middleware
 	joinExchange    middleware.Middleware
 	joinPrefix      string
 	joinAmount      int
-	sumAmount       int
 	clientPartials  map[string]*partial
-	finishedClients map[string]struct{}
 }
 
 func NewReducer(config ReducerConfig, inputExchange, joinExchange middleware.Middleware) *Reducer {
 	return &Reducer{
 		id:              config.Id,
+		tracker:         stagesync.New(config.Id, config.SumAmount),
 		inputExchange:   inputExchange,
 		joinExchange:    joinExchange,
 		joinPrefix:      config.JoinPrefix,
 		joinAmount:      config.JoinAmount,
-		sumAmount:       config.SumAmount,
 		clientPartials:  make(map[string]*partial),
-		finishedClients: make(map[string]struct{}),
 	}
 }
 
@@ -69,7 +67,8 @@ func (reducer *Reducer) handleMessage(msg middleware.Message, ack func(), nack f
 	slog.Debug("batch received", "client", clientId, "origin", replicaId, "wordPair", wordPair)
 
 	if isEOF {
-		err = reducer.handleEndOfRecordMessage(clientId, expected)
+		// each sum replica sends its own EOF, so its id deduplicates redeliveries
+		err = reducer.closeIfDone(clientId, reducer.tracker.RecordUpstreamEOF(clientId, strconv.Itoa(replicaId), expected))
 	} else {
 		err = reducer.handleDataMessage(clientId, wordPair)
 	}
@@ -81,32 +80,24 @@ func (reducer *Reducer) handleMessage(msg middleware.Message, ack func(), nack f
 	ack()
 }
 
-// each sum replica sends its own EOF with the batches it sent to this partition
-func (reducer *Reducer) handleEndOfRecordMessage(clientId string, expected uint32) error {
-	if reducer.isFinished(clientId) {
-		slog.Warn("EOF for an already finished client", "client", clientId)
+// this partition has a single reducer, so its own report is the only one:
+// merging it tells if every sum EOF and every batch they announced arrived
+func (reducer *Reducer) closeIfDone(clientId string, res stagesync.Result) error {
+	if res.Broadcast == nil {
+		return nil
+	}
+	own := *res.Broadcast
+	if !reducer.tracker.HandleReport(clientId, own).Closed {
+		slog.Debug("waiting for more data", "client", clientId, "report", own)
 		return nil
 	}
 
-	p := reducer.getPartial(clientId)
-	return reducer.closeIfDone(clientId, p, p.eof.EOF(expected))
-}
-
-// merge its own report -> if every sum EOF and every batch they announced arrived
-func (reducer *Reducer) closeIfDone(clientId string, p *partial, next stageeof.Client) error {
-	next, _, done := next.Merge(reducer.id, next.Report())
-	if !done {
-		slog.Debug("waiting for more data", "client", clientId, "report", next.Report(), "expected", reducer.sumAmount)
-		p.eof = next
-		return nil
-	}
-
-	if err := reducer.sendTop20(clientId, p); err != nil {
+	if err := reducer.sendTop20(clientId, reducer.getPartial(clientId)); err != nil {
 		return err
 	}
-	slog.Info("client flushed", "client", clientId, "report", next.Report())
+	slog.Info("client flushed", "client", clientId)
 	delete(reducer.clientPartials, clientId)
-	reducer.finishedClients[clientId] = struct{}{}
+	reducer.tracker.Finish(clientId)
 	return nil
 }
 
@@ -154,7 +145,7 @@ func isSmaller(a model.Q4Result, bWord string, bCount uint32) bool {
 }
 
 func (reducer *Reducer) handleDataMessage(clientId string, wordPair []inner.WordCountPair) error {
-	if reducer.isFinished(clientId) {
+	if reducer.tracker.IsFinished(clientId) {
 		slog.Warn("Data for an already finished client", "client", clientId)
 		return nil
 	}
@@ -163,19 +154,13 @@ func (reducer *Reducer) handleDataMessage(clientId string, wordPair []inner.Word
 	for _, pair := range wordPair {
 		p.wordsCount[pair.Word] += pair.Count
 	}
-	next, _ := p.eof.Received()
-	return reducer.closeIfDone(clientId, p, next)
-}
-
-func (reducer *Reducer) isFinished(clientId string) bool {
-	_, ok := reducer.finishedClients[clientId]
-	return ok
+	return reducer.closeIfDone(clientId, reducer.tracker.RecordData(clientId))
 }
 
 func (reducer *Reducer) getPartial(clientId string) *partial {
 	p, ok := reducer.clientPartials[clientId]
 	if !ok {
-		p = &partial{wordsCount: make(map[string]uint32), eof: stageeof.New(reducer.sumAmount)}
+		p = &partial{wordsCount: make(map[string]uint32)}
 		reducer.clientPartials[clientId] = p
 	}
 	return p

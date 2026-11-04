@@ -13,7 +13,7 @@ type JoinConfig struct {
 	MomPort          int
 	JoinPrefix       string
 	PromedioExchange string
-	SumAmount        int
+	SumQuantity      int
 }
 
 type partial struct {
@@ -25,7 +25,7 @@ type partial struct {
 type Join struct {
 	inputExchange   middleware.Middleware
 	filtersExchange middleware.Middleware
-	sumAmount       int
+	sumQuantity     int
 	clientPartials  map[string]*partial
 }
 
@@ -33,7 +33,7 @@ func NewJoin(config JoinConfig, inputExchange, filtersExchange middleware.Middle
 	return &Join{
 		inputExchange:   inputExchange,
 		filtersExchange: filtersExchange,
-		sumAmount:       config.SumAmount,
+		sumQuantity:     config.SumQuantity,
 		clientPartials:  make(map[string]*partial),
 	}
 }
@@ -88,7 +88,7 @@ func (join *Join) addPartial(clientId string, replicaId int, sum int64, n int64)
 
 // true when every sum replica sent its partial -> each one sends one per client
 func (join *Join) partialsComplete(clientId string) bool {
-	return len(join.clientPartials[clientId].replicas) == join.sumAmount
+	return len(join.clientPartials[clientId].replicas) == join.sumQuantity
 }
 
 // a client without articles up to 2020 has average 0

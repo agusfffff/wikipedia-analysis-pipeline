@@ -30,16 +30,16 @@ func countWordsEOF(t *testing.T, clientId string, expected uint32) middleware.Me
 	return *msg
 }
 
-func createSum(t *testing.T, id int, joinAmount int, countWordsAmount int, join *middlewaretest.FakeMiddleware) (*Sum, *middlewaretest.FakeMiddleware, *middlewaretest.FakeMiddleware) {
+func createSum(t *testing.T, id int, joinQuantity int, countWordsQuantity int, join *middlewaretest.FakeMiddleware) (*Sum, *middlewaretest.FakeMiddleware, *middlewaretest.FakeMiddleware) {
 	t.Helper()
 	input := middlewaretest.New()
 	control := middlewaretest.New()
 	sum := NewSum(SumConfig{
-		Id:               id,
-		SumPrefix:        "sum",
-		JoinAmount:       joinAmount,
-		JoinPrefix:       "agg",
-		CountWordsAmount: countWordsAmount,
+		Id:                 id,
+		SumPrefix:          "sum",
+		JoinQuantity:       joinQuantity,
+		JoinPrefix:         "agg",
+		CountWordsQuantity: countWordsQuantity,
 	}, input, control, join)
 	return sum, input, control
 }
