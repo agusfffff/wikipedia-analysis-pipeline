@@ -9,9 +9,8 @@ import (
 	"tp-wikimedia/tokenizer/tokenize"
 )
 
-// AbstractBindingKeys are the topic patterns that feed the tokenizer: articles
-// with abstract, in the languages whose stopwords the tokenize package filters.
-var AbstractBindingKeys = []string{"*.en.true.*", "*.fr.true.*"}
+// Tokenizer consumes the parser's abstracts queue (articles with abstract in
+// en/fr, already filtered by the parser) and tokenizes them into word items.
 
 type Tokenizer struct {
 	id          int

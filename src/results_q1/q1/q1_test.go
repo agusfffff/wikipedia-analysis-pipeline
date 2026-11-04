@@ -85,12 +85,6 @@ func decodeQ1Payload(t *testing.T, payload string) *model.Q1Result {
 	return got
 }
 
-func TestBindingKeysFilterEnglishPre2021AndEOF(t *testing.T) {
-	if len(BindingKeys) != 2 || BindingKeys[0] != "true.en.*.*" || BindingKeys[1] != "eof" {
-		t.Errorf("BindingKeys = %v, want [true.en.*.* eof]", BindingKeys)
-	}
-}
-
 func TestFlushesAccumulatedResultsOnEOF(t *testing.T) {
 	input := middlewaretest.New()
 	output := middlewaretest.New()

@@ -165,14 +165,15 @@ def build_services(cfg):
     for i in range(1, cfg["PARSER_QUANTITY"] + 1):
         services[f"parser_{i}"] = node("parser", RABBIT_ENV + [
             "ARTICLES_QUEUE=Articles",
-            "PARSED_ARTICLES_EXCHANGE=parsed_articles",
+            "Q1_QUEUE=q1_results",
+            "Q2_QUEUE=Bio",
+            "Q3_QUEUE=Abstract",
             "CONTROL_EXCHANGE=parser_control",
             f"REPLICA_ID={i}",
         ])
 
     for i in range(1, cfg["RESULTS_Q1_QUANTITY"] + 1):
         services[f"results_q1_{i}"] = node("results_q1", RABBIT_ENV + [
-            "PARSED_ARTICLES_EXCHANGE=parsed_articles",
             "Q1_QUEUE=q1_results",
             "RESULTS_EXCHANGE=results",
             "CONTROL_EXCHANGE=q1_control",
@@ -182,7 +183,6 @@ def build_services(cfg):
 
     for i in range(1, cfg["TOKENIZER_QUANTITY"] + 1):
         services[f"tokenizer_{i}"] = node("tokenizer", RABBIT_ENV + [
-            "PARSED_ARTICLES_EXCHANGE=parsed_articles",
             "ABSTRACT_QUEUE=Abstract",
             "WORDS_EXCHANGE=Words",
             f"REPLICA_ID={i}",

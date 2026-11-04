@@ -16,12 +16,6 @@ import (
 	"tp-wikimedia/common/stagesync"
 )
 
-// BindingKeys are the topic patterns that feed the Q1 results node: articles
-// modified before 2021 in English (the broker filters via the parser's
-// routing key <pre2021>.<lang>.<hasAbstract>.<hasBio>) plus every client's
-// closure report.
-var BindingKeys = []string{"true.en.*.*", "eof"}
-
 // ControlEOFKey is the key every replica binds its control queue to, so each
 // report reaches all of them.
 const ControlEOFKey = "eof"
@@ -29,7 +23,8 @@ const ControlEOFKey = "eof"
 // ResultsQ1 accumulates the English pre-2021 articles of each client and
 // flushes them as Query1 results once the parser stage closed the client:
 // every parser replica published its ParsedEOF and all announced Q1 batches
-// were consumed.
+// were consumed. The parser feeds this node directly through the Q1 queue,
+// which only carries pre-2021 English articles.
 type ResultsQ1 struct {
 	input   middleware.Middleware
 	output  middleware.Middleware
@@ -54,13 +49,11 @@ func (r *ResultsQ1) Run() error {
 	shutdown.StopConsumingOnSignal(r.control)
 
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		if err := r.control.StartConsuming(r.handleControlMessage); err != nil {
 			slog.Error("while consuming control exchange", "err", err)
 		}
-	}()
+	})
 
 	err := r.input.StartConsuming(r.handleMessage)
 
@@ -112,7 +105,7 @@ func (r *ResultsQ1) process(msg middleware.Message) error {
 		return r.act(clientID, res)
 
 	default:
-		if msg.Body[0] == inner.MsgStageEOF:
+		if msg.Body[0] == inner.MsgStageEOF {
 			return r.handleReportMessage(msg)
 		}
 		slog.Warn("unknown message type, dropping", "type", msg.Body[0])
@@ -212,8 +205,8 @@ func (r *ResultsQ1) flush(clientID string) error {
 // client: the prefix of the client ID up to the first ":". Clients without a
 // prefix (e.g. in unit tests) route by their whole ID.
 func gatewayKey(clientID string) string {
-	if i := strings.Index(clientID, ":"); i >= 0 {
-		return clientID[:i]
+	if before, _, ok := strings.Cut(clientID, ":"); ok {
+		return before
 	}
 	return clientID
 }

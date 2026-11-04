@@ -13,12 +13,11 @@ import (
 )
 
 type config struct {
-	replicaID              int
-	momHost                string
-	momPort                int
-	parsedArticlesExchange string
-	abstractQueue          string
-	wordsExchange          string
+	replicaID     int
+	momHost       string
+	momPort       int
+	abstractQueue string
+	wordsExchange string
 }
 
 func loadConfig() (config, error) {
@@ -37,11 +36,6 @@ func loadConfig() (config, error) {
 		return config{}, errors.New("RABBIT_HOST environment variable is required")
 	}
 
-	parsedArticlesExchange := os.Getenv("PARSED_ARTICLES_EXCHANGE")
-	if parsedArticlesExchange == "" {
-		return config{}, errors.New("PARSED_ARTICLES_EXCHANGE environment variable is required")
-	}
-
 	abstractQueue := os.Getenv("ABSTRACT_QUEUE")
 	if abstractQueue == "" {
 		return config{}, errors.New("ABSTRACT_QUEUE environment variable is required")
@@ -53,12 +47,11 @@ func loadConfig() (config, error) {
 	}
 
 	return config{
-		replicaID:              id,
-		momHost:                momHost,
-		momPort:                momPort,
-		parsedArticlesExchange: parsedArticlesExchange,
-		abstractQueue:          abstractQueue,
-		wordsExchange:          wordsExchange,
+		replicaID:     id,
+		momHost:       momHost,
+		momPort:       momPort,
+		abstractQueue: abstractQueue,
+		wordsExchange: wordsExchange,
 	}, nil
 }
 
@@ -74,7 +67,7 @@ func main() {
 
 	connSettings := middleware.ConnSettings{Hostname: cfg.momHost, Port: cfg.momPort}
 
-	input, err := middleware.CreateTopicConsumerMiddleware(cfg.parsedArticlesExchange, cfg.abstractQueue, tokenizer.AbstractBindingKeys, connSettings)
+	input, err := middleware.CreateQueueMiddleware(cfg.abstractQueue, connSettings)
 	if err != nil {
 		logFatal("while creating input middleware", err)
 	}
@@ -86,7 +79,7 @@ func main() {
 
 	shutdown.StopConsumingOnSignal(input)
 
-	slog.Info("tokenizer started", "input_exchange", cfg.parsedArticlesExchange, "queue", cfg.abstractQueue, "output_exchange", cfg.wordsExchange)
+	slog.Info("tokenizer started", "queue", cfg.abstractQueue, "output_exchange", cfg.wordsExchange)
 	if err := tokenizer.New(cfg.replicaID, input, output).Run(); err != nil {
 		slog.Error("tokenizer stopped with error", "err", err)
 	}

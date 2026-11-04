@@ -12,12 +12,14 @@ import (
 )
 
 type Config struct {
-	Id                     int
-	MomHost                string
-	MomPort                int
-	InputQueue             string
-	ParsedArticlesExchange string
-	ControlExchange        string
+	Id              int
+	MomHost         string
+	MomPort         int
+	InputQueue      string
+	Q1Queue         string
+	Q2Queue         string
+	Q3Queue         string
+	ControlExchange string
 }
 
 func loadConfig() (Config, error) {
@@ -41,9 +43,19 @@ func loadConfig() (Config, error) {
 		return Config{}, errors.New("ARTICLES_QUEUE environment variable is required")
 	}
 
-	parsedArticlesExchange := os.Getenv("PARSED_ARTICLES_EXCHANGE")
-	if parsedArticlesExchange == "" {
-		return Config{}, errors.New("PARSED_ARTICLES_EXCHANGE environment variable is required")
+	q1Queue := os.Getenv("Q1_QUEUE")
+	if q1Queue == "" {
+		return Config{}, errors.New("Q1_QUEUE environment variable is required")
+	}
+
+	q2Queue := os.Getenv("Q2_QUEUE")
+	if q2Queue == "" {
+		return Config{}, errors.New("Q2_QUEUE environment variable is required")
+	}
+
+	q3Queue := os.Getenv("Q3_QUEUE")
+	if q3Queue == "" {
+		return Config{}, errors.New("Q3_QUEUE environment variable is required")
 	}
 
 	controlExchange := os.Getenv("CONTROL_EXCHANGE")
@@ -52,37 +64,51 @@ func loadConfig() (Config, error) {
 	}
 
 	return Config{
-		Id:                     id,
-		MomHost:                momHost,
-		MomPort:                momPort,
-		InputQueue:             inputQueue,
-		ParsedArticlesExchange: parsedArticlesExchange,
-		ControlExchange:        controlExchange,
+		Id:              id,
+		MomHost:         momHost,
+		MomPort:         momPort,
+		InputQueue:      inputQueue,
+		Q1Queue:         q1Queue,
+		Q2Queue:         q2Queue,
+		Q3Queue:         q3Queue,
+		ControlExchange: controlExchange,
 	}, nil
 }
 
-func createMiddlewares(config Config) (middleware.Middleware, middleware.Middleware, middleware.Middleware, error) {
+func createMiddlewares(config Config) (middleware.Middleware, [parser.ClassCount]middleware.Middleware, middleware.Middleware, error) {
 	connSettings := middleware.ConnSettings{Hostname: config.MomHost, Port: config.MomPort}
 
 	inputQueue, err := middleware.CreateQueueMiddleware(config.InputQueue, connSettings)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, [parser.ClassCount]middleware.Middleware{}, nil, err
 	}
 
-	topicExchange, err := middleware.CreateTopicExchangeMiddleware(config.ParsedArticlesExchange, connSettings)
-	if err != nil {
-		inputQueue.Close()
-		return nil, nil, nil, err
+	var queues [parser.ClassCount]middleware.Middleware
+	queueNames := [parser.ClassCount]string{config.Q1Queue, config.Q2Queue, config.Q3Queue}
+	for i, name := range queueNames {
+		queue, err := middleware.CreateQueueMiddleware(name, connSettings)
+		if err != nil {
+			inputQueue.Close()
+			for _, q := range queues {
+				if q != nil {
+					q.Close()
+				}
+			}
+			return nil, [parser.ClassCount]middleware.Middleware{}, nil, err
+		}
+		queues[i] = queue
 	}
 
 	controlExchange, err := middleware.CreateFanoutExchangeMiddleware(config.ControlExchange, "", connSettings)
 	if err != nil {
 		inputQueue.Close()
-		topicExchange.Close()
-		return nil, nil, nil, err
+		for _, q := range queues {
+			q.Close()
+		}
+		return nil, [parser.ClassCount]middleware.Middleware{}, nil, err
 	}
 
-	return inputQueue, topicExchange, controlExchange, nil
+	return inputQueue, queues, controlExchange, nil
 }
 
 func run() int {
@@ -97,18 +123,20 @@ func run() int {
 		return 1
 	}
 
-	inputQueue, topicExchange, controlExchange, err := createMiddlewares(config)
+	inputQueue, queues, controlExchange, err := createMiddlewares(config)
 	if err != nil {
 		slog.Error("While creating middlewares", "err", err)
 		return 1
 	}
 	defer inputQueue.Close()
-	defer topicExchange.Close()
+	for _, q := range queues {
+		defer q.Close()
+	}
 	defer controlExchange.Close()
 
-	slog.Info("node started", "input", config.InputQueue, "exchange", config.ParsedArticlesExchange, "control", config.ControlExchange)
+	slog.Info("node started", "input", config.InputQueue, "q1_queue", config.Q1Queue, "q2_queue", config.Q2Queue, "q3_queue", config.Q3Queue, "control", config.ControlExchange)
 
-	if err := parser.NewParser(topicExchange, controlExchange, config.Id).Run(inputQueue); err != nil {
+	if err := parser.NewParser(queues, controlExchange, config.Id).Run(inputQueue); err != nil {
 		slog.Error("While running parser", "err", err)
 		return 1
 	}

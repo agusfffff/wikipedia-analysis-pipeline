@@ -12,14 +12,13 @@ import (
 )
 
 type config struct {
-	replicaID              int
-	momHost                string
-	momPort                int
-	parsedArticlesExchange string
-	inputQueue             string
-	resultsExchange        string
-	controlExchange        string
-	parserQuantity         int
+	replicaID       int
+	momHost         string
+	momPort         int
+	inputQueue      string
+	resultsExchange string
+	controlExchange string
+	parserQuantity  int
 }
 
 func loadConfig() (config, error) {
@@ -36,11 +35,6 @@ func loadConfig() (config, error) {
 	momHost := os.Getenv("RABBIT_HOST")
 	if momHost == "" {
 		return config{}, errors.New("RABBIT_HOST environment variable is required")
-	}
-
-	parsedArticlesExchange := os.Getenv("PARSED_ARTICLES_EXCHANGE")
-	if parsedArticlesExchange == "" {
-		return config{}, errors.New("PARSED_ARTICLES_EXCHANGE environment variable is required")
 	}
 
 	inputQueue := os.Getenv("Q1_QUEUE")
@@ -64,14 +58,13 @@ func loadConfig() (config, error) {
 	}
 
 	return config{
-		replicaID:              id,
-		momHost:                momHost,
-		momPort:                momPort,
-		parsedArticlesExchange: parsedArticlesExchange,
-		inputQueue:             inputQueue,
-		resultsExchange:        resultsExchange,
-		controlExchange:        controlExchange,
-		parserQuantity:         parserQuantity,
+		replicaID:       id,
+		momHost:         momHost,
+		momPort:         momPort,
+		inputQueue:      inputQueue,
+		resultsExchange: resultsExchange,
+		controlExchange: controlExchange,
+		parserQuantity:  parserQuantity,
 	}, nil
 }
 
@@ -87,7 +80,7 @@ func main() {
 
 	connSettings := middleware.ConnSettings{Hostname: cfg.momHost, Port: cfg.momPort}
 
-	input, err := middleware.CreateTopicConsumerMiddleware(cfg.parsedArticlesExchange, cfg.inputQueue, q1.BindingKeys, connSettings)
+	input, err := middleware.CreateQueueMiddleware(cfg.inputQueue, connSettings)
 	if err != nil {
 		logFatal("while creating input middleware", err)
 	}
@@ -104,7 +97,7 @@ func main() {
 	}
 	defer control.Close()
 
-	slog.Info("results_q1 started", "input_exchange", cfg.parsedArticlesExchange, "queue", cfg.inputQueue, "results_exchange", cfg.resultsExchange, "control", cfg.controlExchange)
+	slog.Info("results_q1 started", "queue", cfg.inputQueue, "results_exchange", cfg.resultsExchange, "control", cfg.controlExchange)
 	if err := q1.New(input, output, control, cfg.replicaID, cfg.parserQuantity).Run(); err != nil {
 		slog.Error("results_q1 stopped with error", "err", err)
 	}

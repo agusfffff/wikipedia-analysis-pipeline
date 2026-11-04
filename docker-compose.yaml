@@ -57,7 +57,9 @@ services:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
       - ARTICLES_QUEUE=Articles
-      - PARSED_ARTICLES_EXCHANGE=parsed_articles
+      - Q1_QUEUE=q1_results
+      - Q2_QUEUE=Bio
+      - Q3_QUEUE=Abstract
       - CONTROL_EXCHANGE=parser_control
       - REPLICA_ID=1
     depends_on:
@@ -73,7 +75,9 @@ services:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
       - ARTICLES_QUEUE=Articles
-      - PARSED_ARTICLES_EXCHANGE=parsed_articles
+      - Q1_QUEUE=q1_results
+      - Q2_QUEUE=Bio
+      - Q3_QUEUE=Abstract
       - CONTROL_EXCHANGE=parser_control
       - REPLICA_ID=2
     depends_on:
@@ -89,7 +93,9 @@ services:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
       - ARTICLES_QUEUE=Articles
-      - PARSED_ARTICLES_EXCHANGE=parsed_articles
+      - Q1_QUEUE=q1_results
+      - Q2_QUEUE=Bio
+      - Q3_QUEUE=Abstract
       - CONTROL_EXCHANGE=parser_control
       - REPLICA_ID=3
     depends_on:
@@ -105,7 +111,6 @@ services:
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
-      - PARSED_ARTICLES_EXCHANGE=parsed_articles
       - Q1_QUEUE=q1_results
       - RESULTS_EXCHANGE=results
       - REPLICA_ID=1
@@ -123,7 +128,6 @@ services:
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
-      - PARSED_ARTICLES_EXCHANGE=parsed_articles
       - Q1_QUEUE=q1_results
       - RESULTS_EXCHANGE=results
       - REPLICA_ID=2
@@ -142,7 +146,6 @@ services:
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
-      - PARSED_ARTICLES_EXCHANGE=parsed_articles
       - ABSTRACT_QUEUE=Abstract
       - WORDS_EXCHANGE=Words
       - REPLICA_ID=1
