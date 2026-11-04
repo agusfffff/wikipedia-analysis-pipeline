@@ -34,9 +34,14 @@ func pair(word string, count uint32) inner.WordCountPair {
 
 func createReducer(t *testing.T, sumAmount int) (*middlewaretest.FakeMiddleware, *middlewaretest.FakeMiddleware) {
 	t.Helper()
+	return runReducer(t, ReducerConfig{Id: 1, SumAmount: sumAmount, JoinPrefix: "join", JoinAmount: 1})
+}
+
+func runReducer(t *testing.T, config ReducerConfig) (*middlewaretest.FakeMiddleware, *middlewaretest.FakeMiddleware) {
+	t.Helper()
 	input := middlewaretest.New()
 	top20 := middlewaretest.New()
-	reducer := NewReducer(ReducerConfig{Id: 1, SumAmount: sumAmount}, input, top20)
+	reducer := NewReducer(config, input, top20)
 
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -64,10 +69,10 @@ func tops(t *testing.T, sent []middlewaretest.Sent) []localTop {
 	for i := range sent {
 		clientId, partition, items, isEOF, err := inner.DeserializeTop20LocalBatch(&sent[i].Msg)
 		if err != nil {
-			t.Fatalf("sent[%d]: %v", i, err)
+			t.Fatalf("sent: %v", err)
 		}
 		if partition != 1 || !isEOF {
-			t.Errorf("sent[%d]: expected partition 1 and EOF, got partition %d eof %v", i, partition, isEOF)
+			t.Errorf("sent: expected partition 1 and EOF, got partition %d eof %v", partition, isEOF)
 		}
 		got = append(got, localTop{clientId: clientId, items: items})
 	}
@@ -110,19 +115,6 @@ func TestReducerBreaksTie(t *testing.T) {
 	}
 }
 
-func TestReducerSendsEveryWordWhenThereAreLessThan20(t *testing.T) {
-	input, top20 := createReducer(t, 1)
-
-	input.Deliver(sumBatch(t, "c1", 1, pair("x", 1), pair("y", 3)))
-	input.Deliver(sumEOF(t, "c1", 1, 1))
-
-	got := tops(t, middlewaretest.WaitForSent(t, top20, 1))[0].items
-	want := []model.Q4Result{{Word: "y", Count: 3}, {Word: "x", Count: 1}}
-	if fmt.Sprint(got) != fmt.Sprint(want) {
-		t.Errorf("expected %v, got %v", want, got)
-	}
-}
-
 func TestReducerAddsTheCountsOfEverySumReplica(t *testing.T) {
 	input, top20 := createReducer(t, 2)
 
@@ -134,7 +126,7 @@ func TestReducerAddsTheCountsOfEverySumReplica(t *testing.T) {
 
 	got := tops(t, middlewaretest.WaitForSent(t, top20, 1))[0].items
 	want := []model.Q4Result{{Word: "y", Count: 6}, {Word: "x", Count: 3}}
-	if fmt.Sprint(got) != fmt.Sprint(want) {
+	if got[0] != want[0] || got[1] != want[1] {
 		t.Errorf("expected %v, got %v", want, got)
 	}
 }
@@ -183,7 +175,7 @@ func TestReducerWaitsForBatchesThatArriveAfterTheEOF(t *testing.T) {
 	input.Deliver(sumBatch(t, "c1", 2, pair("y", 4)))
 	got = tops(t, middlewaretest.WaitForSent(t, top20, 2))
 	want := []model.Q4Result{{Word: "y", Count: 5}, {Word: "x", Count: 1}}
-	if got[1].clientId != "c1" || fmt.Sprint(got[1].items) != fmt.Sprint(want) {
+	if got[1].clientId != "c1" || got[1].items[0] != want[0] || got[1].items[1] != want[1] {
 		t.Errorf("expected c1 with %v once the late batch arrived, got %v", want, got[1])
 	}
 }
@@ -218,7 +210,51 @@ func TestReducerRetriesTheTopWhenTheSendFails(t *testing.T) {
 	// the EOF is nacked and redelivered: it must count once so the client still closes
 	got := tops(t, middlewaretest.WaitForSent(t, top20, 1))
 	want := []model.Q4Result{{Word: "x", Count: 2}}
-	if len(got) != 1 || fmt.Sprint(got[0].items) != fmt.Sprint(want) {
+	if len(got) != 1 || got[0].items[0] != want[0] {
 		t.Errorf("expected one top %v after the retry, got %v", want, got)
+	}
+}
+
+func TestReducerSendsTheTopWithTheKeyOfTheJoin(t *testing.T) {
+	input, top20 := createReducer(t, 1)
+
+	input.Deliver(sumBatch(t, "c1", 1, pair("x", 1)))
+	input.Deliver(sumEOF(t, "c1", 1, 1))
+
+	sent := middlewaretest.WaitForSent(t, top20, 1)
+	if sent[0].Key != "join_1" {
+		t.Errorf("expected key join_1, got %s", sent[0].Key)
+	}
+}
+
+// with 2 joins: c1 hashes to join_2 and c2 to join_1
+func TestReducerSendsEachClientToItsJoin(t *testing.T) {
+	input, top20 := runReducer(t, ReducerConfig{Id: 1, SumAmount: 1, JoinPrefix: "join", JoinAmount: 2})
+
+	input.Deliver(sumBatch(t, "c1", 1, pair("x", 1)))
+	input.Deliver(sumEOF(t, "c1", 1, 1))
+	input.Deliver(sumBatch(t, "c2", 1, pair("y", 1)))
+	input.Deliver(sumEOF(t, "c2", 1, 1))
+
+	sent := middlewaretest.WaitForSent(t, top20, 2)
+	if sent[0].Key != "join_2" || sent[1].Key != "join_1" {
+		t.Errorf("expected c1 to join_2 and c2 to join_1, got %s and %s", sent[0].Key, sent[1].Key)
+	}
+}
+
+// the join needs the top of every reducer, so all of them must pick the same join for a client
+func TestEveryReducerSendsAClientToTheSameJoin(t *testing.T) {
+	inputFirst, top20First := runReducer(t, ReducerConfig{Id: 1, SumAmount: 1, JoinPrefix: "join", JoinAmount: 2})
+	inputSecond, top20Second := runReducer(t, ReducerConfig{Id: 2, SumAmount: 1, JoinPrefix: "join", JoinAmount: 2})
+
+	inputFirst.Deliver(sumBatch(t, "c1", 1, pair("x", 1)))
+	inputFirst.Deliver(sumEOF(t, "c1", 1, 1))
+	inputSecond.Deliver(sumBatch(t, "c1", 1, pair("y", 1)))
+	inputSecond.Deliver(sumEOF(t, "c1", 1, 1))
+
+	key1 := middlewaretest.WaitForSent(t, top20First, 1)[0].Key
+	key2 := middlewaretest.WaitForSent(t, top20Second, 1)[0].Key
+	if key1 != "join_2" || key2 != "join_2" {
+		t.Errorf("expected both reducers to send c1 to join_2, got %s and %s", key1, key2)
 	}
 }

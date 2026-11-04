@@ -37,9 +37,14 @@ func loadConfig() (reducer.ReducerConfig, error) {
 		return reducer.ReducerConfig{}, errors.New("TOP20_PREFIX environment variable is required")
 	}
 
-	top20ParcialQueue := os.Getenv("TOP20_PARCIAL_QUEUE")
-	if top20ParcialQueue == "" {
-		return reducer.ReducerConfig{}, errors.New("TOP20_PARCIAL_QUEUE environment variable is required")
+	joinAmount, err := strconv.Atoi(os.Getenv("JOIN_AMOUNT"))
+	if err != nil || joinAmount <= 0 {
+		return reducer.ReducerConfig{}, errors.New("JOIN_AMOUNT environment variable is required and must be a positive number")
+	}
+
+	joinPrefix := os.Getenv("JOIN_PREFIX")
+	if joinPrefix == "" {
+		return reducer.ReducerConfig{}, errors.New("JOIN_PREFIX environment variable is required")
 	}
 
 	return reducer.ReducerConfig{
@@ -47,8 +52,9 @@ func loadConfig() (reducer.ReducerConfig, error) {
 		MomHost:       momHost,
 		MomPort:       momPort,
 		ReducerPrefix: top20Prefix,
-		Top20Exchange: top20ParcialQueue,
 		SumAmount:     sumAmount,
+		JoinPrefix:    joinPrefix,
+		JoinAmount:    joinAmount,
 	}, nil
 }
 
@@ -61,13 +67,13 @@ func createMiddlewares(config reducer.ReducerConfig) (middleware.Middleware, mid
 		return nil, nil, err
 	}
 
-	top20Queue, err := middleware.CreateQueueMiddleware(config.Top20Exchange, connSettings)
+	joinExchange, err := middleware.CreateExchangeMiddleware(config.JoinPrefix, nil, connSettings)
 	if err != nil {
 		inputExchange.Close()
 		return nil, nil, err
 	}
 
-	return inputExchange, top20Queue, nil
+	return inputExchange, joinExchange, nil
 }
 
 func run() int {
@@ -82,13 +88,13 @@ func run() int {
 		return 1
 	}
 
-	inputExchange, top20Queue, err := createMiddlewares(config)
+	inputExchange, joinExchange, err := createMiddlewares(config)
 	if err != nil {
 		slog.Error("While creating middlewares", "err", err)
 		return 1
 	}
 
-	server := reducer.NewReducer(config, inputExchange, top20Queue)
+	server := reducer.NewReducer(config, inputExchange, joinExchange)
 
 	slog.Info("node started")
 

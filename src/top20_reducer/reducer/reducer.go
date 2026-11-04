@@ -1,6 +1,8 @@
 package join
 
 import (
+	"fmt"
+	"hash/fnv"
 	"log/slog"
 	"slices"
 	"tp-wikimedia/common/messageprotocol/inner"
@@ -15,7 +17,6 @@ type ReducerConfig struct {
 	MomHost       string
 	MomPort       int
 	ReducerPrefix string
-	Top20Exchange string
 	SumAmount     int
 	JoinPrefix    string
 	JoinAmount    int
@@ -134,7 +135,15 @@ func (reducer *Reducer) sendTop20(clientId string, p *partial) error {
 		return err
 	}
 
-	return reducer.joinExchange.Send(*msg)
+	return reducer.joinExchange.SendWithKey(*msg, reducer.joinKey(clientId))
+}
+
+// routing client with hash: join ids go from 1 to joinAmount so
+// each join listens to the key with its own id
+func (reducer *Reducer) joinKey(clientId string) string {
+	h := fnv.New32a()
+	h.Write([]byte(clientId))
+	return fmt.Sprintf("%s_%d", reducer.joinPrefix, h.Sum32()%uint32(reducer.joinAmount)+1)
 }
 
 func isSmaller(a model.Q4Result, bWord string, bCount uint32) bool {
