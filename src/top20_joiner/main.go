@@ -1,18 +1,106 @@
 package main
 
 import (
-	"log"
+	"errors"
+	"fmt"
+	"log/slog"
 	"os"
-	"os/signal"
-	"syscall"
+	"strconv"
+	"tp-wikimedia/common/logging"
+	"tp-wikimedia/common/middleware"
+	"tp-wikimedia/top20_joiner/join"
 )
 
+func loadConfig() (join.JoinConfig, error) {
+	id, err := strconv.Atoi(os.Getenv("REPLICA_ID"))
+	if err != nil || id <= 0 {
+		return join.JoinConfig{}, errors.New("REPLICA_ID environment variable is required and must be a positive number")
+	}
+
+	reducersAmount, err := strconv.Atoi(os.Getenv("TOP20REDUCERS_AMOUNT"))
+	if err != nil || reducersAmount <= 0 {
+		return join.JoinConfig{}, errors.New("TOP20REDUCERS_AMOUNT environment variable is required and must be a positive number")
+	}
+
+	momPort, err := strconv.Atoi(os.Getenv("RABBIT_PORT"))
+	if err != nil {
+		return join.JoinConfig{}, errors.New("RABBIT_PORT environment variable is required and must be a number")
+	}
+
+	momHost := os.Getenv("RABBIT_HOST")
+	if momHost == "" {
+		return join.JoinConfig{}, errors.New("RABBIT_HOST environment variable is required")
+	}
+
+	joinPrefix := os.Getenv("JOIN_PREFIX")
+	if joinPrefix == "" {
+		return join.JoinConfig{}, errors.New("JOIN_PREFIX environment variable is required")
+	}
+
+	sinkExchange := os.Getenv("SINK_EXCHANGE")
+	if sinkExchange == "" {
+		return join.JoinConfig{}, errors.New("SINK_EXCHANGE environment variable is required")
+	}
+
+	return join.JoinConfig{
+		Id:             id,
+		MomHost:        momHost,
+		MomPort:        momPort,
+		JoinPrefix:     joinPrefix,
+		SinkExchange:   sinkExchange,
+		ReducersAmount: reducersAmount,
+	}, nil
+}
+
+func createMiddlewares(config join.JoinConfig) (middleware.Middleware, middleware.Middleware, error) {
+	connSettings := middleware.ConnSettings{Hostname: config.MomHost, Port: config.MomPort}
+
+	partitionKey := fmt.Sprintf("%s_%d", config.JoinPrefix, config.Id)
+	inputExchange, err := middleware.CreateExchangeMiddleware(config.JoinPrefix, []string{partitionKey}, connSettings)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	sinkExchange, err := middleware.CreateFanoutExchangeMiddleware(config.SinkExchange, "", connSettings)
+	if err != nil {
+		inputExchange.Close()
+		return nil, nil, err
+	}
+
+	return inputExchange, sinkExchange, nil
+}
+
+func run() int {
+	config, err := loadConfig()
+	if err != nil {
+		slog.Error("While loading config", "err", err)
+		return 1
+	}
+
+	if err := logging.Init("top20_joiner", config.Id); err != nil {
+		slog.Error("While initializing logs", "err", err)
+		return 1
+	}
+
+	inputExchange, sinkExchange, err := createMiddlewares(config)
+	if err != nil {
+		slog.Error("While creating middlewares", "err", err)
+		return 1
+	}
+
+	server := join.NewJoin(config, inputExchange, sinkExchange)
+
+	slog.Info("node started")
+
+	if err := server.Run(); err != nil {
+		slog.Error("While running join", "err", err)
+		return 1
+	}
+
+	slog.Info("node stopped")
+	return 0
+}
+
 func main() {
-	log.Println("[Top20Joiner] Service started (stub). Waiting for termination signal...")
-
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	<-sigCh
-
-	log.Println("[Top20Joiner] Shutting down cleanly.")
+	os.Exit(run())
 }
