@@ -21,7 +21,7 @@ func parsedArticlesBatchMessage(t *testing.T, clientID string, articles ...model
 func TestPublishesOneWordsBatchPerInputBatch(t *testing.T) {
 	input := middlewaretest.New()
 	output := middlewaretest.New()
-	tk := New(input, output)
+	tk := New(1, input, output)
 
 	articles := []model.Article{
 		{URL: "http://example.com/a", DateModified: "2023-01-01", Language: "en", Abstract: "The cat sits with the cat"},
@@ -38,7 +38,7 @@ func TestPublishesOneWordsBatchPerInputBatch(t *testing.T) {
 
 	sent := middlewaretest.WaitForSent(t, output, 1)
 
-	gotClient, items, isEOF, _, err := inner.DeserializeWordsBatch(&sent[0].Msg)
+	gotClient, _, items, isEOF, _, err := inner.DeserializeWordsBatch(&sent[0].Msg)
 	if err != nil {
 		t.Fatalf("deserialize words batch: %v", err)
 	}
@@ -69,7 +69,7 @@ func TestPublishesOneWordsBatchPerInputBatch(t *testing.T) {
 func TestPropagatesEOFBatch(t *testing.T) {
 	input := middlewaretest.New()
 	output := middlewaretest.New()
-	tk := New(input, output)
+	tk := New(1, input, output)
 
 	article := model.Article{URL: "http://example.com/a", Language: "en", Abstract: "cat"}
 	msg, err := inner.SerializeParsedArticlesBatch("client-1", []model.Article{article}, true)
@@ -85,7 +85,7 @@ func TestPropagatesEOFBatch(t *testing.T) {
 	}
 
 	sent := middlewaretest.WaitForSent(t, output, 1)
-	_, items, isEOF, _, err := inner.DeserializeWordsBatch(&sent[0].Msg)
+	_, _, items, isEOF, _, err := inner.DeserializeWordsBatch(&sent[0].Msg)
 	if err != nil {
 		t.Fatalf("deserialize words batch: %v", err)
 	}
@@ -98,7 +98,7 @@ func TestNacksWhenPublishingFails(t *testing.T) {
 	input := middlewaretest.New()
 	output := middlewaretest.New()
 	output.FailSends(1)
-	tk := New(input, output)
+	tk := New(1, input, output)
 
 	article := model.Article{
 		URL:          "http://example.com/a",
@@ -122,7 +122,7 @@ func TestNacksWhenPublishingFails(t *testing.T) {
 func TestAcksAndDropsUndecodableMessage(t *testing.T) {
 	input := middlewaretest.New()
 	output := middlewaretest.New()
-	tk := New(input, output)
+	tk := New(1, input, output)
 
 	acked := false
 	tk.handleMessage(middleware.Message{Body: "not a valid batch"}, func() { acked = true }, func() { t.Fatal("nack on garbage") })

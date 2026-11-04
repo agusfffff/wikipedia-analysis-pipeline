@@ -13,12 +13,13 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"tp-wikimedia/common/stageeof"
+
 	"tp-wikimedia/common/messageprotocol/external"
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/model"
 	"tp-wikimedia/common/shutdown"
+	"tp-wikimedia/common/stagesync"
 )
 
 // ControlEOFKey is the key every replica binds its control queue to, so each message reaches all of them
@@ -64,9 +65,7 @@ type Downloader struct {
 	inputQueue      middleware.Middleware
 	controlExchange middleware.Middleware
 	resultsExchange middleware.Middleware
-	mu              sync.Mutex
-	clientPartials  map[string]*stageeof.Client
-	finishedClients map[string]struct{}
+	tracker         *stagesync.Tracker
 	pauseMu         sync.Mutex
 	pausedUntil     time.Time
 }
@@ -80,8 +79,7 @@ func NewDownloader(config DownloaderConfig, httpClient *http.Client, inputQueue,
 		inputQueue:      inputQueue,
 		controlExchange: controlExchange,
 		resultsExchange: resultsExchange,
-		clientPartials:  make(map[string]*stageeof.Client),
-		finishedClients: make(map[string]struct{}),
+		tracker:         stagesync.New(config.Id, config.FilterBioAmount),
 	}
 }
 
@@ -114,18 +112,25 @@ func (downloader *Downloader) Run() error {
 }
 
 func (downloader *Downloader) handleMessage(msg middleware.Message, ack func(), nack func()) {
-	clientId, items, isEOF, expected, err := inner.DeserializeImageDownloadBatch(&msg)
+	clientId, origin, items, isEOF, expected, err := inner.DeserializeImageDownloadBatch(&msg)
 	if err != nil {
 		slog.Error("While deserializing image download batch", "client", clientId, "err", err)
 		ack()
 		return
 	}
-	slog.Debug("batch received", "client", clientId, "eof", isEOF, "articles", len(items))
+	slog.Debug("batch received", "client", clientId, "origin", origin, "eof", isEOF, "articles", len(items))
 
 	if isEOF {
-		err = downloader.handleEndOfRecordMessage(clientId, expected)
+		slog.Info("EOF received", "client", clientId, "expected", expected, "origin", origin)
+		// each FilterBio replica sends its own EOF, so origin deduplicates redeliveries
+		res := downloader.tracker.RecordUpstreamEOF(clientId, strconv.Itoa(origin), expected)
+		err = downloader.act(clientId, res)
 	} else {
 		err = downloader.handleDataMessage(clientId, items)
+		if err == nil {
+			res := downloader.tracker.RecordData(clientId)
+			err = downloader.act(clientId, res)
+		}
 	}
 	if err != nil {
 		slog.Error("While handling image download batch", "client", clientId, "err", err)
@@ -151,55 +156,24 @@ func (downloader *Downloader) handleControlMessage(msg middleware.Message, ack f
 		return
 	}
 	slog.Debug("report received", "client", clientId, "origin", replicaId, "received", received, "eofs", eofs, "expected", expected)
-	report := stageeof.Report{Received: received, EOFs: eofs, Expected: expected}
-	err = downloader.handleReport(clientId, replicaId, report)
-	if err != nil {
-		slog.Error("While handling control message", "client", clientId, "err", err)
+	res := downloader.tracker.HandleReport(clientId, stagesync.Report{ReplicaID: replicaId, Received: received, Eofs: eofs, Expected: expected})
+	if err := downloader.act(clientId, res); err != nil {
+		slog.Error("While handling control message", "err", err)
 		nack()
 		return
 	}
 	ack()
 }
 
-// marks the client as closed and reports the count to replicas
-func (downloader *Downloader) handleEndOfRecordMessage(clientId string, expected uint32) error {
-	slog.Info("EOF received", "client", clientId, "expected", expected)
-
-	downloader.mu.Lock()
-	defer downloader.mu.Unlock()
-
-	if downloader.isFinished(clientId) {
-		slog.Warn("EOF for an already finished client", "client", clientId)
-		return nil
-	}
-
-	p := downloader.getPartial(clientId)
-	next := p.EOF(expected)
-	if err := downloader.sendReport(clientId, next.Report()); err != nil {
-		return fmt.Errorf("while sending report: %w", err)
-	}
-	*p = next
-	return nil
-}
-
-// When every batch of the client was processed: this replica sends the end of Q2 and sets client as finished
-func (downloader *Downloader) handleReport(clientId string, replicaId int, report stageeof.Report) error {
-	downloader.mu.Lock()
-	defer downloader.mu.Unlock()
-
-	if downloader.isFinished(clientId) {
-		return nil
-	}
-
-	p := downloader.getPartial(clientId)
-	next, publish, done := p.Merge(replicaId, report)
-	if publish {
-		if err := downloader.sendReport(clientId, next.Report()); err != nil {
-			return err
+// act publishes the report broadcast and, when the tracker closed the client,
+// this replica announces the end of Query2 (replica 1 only) and finishes the client.
+func (downloader *Downloader) act(clientId string, res stagesync.Result) error {
+	if res.Broadcast != nil {
+		if err := downloader.sendReport(clientId, res.Broadcast); err != nil {
+			return fmt.Errorf("while sending report: %w", err)
 		}
 	}
-	*p = next
-	if !done {
+	if !res.Closed {
 		return nil
 	}
 
@@ -214,16 +188,14 @@ func (downloader *Downloader) handleReport(clientId string, replicaId int, repor
 		}
 	}
 
-	slog.Info("client finished", "client", clientId, "report", p.Report())
-	delete(downloader.clientPartials, clientId)
-	downloader.finishedClients[clientId] = struct{}{}
-
+	slog.Info("client finished", "client", clientId)
+	downloader.tracker.Finish(clientId)
 	return nil
 }
 
 // publishes the count to every replica (including this one)
-func (downloader *Downloader) sendReport(clientId string, r stageeof.Report) error {
-	message, err := inner.SerializeStageEOF(clientId, downloader.id, r.Received, r.EOFs, r.Expected)
+func (downloader *Downloader) sendReport(clientId string, r *stagesync.Report) error {
+	message, err := inner.SerializeStageEOF(clientId, downloader.id, r.Received, r.Eofs, r.Expected)
 	if err != nil {
 		return err
 	}
@@ -232,10 +204,7 @@ func (downloader *Downloader) sendReport(clientId string, r stageeof.Report) err
 }
 
 func (downloader *Downloader) handleDataMessage(clientId string, items []inner.ImageDownloadItem) error {
-	downloader.mu.Lock()
-	finished := downloader.isFinished(clientId)
-	downloader.mu.Unlock()
-	if finished {
+	if downloader.tracker.IsFinished(clientId) {
 		slog.Warn("Data for an already finished client", "client", clientId)
 		return nil
 	}
@@ -261,17 +230,6 @@ func (downloader *Downloader) handleDataMessage(clientId string, items []inner.I
 		}
 	}
 
-	downloader.mu.Lock()
-	defer downloader.mu.Unlock()
-
-	p := downloader.getPartial(clientId)
-	next, publish := p.Received()
-	if publish {
-		if err := downloader.sendReport(clientId, next.Report()); err != nil {
-			return err
-		}
-	}
-	*p = next
 	return nil
 }
 
@@ -410,23 +368,6 @@ func (downloader *Downloader) pauseRemaining() time.Duration {
 	wait := time.Until(downloader.pausedUntil)
 	downloader.pauseMu.Unlock()
 	return wait
-}
-
-// must be called with mu held
-func (downloader *Downloader) isFinished(clientId string) bool {
-	_, ok := downloader.finishedClients[clientId]
-	return ok
-}
-
-// must be called with mu held
-func (downloader *Downloader) getPartial(clientId string) *stageeof.Client {
-	p, ok := downloader.clientPartials[clientId]
-	if !ok {
-		c := stageeof.New(downloader.filterBioAmount)
-		p = &c
-		downloader.clientPartials[clientId] = p
-	}
-	return p
 }
 
 func (downloader *Downloader) sendResult(clientId string, res *model.Q2Result) error {

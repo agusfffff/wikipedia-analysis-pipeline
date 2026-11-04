@@ -208,7 +208,11 @@ func (p *Parser) act(clientID string, res stagesync.Result) error {
 	if err != nil {
 		return err
 	}
-	return p.publisher.SendWithKey(*msg, EOFRoutingKey)
+	if err := p.publisher.SendWithKey(*msg, EOFRoutingKey); err != nil {
+		return err
+	}
+	p.tracker.Finish(clientID)
+	return nil
 }
 
 func (p *Parser) publishReport(clientID string, r *stagesync.Report) error {

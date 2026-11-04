@@ -204,6 +204,7 @@ func (r *ResultsQ1) flush(clientID string) error {
 	}
 
 	delete(r.state, clientID)
+	r.tracker.Finish(clientID)
 	return nil
 }
 

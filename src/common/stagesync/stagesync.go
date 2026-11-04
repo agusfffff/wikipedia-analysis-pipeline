@@ -107,9 +107,19 @@ func (t *Tracker) HandleReport(clientID string, r Report) Result {
 		return Result{Broadcast: broadcast}
 	}
 
+	return Result{Closed: true, Broadcast: broadcast}
+}
+
+// Finish marks the client as finished and drops its state. The caller invokes
+// it only after its close action (the final publishes) succeeded: until then a
+// nacked message redelivers and HandleReport signals Closed again, so a failed
+// publish retries instead of being lost. Callers must make the close action
+// idempotent; downstream stages deduplicate by replica ID.
+func (t *Tracker) Finish(clientID string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	t.finished[clientID] = struct{}{}
 	delete(t.clients, clientID)
-	return Result{Closed: true, Broadcast: broadcast}
 }
 
 func (t *Tracker) IsFinished(clientID string) bool {

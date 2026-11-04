@@ -132,13 +132,21 @@ func TestClosesExactlyOnce(t *testing.T) {
 		t.Fatal("did not close when totals were reached")
 	}
 
-	second := tr.HandleReport("c1", Report{ReplicaID: 2, Received: 0, Eofs: 2, Expected: 2})
-	if second.Closed {
-		t.Error("closed a second time for the same client")
+	// a redelivered report re-closes while the close action has not finished:
+	// this is what lets a failed final publish retry through the redelivery
+	second := tr.HandleReport("c1", Report{ReplicaID: 2, Received: 0, Eofs: 1, Expected: 0})
+	if !second.Closed {
+		t.Error("redelivered report did not re-close before Finish, want a retry")
 	}
 
-	after := tr.RecordData("c1")
-	if after.Broadcast != nil {
+	tr.Finish("c1")
+
+	after := tr.HandleReport("c1", Report{ReplicaID: 2, Received: 0, Eofs: 2, Expected: 2})
+	if after.Closed || after.Broadcast != nil {
+		t.Error("report for a finished client triggered a close, want no-op")
+	}
+	afterData := tr.RecordData("c1")
+	if afterData.Broadcast != nil {
 		t.Error("data for a finished client triggered a broadcast, want no-op")
 	}
 	afterEOF := tr.RecordUpstreamEOF("c1", "g3", 1)
@@ -160,17 +168,25 @@ func TestKeepsClientsSeparate(t *testing.T) {
 	echo(tr, "c2", res.Broadcast)
 
 	// replica 2 consumed g2's EOF for both clients
-	tr.HandleReport("c1", Report{ReplicaID: 2, Received: 0, Eofs: 1, Expected: 0})
+	res = tr.HandleReport("c1", Report{ReplicaID: 2, Received: 0, Eofs: 1, Expected: 0})
+	if !res.Closed {
+		t.Fatal("c1 did not close")
+	}
+	tr.Finish("c1")
 	if !tr.IsFinished("c1") {
-		t.Error("c1 did not close")
+		t.Error("c1 is not finished after Finish")
 	}
 	if tr.IsFinished("c2") {
 		t.Error("c2 closed from c1's reports")
 	}
 
-	tr.HandleReport("c2", Report{ReplicaID: 2, Received: 0, Eofs: 1, Expected: 0})
+	res = tr.HandleReport("c2", Report{ReplicaID: 2, Received: 0, Eofs: 1, Expected: 0})
+	if !res.Closed {
+		t.Fatal("c2 did not close")
+	}
+	tr.Finish("c2")
 	if !tr.IsFinished("c2") {
-		t.Error("c2 did not close")
+		t.Error("c2 is not finished after Finish")
 	}
 }
 

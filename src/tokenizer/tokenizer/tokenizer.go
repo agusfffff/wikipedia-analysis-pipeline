@@ -14,14 +14,15 @@ import (
 var AbstractBindingKeys = []string{"*.en.true.*", "*.fr.true.*"}
 
 type Tokenizer struct {
-	input        middleware.Middleware
-	output       middleware.Middleware
-	mu           sync.Mutex
-	sentBatches  map[string]uint32
+	id          int
+	input       middleware.Middleware
+	output      middleware.Middleware
+	mu          sync.Mutex
+	sentBatches map[string]uint32
 }
 
-func New(input middleware.Middleware, output middleware.Middleware) *Tokenizer {
-	return &Tokenizer{input: input, output: output, sentBatches: make(map[string]uint32)}
+func New(id int, input middleware.Middleware, output middleware.Middleware) *Tokenizer {
+	return &Tokenizer{id: id, input: input, output: output, sentBatches: make(map[string]uint32)}
 }
 
 // Run consumes the input queue until it is stopped or disconnected.
@@ -58,7 +59,7 @@ func (t *Tokenizer) handleMessage(msg middleware.Message, ack func(), nack func(
 		t.sentBatches[clientID]++
 	}
 	t.mu.Unlock()
-	message, err := inner.SerializeWordsBatch(clientID, items, isEOF, expected)
+	message, err := inner.SerializeWordsBatch(clientID, t.id, items, isEOF, expected)
 	if err != nil {
 		slog.Error("while serializing words batch", "client", clientID, "err", err)
 		nack()

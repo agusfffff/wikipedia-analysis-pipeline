@@ -74,16 +74,16 @@ func article(name string) inner.ImageDownloadItem {
 
 func imagesBatch(t *testing.T, clientId string, items ...inner.ImageDownloadItem) middleware.Message {
 	t.Helper()
-	msg, err := inner.SerializeImageDownloadBatch(clientId, items, false, 0)
+	msg, err := inner.SerializeImageDownloadBatch(clientId, 1, items, false, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return *msg
 }
 
-func imagesEOF(t *testing.T, clientId string, expected uint32) middleware.Message {
+func imagesEOF(t *testing.T, clientId string, origin int, expected uint32) middleware.Message {
 	t.Helper()
-	msg, err := inner.SerializeImageDownloadBatch(clientId, nil, true, expected)
+	msg, err := inner.SerializeImageDownloadBatch(clientId, origin, nil, true, expected)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,9 +140,7 @@ func endsQ2(t *testing.T, sent []middlewaretest.Sent) []string {
 }
 
 func isFinished(d *Downloader, clientId string) bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.isFinished(clientId)
+	return d.tracker.IsFinished(clientId)
 }
 
 func waitForFinished(t *testing.T, d *Downloader, clientId string) {
@@ -191,7 +189,7 @@ func TestDownloaderSendsImagesAndFinishes(t *testing.T) {
 
 	input.Deliver(imagesBatch(t, "c1", article("a"), article("b")))
 	input.Deliver(imagesBatch(t, "c1", article("c")))
-	input.Deliver(imagesEOF(t, "c1", 2))
+	input.Deliver(imagesEOF(t, "c1", 1, 2))
 
 	waitForFinished(t, downloader, "c1")
 	if got := resultsQ2(t, results.GetSent(), "c1"); len(got) != 3 || got["a"] != "image" {
@@ -208,7 +206,7 @@ func TestDownloaderSkipsMissingImagesAndSendsArticlesWithoutImage(t *testing.T) 
 
 	noImage := inner.ImageDownloadItem{Name: "noimage", URL: "https://en.wikipedia.org/wiki/noimage"}
 	input.Deliver(imagesBatch(t, "c1", article("a"), article("missing"), noImage))
-	input.Deliver(imagesEOF(t, "c1", 1))
+	input.Deliver(imagesEOF(t, "c1", 1, 1))
 
 	// missing is skipped and noimage is sent without image
 	waitForFinished(t, downloader, "c1")
@@ -228,7 +226,7 @@ func TestDownloaderRetriesUntilImagesDownload(t *testing.T) {
 	runDownloaders(t, []*Downloader{downloader}, []*middlewaretest.FakeMiddleware{input})
 
 	input.Deliver(imagesBatch(t, "c1", article("a"), article("b")))
-	input.Deliver(imagesEOF(t, "c1", 1))
+	input.Deliver(imagesEOF(t, "c1", 1, 1))
 
 	waitForFinished(t, downloader, "c1")
 	if got := resultsQ2(t, results.GetSent(), "c1"); len(got) != 2 {
@@ -251,7 +249,7 @@ func TestDownloaderSkipsArticleWhenRetriesRunOut(t *testing.T) {
 	runDownloaders(t, []*Downloader{downloader}, []*middlewaretest.FakeMiddleware{input})
 
 	input.Deliver(imagesBatch(t, "c1", article("a"), article("broken"), article("b")))
-	input.Deliver(imagesEOF(t, "c1", 1))
+	input.Deliver(imagesEOF(t, "c1", 1, 1))
 
 	// broken is skipped and the batch is not requeued
 	waitForFinished(t, downloader, "c1")
@@ -268,8 +266,8 @@ func TestDownloaderDoesNotFinishUntilAllBatchesArrive(t *testing.T) {
 
 	// both filter bio sent their EOF but one of the 2 batches is still missing
 	input.Deliver(imagesBatch(t, "c1", article("a")))
-	input.Deliver(imagesEOF(t, "c1", 1))
-	input.Deliver(imagesEOF(t, "c1", 1))
+	input.Deliver(imagesEOF(t, "c1", 1, 1))
+	input.Deliver(imagesEOF(t, "c1", 2, 1))
 
 	middlewaretest.WaitForSent(t, control, 2)
 	if isFinished(downloader, "c1") {
@@ -292,7 +290,7 @@ func Test2DownloadersFinishWhenBatchAndEOFGoToDifferentReplicas(t *testing.T) {
 
 	input.Deliver(imagesBatch(t, "c1", article("a")))
 	input.Deliver(imagesBatch(t, "c1", article("b")))
-	input2.Deliver(imagesEOF(t, "c1", 2))
+	input2.Deliver(imagesEOF(t, "c1", 1, 2))
 
 	waitForFinished(t, downloader, "c1")
 	waitForFinished(t, downloader2, "c1")
@@ -311,8 +309,8 @@ func Test2DownloadersWithEOFsOf2FilterBioSplitBetweenReplicas(t *testing.T) {
 	// filter bio 1 sent 2 batches and filter bio 2 sent 1, spread across both replicas
 	input.Deliver(imagesBatch(t, "c1", article("a")))
 	input2.Deliver(imagesBatch(t, "c1", article("b")))
-	input.Deliver(imagesEOF(t, "c1", 2))
-	input2.Deliver(imagesEOF(t, "c1", 1))
+	input.Deliver(imagesEOF(t, "c1", 1, 2))
+	input2.Deliver(imagesEOF(t, "c1", 2, 1))
 	input2.Deliver(imagesBatch(t, "c1", article("c")))
 
 	waitForFinished(t, downloader, "c1")
@@ -335,11 +333,11 @@ func Test2DownloadersWith2ClientsAndEOFsOf2FilterBioSplitBetweenReplicas(t *test
 	input.Deliver(imagesBatch(t, "c1", article("a")))
 	input2.Deliver(imagesBatch(t, "c2", article("x")))
 	input2.Deliver(imagesBatch(t, "c1", article("b")))
-	input.Deliver(imagesEOF(t, "c1", 2))
-	input.Deliver(imagesEOF(t, "c2", 1))
-	input2.Deliver(imagesEOF(t, "c1", 1))
+	input.Deliver(imagesEOF(t, "c1", 1, 2))
+	input.Deliver(imagesEOF(t, "c2", 1, 1))
+	input2.Deliver(imagesEOF(t, "c1", 2, 1))
 	input.Deliver(imagesBatch(t, "c2", article("y")))
-	input2.Deliver(imagesEOF(t, "c2", 2))
+	input2.Deliver(imagesEOF(t, "c2", 2, 2))
 	input2.Deliver(imagesBatch(t, "c1", article("c")))
 	input2.Deliver(imagesBatch(t, "c2", article("z")))
 
@@ -369,7 +367,7 @@ func Test2DownloadersPauseWhenOneIsRateLimited(t *testing.T) {
 	// replica 1 gets the 429 and replica 2 has to find out through the control exchange
 	input.Deliver(imagesBatch(t, "c1", article("a")))
 	input2.Deliver(imagesBatch(t, "c1", article("b")))
-	input2.Deliver(imagesEOF(t, "c1", 2))
+	input2.Deliver(imagesEOF(t, "c1", 1, 2))
 
 	waitForFinished(t, downloader, "c1")
 	waitForFinished(t, downloader2, "c1")
@@ -396,7 +394,7 @@ func Test2DownloadersSendOnlyOneEnd(t *testing.T) {
 	runDownloaders(t, []*Downloader{downloader, downloader2}, []*middlewaretest.FakeMiddleware{input, input2})
 
 	input.Deliver(imagesBatch(t, "g1:c1", article("a")))
-	input2.Deliver(imagesEOF(t, "g1:c1", 1))
+	input2.Deliver(imagesEOF(t, "g1:c1", 1, 1))
 
 	waitForFinished(t, downloader, "g1:c1")
 	waitForFinished(t, downloader2, "g1:c1")
@@ -415,7 +413,7 @@ func TestDownloaderRetriesEndWhenSendFails(t *testing.T) {
 
 	// a client without articles, so the only send to results is the end
 	results.FailSends(1)
-	input.Deliver(imagesEOF(t, "g1:c1", 0))
+	input.Deliver(imagesEOF(t, "g1:c1", 1, 0))
 
 	waitForFinished(t, downloader, "g1:c1")
 

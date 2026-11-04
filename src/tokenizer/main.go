@@ -87,7 +87,7 @@ func main() {
 	shutdown.StopConsumingOnSignal(input)
 
 	slog.Info("tokenizer started", "input_exchange", cfg.parsedArticlesExchange, "queue", cfg.abstractQueue, "output_exchange", cfg.wordsExchange)
-	if err := tokenizer.New(input, output).Run(); err != nil {
+	if err := tokenizer.New(cfg.replicaID, input, output).Run(); err != nil {
 		slog.Error("tokenizer stopped with error", "err", err)
 	}
 }
