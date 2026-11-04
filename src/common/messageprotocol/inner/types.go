@@ -1,20 +1,5 @@
 package inner
 
-// BioItem represents an article destined for Q2 biography filtering.
-type BioItem struct {
-	Name     string
-	URL      string
-	ImageURL string
-	Sections string
-}
-
-// ImageDownloadItem represents an article candidate with confirmed biography.
-type ImageDownloadItem struct {
-	Name     string
-	URL      string
-	ImageURL string
-}
-
 // AbstractItem represents an article abstract destined for tokenization.
 // ArticleNumber is the article's 1-based position in the client's dataset and
 // TotalArticles how many articles with abstract the dataset has.

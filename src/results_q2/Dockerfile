@@ -6,7 +6,7 @@ RUN go mod download || true
 
 COPY . .
 
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /service ./filter_bio
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /service ./results_q2
 
 FROM alpine:3.20
 RUN apk --no-cache add ca-certificates tzdata

@@ -105,23 +105,6 @@ services:
     networks:
       - distri_net
 
-  filter_bio:
-    build:
-      context: ./src
-      dockerfile: filter_bio/Dockerfile
-    container_name: filter_bio
-    environment:
-      - RABBIT_HOST=rabbitmq
-      - RABBIT_PORT=5672
-      - BIO_QUEUE=Bio
-      - IMAGES_QUEUE=Images
-      - REPLICA_ID=1
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    networks:
-      - distri_net
-
   images_downloader:
     build:
       context: ./src
@@ -130,13 +113,31 @@ services:
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
-      - IMAGES_QUEUE=Images
-      - RESULTS_EXCHANGE=results
+      - IMAGES_QUEUE=Bio
+      - Q2_RESULTS_QUEUE=q2_results
       - REPLICA_ID=1
       - IMAGES_DOWNLOADER_PREFIX=images_downloader
-      - FILTER_BIO_AMOUNT=1
       - LOG_LEVEL=info
       - USER_AGENT=WikimediaArticleAnalysisBot/1.0 (contact@fiuba.uba.ar)
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - distri_net
+
+  results_q2:
+    build:
+      context: ./src
+      dockerfile: results_q2/Dockerfile
+    container_name: results_q2
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - Q2_RESULTS_QUEUE=q2_results
+      - RESULTS_EXCHANGE=results
+      - REPLICA_ID=1
+      - CONTROL_EXCHANGE=q2_control
+      - PARSER_QUANTITY=1
     depends_on:
       rabbitmq:
         condition: service_healthy

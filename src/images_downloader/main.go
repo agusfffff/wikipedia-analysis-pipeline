@@ -51,19 +51,14 @@ func loadConfig() (downloader.DownloaderConfig, error) {
 		return downloader.DownloaderConfig{}, errors.New("IMAGES_DOWNLOADER_PREFIX environment variable is required")
 	}
 
-	resultsExchange := os.Getenv("RESULTS_EXCHANGE")
-	if resultsExchange == "" {
-		return downloader.DownloaderConfig{}, errors.New("RESULTS_EXCHANGE environment variable is required")
+	resultsQueue := os.Getenv("Q2_RESULTS_QUEUE")
+	if resultsQueue == "" {
+		return downloader.DownloaderConfig{}, errors.New("Q2_RESULTS_QUEUE environment variable is required")
 	}
 
 	userAgent := os.Getenv("USER_AGENT")
 	if err := validateUserAgent(userAgent); err != nil {
 		return downloader.DownloaderConfig{}, errors.New("USER_AGENT valid environment variable is required")
-	}
-
-	filterBioAmount, err := strconv.Atoi(os.Getenv("FILTER_BIO_AMOUNT"))
-	if err != nil || filterBioAmount <= 0 {
-		return downloader.DownloaderConfig{}, errors.New("FILTER_BIO_AMOUNT environment variable is required and must be a positive number")
 	}
 
 	return downloader.DownloaderConfig{
@@ -72,9 +67,8 @@ func loadConfig() (downloader.DownloaderConfig, error) {
 		MomPort:          momPort,
 		ImagesQueue:      imagesQueue,
 		DownloaderPrefix: downloaderPrefix,
-		ResultsExchange:  resultsExchange,
+		ResultsQueue:     resultsQueue,
 		UserAgent:        userAgent,
-		FilterBioAmount:  filterBioAmount,
 	}, nil
 }
 
@@ -93,14 +87,14 @@ func createMiddlewares(config downloader.DownloaderConfig) (middleware.Middlewar
 		return nil, nil, nil, err
 	}
 
-	resultsExchange, err := middleware.CreateExchangeMiddleware(config.ResultsExchange, nil, connSettings)
+	resultsQueue, err := middleware.CreateQueueMiddleware(config.ResultsQueue, connSettings)
 	if err != nil {
 		inputQueue.Close()
 		controlExchange.Close()
 		return nil, nil, nil, err
 	}
 
-	return inputQueue, controlExchange, resultsExchange, nil
+	return inputQueue, controlExchange, resultsQueue, nil
 }
 
 func run() int {
@@ -115,7 +109,7 @@ func run() int {
 		return 1
 	}
 
-	inputQueue, controlExchange, resultsExchange, err := createMiddlewares(config)
+	inputQueue, controlExchange, resultsQueue, err := createMiddlewares(config)
 	if err != nil {
 		slog.Error("While creating middlewares", "err", err)
 		return 1
@@ -126,7 +120,7 @@ func run() int {
 		httpClient.Transport = transport_mock.NewTransport()
 		slog.Warn("using wikimedia stub, no real requests will be made")
 	}
-	server := downloader.NewDownloader(config, httpClient, inputQueue, controlExchange, resultsExchange)
+	server := downloader.NewDownloader(config, httpClient, inputQueue, controlExchange, resultsQueue)
 
 	slog.Info("node started")
 

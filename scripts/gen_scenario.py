@@ -12,6 +12,7 @@ Cada variable define cuantas instancias de ese nodo se crean; todas las
 etapas stateful reciben ademas la cantidad de sus productores upstream para
 la coordinacion de EOF (stagesync):
   - results_q1 espera PARSER_QUANTITY closure reports
+  - results_q2 espera PARSER_QUANTITY closure reports (reenviados por el downloader)
   - sum_q5 espera COUNT_WORDS_QUANTITY EOFs y reparte entre AVG_JOINER_QUANTITY joiners
   - avg_joiner espera SUM_Q5_QUANTITY parciales
 """
@@ -26,8 +27,8 @@ DEFAULTS = {
     "GATEWAY_QUANTITY": 1,
     "PARSER_QUANTITY": 1,
     "RESULTS_Q1_QUANTITY": 1,
+    "RESULTS_Q2_QUANTITY": 1,
     "TOKENIZER_QUANTITY": 1,
-    "FILTER_BIO_QUANTITY": 1,
     "IMAGES_DOWNLOADER_QUANTITY": 1,
     "SPLIT_WORDS_QUANTITY": 1,
     "PARTITIONS_R": 2,
@@ -188,22 +189,23 @@ def build_services(cfg):
             f"REPLICA_ID={i}",
         ])
 
-    for i in range(1, cfg["FILTER_BIO_QUANTITY"] + 1):
-        services[f"filter_bio_{i}"] = node("filter_bio", RABBIT_ENV + [
-            "BIO_QUEUE=Bio",
-            "IMAGES_QUEUE=Images",
-            f"REPLICA_ID={i}",
-        ])
-
     for i in range(1, cfg["IMAGES_DOWNLOADER_QUANTITY"] + 1):
         services[f"images_downloader_{i}"] = node("images_downloader", RABBIT_ENV + [
-            "IMAGES_QUEUE=Images",
-            "RESULTS_EXCHANGE=results",
-            f"FILTER_BIO_AMOUNT={cfg['FILTER_BIO_QUANTITY']}",
+            "IMAGES_QUEUE=Bio",
+            "Q2_RESULTS_QUEUE=q2_results",
             f"REPLICA_ID={i}",
             "IMAGES_DOWNLOADER_PREFIX=images_downloader",
             "LOG_LEVEL=info",
             "USER_AGENT=WikimediaArticleAnalysisBot/1.0 (contact@fiuba.uba.ar)",
+        ])
+
+    for i in range(1, cfg["RESULTS_Q2_QUANTITY"] + 1):
+        services[f"results_q2_{i}"] = node("results_q2", RABBIT_ENV + [
+            "Q2_RESULTS_QUEUE=q2_results",
+            "RESULTS_EXCHANGE=results",
+            "CONTROL_EXCHANGE=q2_control",
+            f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
+            f"REPLICA_ID={i}",
         ])
 
     for i in range(1, cfg["SPLIT_WORDS_QUANTITY"] + 1):
