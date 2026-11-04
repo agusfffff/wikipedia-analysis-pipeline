@@ -270,12 +270,14 @@ func DeserializeWordsBatch(message *middleware.Message) (string, int, []Tokenize
 // Split Words Batch (SplitWords -> split_words exchange -> WordsShared)
 
 // SerializeSplitWordsBatch serializes partitioned words in binary format.
-func SerializeSplitWordsBatch(clientID string, partition int, pairs []WordLanguagesPair, isEOF bool) (*middleware.Message, error) {
+// expected is only meaningful when isEOF: the number of data batches this replica sent to the partition.
+func SerializeSplitWordsBatch(clientID string, origin int, pairs []WordLanguagesPair, isEOF bool, expected uint32) (*middleware.Message, error) {
 	w := newBinaryWriter()
 	w.WriteByte(MsgSplitWordsBatch)
 	w.WriteString(clientID)
-	w.WriteUint32(uint32(partition))
+	w.WriteUint32(uint32(origin))
 	w.WriteBool(isEOF)
+	w.WriteUint32(expected)
 	w.WriteUint32(uint32(len(pairs)))
 
 	for _, pair := range pairs {
@@ -287,15 +289,16 @@ func SerializeSplitWordsBatch(clientID string, partition int, pairs []WordLangua
 }
 
 // DeserializeSplitWordsBatch extracts split word pairs from a binary middleware message.
-func DeserializeSplitWordsBatch(message *middleware.Message) (string, int, []WordLanguagesPair, bool, error) {
+func DeserializeSplitWordsBatch(message *middleware.Message) (string, int, []WordLanguagesPair, bool, uint32, error) {
 	r := newBinaryReader([]byte(message.Body))
 	if err := r.ExpectByte(MsgSplitWordsBatch); err != nil {
-		return "", 0, nil, false, err
+		return "", 0, nil, false, 0, err
 	}
 
 	clientID := r.ReadString()
-	partition := int(r.ReadUint32())
+	origin := int(r.ReadUint32())
 	isEOF := r.ReadBool()
+	expected := r.ReadUint32()
 	count := r.ReadUint32()
 
 	pairs := make([]WordLanguagesPair, count)
@@ -306,9 +309,9 @@ func DeserializeSplitWordsBatch(message *middleware.Message) (string, int, []Wor
 		}
 	}
 	if err := r.Err(); err != nil {
-		return "", 0, nil, false, err
+		return "", 0, nil, false, 0, err
 	}
-	return clientID, partition, pairs, isEOF, nil
+	return clientID, origin, pairs, isEOF, expected, nil
 }
 
 // Sum Q4 Batch (SumQ4 -> sum_partials exchange -> Top20Reducer)
