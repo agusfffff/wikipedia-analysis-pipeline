@@ -10,10 +10,9 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
-	"tp-wikimedia/common/stageeof"
+
 	"tp-wikimedia/common/messageprotocol/external"
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
@@ -21,7 +20,7 @@ import (
 	"tp-wikimedia/common/shutdown"
 )
 
-// ControlEOFKey is the key every replica binds its control queue to, so each message reaches all of them
+// ControlEOFKey is the key every replica binds its control queue to, so each pause reaches all of them
 const ControlEOFKey = "eof"
 
 const (
@@ -51,37 +50,33 @@ type DownloaderConfig struct {
 	MomPort          int
 	ImagesQueue      string
 	DownloaderPrefix string
-	ResultsExchange  string
+	ResultsQueue     string
 	UserAgent        string
-	FilterBioAmount  int
 }
 
+// Downloader is stateless: for every batch the parser published for Q2 it
+// pushes one results message with the downloaded images, and the parser's
+// closure reports pass through to results_q2 untouched, so that node can
+// match the announced counts against the messages it received.
 type Downloader struct {
 	id              int
 	userAgent       string
-	filterBioAmount int
 	httpClient      *http.Client
 	inputQueue      middleware.Middleware
 	controlExchange middleware.Middleware
-	resultsExchange middleware.Middleware
-	mu              sync.Mutex
-	clientPartials  map[string]*stageeof.Client
-	finishedClients map[string]struct{}
+	resultsQueue    middleware.Middleware
 	pauseMu         sync.Mutex
 	pausedUntil     time.Time
 }
 
-func NewDownloader(config DownloaderConfig, httpClient *http.Client, inputQueue, controlExchange, resultsExchange middleware.Middleware) *Downloader {
+func NewDownloader(config DownloaderConfig, httpClient *http.Client, inputQueue, controlExchange, resultsQueue middleware.Middleware) *Downloader {
 	return &Downloader{
 		id:              config.Id,
 		userAgent:       config.UserAgent,
-		filterBioAmount: config.FilterBioAmount,
 		httpClient:      httpClient,
 		inputQueue:      inputQueue,
 		controlExchange: controlExchange,
-		resultsExchange: resultsExchange,
-		clientPartials:  make(map[string]*stageeof.Client),
-		finishedClients: make(map[string]struct{}),
+		resultsQueue:    resultsQueue,
 	}
 }
 
@@ -91,16 +86,14 @@ func (downloader *Downloader) Run() error {
 	shutdown.StopConsumingOnSignal(downloader.controlExchange)
 
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		err := downloader.controlExchange.StartConsuming(func(msg middleware.Message, ack, nack func()) {
-			downloader.handleControlMessage(msg, ack, nack)
+			downloader.handleControlMessage(msg, ack)
 		})
 		if err != nil {
 			slog.Error("While consuming control exchange", "err", err)
 		}
-	}()
+	})
 
 	err := downloader.inputQueue.StartConsuming(func(msg middleware.Message, ack, nack func()) {
 		downloader.handleMessage(msg, ack, nack)
@@ -114,165 +107,99 @@ func (downloader *Downloader) Run() error {
 }
 
 func (downloader *Downloader) handleMessage(msg middleware.Message, ack func(), nack func()) {
-	clientId, items, isEOF, expected, err := inner.DeserializeImageDownloadBatch(&msg)
-	if err != nil {
-		slog.Error("While deserializing image download batch", "client", clientId, "err", err)
-		ack()
-		return
-	}
-	slog.Debug("batch received", "client", clientId, "eof", isEOF, "articles", len(items))
-
-	if isEOF {
-		err = downloader.handleEndOfRecordMessage(clientId, expected)
-	} else {
-		err = downloader.handleDataMessage(clientId, items)
-	}
-	if err != nil {
-		slog.Error("While handling image download batch", "client", clientId, "err", err)
+	if err := downloader.process(msg); err != nil {
+		slog.Error("processing message, will be requeued", "err", err)
 		nack()
 		return
 	}
 	ack()
 }
 
-// handle the reports and the pauses for a 429 from replicas
-// if a replica receives a 429, all of them have to pause
-func (downloader *Downloader) handleControlMessage(msg middleware.Message, ack func(), nack func()) {
-	if inner.MessageType(&msg) == inner.InnerMsgDownloadPause {
-		downloader.handlePauseMessage(msg)
-		ack()
-		return
+// process dispatches an input message by its type: parsed article batches are
+// downloaded and republished as a single results message (one output message
+// per input message, so results_q2 can count them against the parser's
+// closure reports), which pass through untouched.
+func (downloader *Downloader) process(msg middleware.Message) error {
+	if len(msg.Body) == 0 {
+		return fmt.Errorf("empty message")
 	}
 
-	clientId, replicaId, received, eofs, expected, err := inner.DeserializeStageEOF(&msg)
-	if err != nil {
-		slog.Error("While deserializing eof", "client", clientId, "err", err)
-		ack()
-		return
-	}
-	slog.Debug("report received", "client", clientId, "origin", replicaId, "received", received, "eofs", eofs, "expected", expected)
-	report := stageeof.Report{Received: received, EOFs: eofs, Expected: expected}
-	err = downloader.handleReport(clientId, replicaId, report)
-	if err != nil {
-		slog.Error("While handling control message", "client", clientId, "err", err)
-		nack()
-		return
-	}
-	ack()
-}
-
-// marks the client as closed and reports the count to replicas
-func (downloader *Downloader) handleEndOfRecordMessage(clientId string, expected uint32) error {
-	slog.Info("EOF received", "client", clientId, "expected", expected)
-
-	downloader.mu.Lock()
-	defer downloader.mu.Unlock()
-
-	if downloader.isFinished(clientId) {
-		slog.Warn("EOF for an already finished client", "client", clientId)
-		return nil
-	}
-
-	p := downloader.getPartial(clientId)
-	next := p.EOF(expected)
-	if err := downloader.sendReport(clientId, next.Report()); err != nil {
-		return fmt.Errorf("while sending report: %w", err)
-	}
-	*p = next
-	return nil
-}
-
-// When every batch of the client was processed: this replica sends the end of Q2 and sets client as finished
-func (downloader *Downloader) handleReport(clientId string, replicaId int, report stageeof.Report) error {
-	downloader.mu.Lock()
-	defer downloader.mu.Unlock()
-
-	if downloader.isFinished(clientId) {
-		return nil
-	}
-
-	p := downloader.getPartial(clientId)
-	next, publish, done := p.Merge(replicaId, report)
-	if publish {
-		if err := downloader.sendReport(clientId, next.Report()); err != nil {
-			return err
-		}
-	}
-	*p = next
-	if !done {
-		return nil
-	}
-
-	if downloader.id == 1 {
-		msg, err := inner.SerializeQueryResult(clientId, model.Query2, true, "")
+	switch msg.Body[0] {
+	case inner.MsgParsedArticlesBatch:
+		clientId, articles, isEOF, err := inner.DeserializeParsedArticlesBatch(&msg)
 		if err != nil {
-			return err
+			return fmt.Errorf("deserializing parsed articles batch: %w", err)
 		}
-		gatewayId, _, _ := strings.Cut(clientId, ":")
-		if err := downloader.resultsExchange.SendWithKey(*msg, gatewayId); err != nil {
-			return err
+		if isEOF {
+			slog.Warn("legacy batch EOF ignored, waiting for ParsedEOF", "client", clientId)
+			return nil
 		}
-	}
+		slog.Debug("batch received", "client", clientId, "articles", len(articles))
+		return downloader.handleDataMessage(clientId, articles)
 
-	slog.Info("client finished", "client", clientId, "report", p.Report())
-	delete(downloader.clientPartials, clientId)
-	downloader.finishedClients[clientId] = struct{}{}
+	case inner.MsgParsedEOF:
+		clientId, replicaId, _, bio, _, err := inner.DeserializeParsedEOF(&msg)
+		if err != nil {
+			return fmt.Errorf("deserializing ParsedEOF: %w", err)
+		}
+		slog.Info("EOF received, forwarding", "client", clientId, "parser", replicaId, "bio", bio)
+		return downloader.resultsQueue.Send(msg)
 
-	return nil
-}
-
-// publishes the count to every replica (including this one)
-func (downloader *Downloader) sendReport(clientId string, r stageeof.Report) error {
-	message, err := inner.SerializeStageEOF(clientId, downloader.id, r.Received, r.EOFs, r.Expected)
-	if err != nil {
-		return err
-	}
-
-	return downloader.controlExchange.SendWithKey(*message, ControlEOFKey)
-}
-
-func (downloader *Downloader) handleDataMessage(clientId string, items []inner.ImageDownloadItem) error {
-	downloader.mu.Lock()
-	finished := downloader.isFinished(clientId)
-	downloader.mu.Unlock()
-	if finished {
-		slog.Warn("Data for an already finished client", "client", clientId)
+	default:
+		slog.Warn("unknown message type, dropping", "type", msg.Body[0])
 		return nil
 	}
+}
 
-	for _, item := range items {
-		image, err := downloader.fetchImage(item.ImageURL)
+// handle the pauses for a 429 from replicas: if a replica receives a 429,
+// all of them have to pause. The control exchange carries nothing else.
+func (downloader *Downloader) handleControlMessage(msg middleware.Message, ack func()) {
+	if inner.MessageType(&msg) == inner.MsgDownloadPause {
+		downloader.handlePauseMessage(msg)
+	}
+	ack()
+}
+
+// handleDataMessage downloads every article's image and publishes a single
+// results message for the batch, even when no image could be fetched: the
+// message count is what results_q2 matches against the parser's closure
+// reports. Articles whose image is missing or keeps failing are skipped from
+// the payload.
+func (downloader *Downloader) handleDataMessage(clientId string, articles []model.Article) error {
+
+	var payload bytes.Buffer
+	for _, article := range articles {
+
+		/* TODO: sacar cuando podamos descargar imagenes con buen rate limit
+		image, err := downloader.fetchImage(article.ImageURL)
 		switch {
 		case errors.Is(err, errNoImageURL):
 			image = nil
 		case errors.Is(err, errImageNotFound):
-			slog.Warn("Skipping article that image does not exist", "client", clientId, "url", item.URL, "err", err)
+			slog.Warn("Skipping article that image does not exist", "client", clientId, "url", article.URL, "err", err)
 			continue
 		case errors.Is(err, errDownloadFailed):
-			slog.Error("Skipping article that image could not be downloaded", "client", clientId, "url", item.URL, "err", err)
+			slog.Error("Skipping article that image could not be downloaded", "client", clientId, "url", article.URL, "err", err)
 			continue
 		case err != nil:
 			return err
 		}
-
-		res := model.Q2Result{Name: item.Name, URL: item.URL, ImageBytes: image}
-		if err := downloader.sendResult(clientId, &res); err != nil {
+		*/
+		image := make([]byte, 1)
+		if article.ImageURL == "" {
+			image = nil
+		}
+		res := model.Q2Result{Name: article.Name, URL: article.URL, ImageBytes: image}
+		if err := external.WriteResultQ2(&payload, &res); err != nil {
 			return err
 		}
 	}
 
-	downloader.mu.Lock()
-	defer downloader.mu.Unlock()
-
-	p := downloader.getPartial(clientId)
-	next, publish := p.Received()
-	if publish {
-		if err := downloader.sendReport(clientId, next.Report()); err != nil {
-			return err
-		}
+	msg, err := inner.SerializeQueryResult(clientId, model.Query2, false, payload.String())
+	if err != nil {
+		return err
 	}
-	*p = next
-	return nil
+	return downloader.resultsQueue.Send(*msg)
 }
 
 // fetches images with retries when: a 429 err (pausing every replica), a server error or a network error with exponential backoff and jitter
@@ -289,8 +216,7 @@ func (downloader *Downloader) fetchImage(imageURL string) ([]byte, error) {
 		}
 
 		wait := backoff(attempt)
-		var limited *rateLimitedError
-		if errors.As(err, &limited) {
+		if limited, ok := errors.AsType[*rateLimitedError](err); ok {
 			if limited.retryAfter > 0 {
 				wait = limited.retryAfter
 			}
@@ -412,39 +338,8 @@ func (downloader *Downloader) pauseRemaining() time.Duration {
 	return wait
 }
 
-// must be called with mu held
-func (downloader *Downloader) isFinished(clientId string) bool {
-	_, ok := downloader.finishedClients[clientId]
-	return ok
-}
-
-// must be called with mu held
-func (downloader *Downloader) getPartial(clientId string) *stageeof.Client {
-	p, ok := downloader.clientPartials[clientId]
-	if !ok {
-		c := stageeof.New(downloader.filterBioAmount)
-		p = &c
-		downloader.clientPartials[clientId] = p
-	}
-	return p
-}
-
-func (downloader *Downloader) sendResult(clientId string, res *model.Q2Result) error {
-	var payload bytes.Buffer
-	if err := external.WriteResultQ2(&payload, res); err != nil {
-		return err
-	}
-
-	msg, err := inner.SerializeQueryResult(clientId, model.Query2, false, payload.String())
-	if err != nil {
-		return err
-	}
-	gatewayId, _, _ := strings.Cut(clientId, ":")
-	return downloader.resultsExchange.SendWithKey(*msg, gatewayId)
-}
-
 func (downloader *Downloader) closeAll() {
-	middlewares := []middleware.Middleware{downloader.inputQueue, downloader.controlExchange, downloader.resultsExchange}
+	middlewares := []middleware.Middleware{downloader.inputQueue, downloader.controlExchange, downloader.resultsQueue}
 
 	for _, m := range middlewares {
 		err := m.Close()

@@ -20,7 +20,7 @@ func tokenizedArticle(url, lang string, words ...string) inner.TokenizedArticle 
 
 func wordsBatch(t *testing.T, clientId string, items ...inner.TokenizedArticle) middleware.Message {
 	t.Helper()
-	msg, err := inner.SerializeWordsBatch(clientId, items, false, 0)
+	msg, err := inner.SerializeWordsBatch(clientId, 1, items, false, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -29,7 +29,7 @@ func wordsBatch(t *testing.T, clientId string, items ...inner.TokenizedArticle) 
 
 func wordsEOF(t *testing.T, clientId string, expected uint32) middleware.Message {
 	t.Helper()
-	msg, err := inner.SerializeWordsBatch(clientId, nil, true, expected)
+	msg, err := inner.SerializeWordsBatch(clientId, 1, nil, true, expected)
 	if err != nil {
 		t.Fatal(err)
 	}

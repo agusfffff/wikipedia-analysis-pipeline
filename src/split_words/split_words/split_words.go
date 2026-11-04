@@ -5,13 +5,14 @@ import (
 	"hash/fnv"
 	"log/slog"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/shutdown"
-	"tp-wikimedia/common/stageeof"
+	"tp-wikimedia/common/stagesync"
 )
 
 // ControlEOFKey is the key every replica binds its control queue to, so each report reaches all of them.
@@ -33,7 +34,6 @@ type SplitWordsConfig struct {
 type partial struct {
 	// sentPartition counts batches sent to each partition
 	sentPartition map[int]uint32
-	eof           stageeof.Client
 }
 
 type SplitWords struct {
@@ -45,8 +45,8 @@ type SplitWords struct {
 	controlExchange    middleware.Middleware
 	splitWordsExchange middleware.Middleware
 	mu                 sync.Mutex
+	tracker            *stagesync.Tracker
 	clientPartials     map[string]*partial
-	finishedClients    map[string]struct{}
 }
 
 func NewSplitWords(config SplitWordsConfig, inputExchange, controlExchange, splitWordsExchange middleware.Middleware) *SplitWords {
@@ -58,17 +58,21 @@ func NewSplitWords(config SplitWordsConfig, inputExchange, controlExchange, spli
 	if partitionsR <= 0 {
 		partitionsR = 2
 	}
+	tokenizerAmount := config.TokenizerAmount
+	if tokenizerAmount <= 0 {
+		tokenizerAmount = 1
+	}
 
 	return &SplitWords{
 		id:                 config.Id,
-		tokenizerAmount:    config.TokenizerAmount,
+		tokenizerAmount:    tokenizerAmount,
 		partitionsR:        partitionsR,
 		splitWordsPrefix:   prefix,
 		inputExchange:      inputExchange,
 		controlExchange:    controlExchange,
 		splitWordsExchange: splitWordsExchange,
+		tracker:            stagesync.New(config.Id, tokenizerAmount),
 		clientPartials:     make(map[string]*partial),
-		finishedClients:    make(map[string]struct{}),
 	}
 }
 
@@ -101,18 +105,24 @@ func (sw *SplitWords) Run() error {
 }
 
 func (sw *SplitWords) handleMessage(msg middleware.Message, ack func(), nack func()) {
-	clientId, items, isEOF, expected, err := inner.DeserializeWordsBatch(&msg)
+	clientId, origin, items, isEOF, expected, err := inner.DeserializeWordsBatch(&msg)
 	if err != nil {
 		slog.Error("While deserializing words batch", "client", clientId, "err", err)
 		ack()
 		return
 	}
-	slog.Debug("batch received", "client", clientId, "eof", isEOF, "articles", len(items))
+	slog.Debug("batch received", "client", clientId, "origin", origin, "eof", isEOF, "articles", len(items))
 
 	if isEOF {
-		err = sw.handleEndOfRecordMessage(clientId, expected)
+		slog.Info("EOF received", "client", clientId, "expected", expected, "origin", origin)
+		res := sw.tracker.RecordUpstreamEOF(clientId, strconv.Itoa(origin), expected)
+		err = sw.act(clientId, res)
 	} else {
 		err = sw.handleDataMessage(clientId, items)
+		if err == nil {
+			res := sw.tracker.RecordData(clientId)
+			err = sw.act(clientId, res)
+		}
 	}
 	if err != nil {
 		slog.Error("While handling words batch", "client", clientId, "err", err)
@@ -132,9 +142,13 @@ func (sw *SplitWords) handleControlMessage(msg middleware.Message, ack func(), n
 	}
 	slog.Debug("report received", "client", clientId, "origin", replicaId, "received", received, "eofs", eofs, "expected", expected)
 
-	report := stageeof.Report{Received: received, EOFs: eofs, Expected: expected}
-	err = sw.handleReport(clientId, replicaId, report)
-	if err != nil {
+	res := sw.tracker.HandleReport(clientId, stagesync.Report{
+		ReplicaID: replicaId,
+		Received:  received,
+		Eofs:      eofs,
+		Expected:  expected,
+	})
+	if err := sw.act(clientId, res); err != nil {
 		slog.Error("While handling control message", "client", clientId, "err", err)
 		nack()
 		return
@@ -142,60 +156,35 @@ func (sw *SplitWords) handleControlMessage(msg middleware.Message, ack func(), n
 	ack()
 }
 
-// handleEndOfRecordMessage marks the client as closed for this replica and broadcasts a report.
-func (sw *SplitWords) handleEndOfRecordMessage(clientId string, expected uint32) error {
-	slog.Info("EOF received", "client", clientId, "expected", expected)
-
-	sw.mu.Lock()
-	defer sw.mu.Unlock()
-
-	if sw.isFinished(clientId) {
-		slog.Warn("EOF for an already finished client", "client", clientId)
-		return nil
-	}
-
-	p := sw.getPartial(clientId)
-	next := p.eof.EOF(expected)
-	if err := sw.sendReport(clientId, next.Report()); err != nil {
-		return fmt.Errorf("while sending report: %w", err)
-	}
-	p.eof = next
-	return nil
-}
-
-// handleReport merges reports from peers. When totals match, it flushes EOFs to downstream partitions.
-func (sw *SplitWords) handleReport(clientId string, replicaId int, report stageeof.Report) error {
-	sw.mu.Lock()
-	defer sw.mu.Unlock()
-
-	if sw.isFinished(clientId) {
-		return nil
-	}
-
-	p := sw.getPartial(clientId)
-	next, publish, done := p.eof.Merge(replicaId, report)
-	if publish {
-		if err := sw.sendReport(clientId, next.Report()); err != nil {
-			return err
+func (sw *SplitWords) act(clientId string, res stagesync.Result) error {
+	if res.Broadcast != nil {
+		if err := sw.sendReport(clientId, res.Broadcast); err != nil {
+			return fmt.Errorf("while sending report: %w", err)
 		}
 	}
-	p.eof = next
-	if !done {
+	if !res.Closed {
 		return nil
 	}
 
-	slog.Info("client flushed", "client", clientId, "report", p.eof.Report(), "sent", p.sentPartition)
-	if err := sw.sendEOFs(clientId, p); err != nil {
+	sw.mu.Lock()
+	p := sw.getPartial(clientId)
+	sentPartition := make(map[int]uint32, len(p.sentPartition))
+	for k, v := range p.sentPartition {
+		sentPartition[k] = v
+	}
+	delete(sw.clientPartials, clientId)
+	sw.mu.Unlock()
+
+	slog.Info("client flushed", "client", clientId, "sent", sentPartition)
+	if err := sw.sendEOFs(clientId, sentPartition); err != nil {
 		return err
 	}
-
-	delete(sw.clientPartials, clientId)
-	sw.finishedClients[clientId] = struct{}{}
+	sw.tracker.Finish(clientId)
 	return nil
 }
 
-func (sw *SplitWords) sendReport(clientId string, r stageeof.Report) error {
-	message, err := inner.SerializeStageEOF(clientId, sw.id, r.Received, r.EOFs, r.Expected)
+func (sw *SplitWords) sendReport(clientId string, r *stagesync.Report) error {
+	message, err := inner.SerializeStageEOF(clientId, r.ReplicaID, r.Received, r.Eofs, r.Expected)
 	if err != nil {
 		return err
 	}
@@ -205,10 +194,10 @@ func (sw *SplitWords) sendReport(clientId string, r stageeof.Report) error {
 
 // sendEOFs sends the EOF of this replica to every partition.
 // Each partition worker expects one EOF per split_words replica with its expected batch count.
-func (sw *SplitWords) sendEOFs(clientId string, p *partial) error {
+func (sw *SplitWords) sendEOFs(clientId string, sentPartition map[int]uint32) error {
 	for partition := 0; partition < sw.partitionsR; partition++ {
 		partitionKey := sw.partitionKey(partition)
-		msg, err := inner.SerializeSplitWordsBatch(clientId, sw.id, nil, true, p.sentPartition[partition])
+		msg, err := inner.SerializeSplitWordsBatch(clientId, sw.id, nil, true, sentPartition[partition])
 		if err != nil {
 			return err
 		}
@@ -223,7 +212,7 @@ func (sw *SplitWords) handleDataMessage(clientId string, items []inner.Tokenized
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
 
-	if sw.isFinished(clientId) {
+	if sw.tracker.IsFinished(clientId) {
 		slog.Warn("Data for an already finished client", "client", clientId)
 		return nil
 	}
@@ -235,6 +224,10 @@ func (sw *SplitWords) handleDataMessage(clientId string, items []inner.Tokenized
 
 	for _, item := range items {
 		lang := strings.ToLower(strings.TrimSpace(item.Language))
+		// Q3 only queries words in en and fr
+		if lang != "en" && lang != "fr" {
+			continue
+		}
 		for _, word := range item.Words {
 			word = strings.TrimSpace(word)
 			if word == "" {
@@ -285,13 +278,6 @@ func (sw *SplitWords) handleDataMessage(clientId string, items []inner.Tokenized
 		pState.sentPartition[partition]++
 	}
 
-	next, publish := pState.eof.Received()
-	if publish {
-		if err := sw.sendReport(clientId, next.Report()); err != nil {
-			return err
-		}
-	}
-	pState.eof = next
 	return nil
 }
 
@@ -305,17 +291,11 @@ func (sw *SplitWords) partitionKey(p int) string {
 	return fmt.Sprintf("%s_%d", sw.splitWordsPrefix, p)
 }
 
-func (sw *SplitWords) isFinished(clientId string) bool {
-	_, ok := sw.finishedClients[clientId]
-	return ok
-}
-
 func (sw *SplitWords) getPartial(clientId string) *partial {
 	p, ok := sw.clientPartials[clientId]
 	if !ok {
 		p = &partial{
 			sentPartition: make(map[int]uint32),
-			eof:           stageeof.New(sw.tokenizerAmount),
 		}
 		sw.clientPartials[clientId] = p
 	}
@@ -332,4 +312,3 @@ func (sw *SplitWords) closeAll() {
 		}
 	}
 }
-

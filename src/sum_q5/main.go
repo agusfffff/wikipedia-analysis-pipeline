@@ -36,9 +36,9 @@ func loadConfig() (sum.SumConfig, error) {
 		return sum.SumConfig{}, errors.New("SUM_PREFIX environment variable is required")
 	}
 
-	joinAmount, err := strconv.Atoi(os.Getenv("JOIN_AMOUNT"))
-	if err != nil || joinAmount <= 0 {
-		return sum.SumConfig{}, errors.New("JOIN_AMOUNT environment variable is required and must be a positive number")
+	joinQuantity, err := strconv.Atoi(os.Getenv("JOIN_QUANTITY"))
+	if err != nil || joinQuantity <= 0 {
+		return sum.SumConfig{}, errors.New("JOIN_QUANTITY environment variable is required and must be a positive number")
 	}
 
 	joinPrefix := os.Getenv("JOIN_PREFIX")
@@ -46,20 +46,20 @@ func loadConfig() (sum.SumConfig, error) {
 		return sum.SumConfig{}, errors.New("JOIN_PREFIX environment variable is required")
 	}
 
-	countWordsAmount, err := strconv.Atoi(os.Getenv("COUNT_WORDS_AMOUNT"))
-	if err != nil || countWordsAmount <= 0 {
-		return sum.SumConfig{}, errors.New("COUNT_WORDS_AMOUNT environment variable is required and must be a positive number")
+	countWordsQuantity, err := strconv.Atoi(os.Getenv("COUNT_WORDS_QUANTITY"))
+	if err != nil || countWordsQuantity <= 0 {
+		return sum.SumConfig{}, errors.New("COUNT_WORDS_QUANTITY environment variable is required and must be a positive number")
 	}
 
 	return sum.SumConfig{
-		Id:               id,
-		MomHost:          momHost,
-		MomPort:          momPort,
-		InputQueue:       inputQueue,
-		SumPrefix:        sumPrefix,
-		JoinAmount:       joinAmount,
-		JoinPrefix:       joinPrefix,
-		CountWordsAmount: countWordsAmount,
+		Id:                 id,
+		MomHost:            momHost,
+		MomPort:            momPort,
+		InputQueue:         inputQueue,
+		SumPrefix:          sumPrefix,
+		JoinQuantity:       joinQuantity,
+		JoinPrefix:         joinPrefix,
+		CountWordsQuantity: countWordsQuantity,
 	}, nil
 }
 
