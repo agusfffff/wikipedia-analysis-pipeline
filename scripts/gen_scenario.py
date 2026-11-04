@@ -13,6 +13,8 @@ etapas stateful reciben ademas la cantidad de sus productores upstream para
 la coordinacion de EOF (stagesync):
   - results_q1 espera PARSER_QUANTITY closure reports
   - results_q2 espera PARSER_QUANTITY closure reports (reenviados por el downloader)
+  - sum_q4 espera TOKENIZER_QUANTITY EOFs y los top20_reducer esperan SUM_Q4_QUANTITY
+  - top20_joiner espera PARTITIONS_R parciales y reparte por TOP20_JOINER_QUANTITY
   - sum_q5 espera COUNT_WORDS_QUANTITY EOFs y reparte entre AVG_JOINER_QUANTITY joiners
   - avg_joiner espera SUM_Q5_QUANTITY parciales
 """
@@ -32,6 +34,8 @@ DEFAULTS = {
     "IMAGES_DOWNLOADER_QUANTITY": 1,
     "SPLIT_WORDS_QUANTITY": 1,
     "PARTITIONS_R": 2,
+    "SUM_Q4_QUANTITY": 1,
+    "TOP20_JOINER_QUANTITY": 1,
     "COUNT_WORDS_QUANTITY": 1,
     "SUM_Q5_QUANTITY": 1,
     "AVG_JOINER_QUANTITY": 1,
@@ -225,27 +229,36 @@ def build_services(cfg):
             "RESULTS_EXCHANGE=results",
         ])
 
-    for i in range(1, cfg["SPLIT_WORDS_QUANTITY"] + 1):
+    for i in range(1, cfg["SUM_Q4_QUANTITY"] + 1):
         services[f"sum_q4_{i}"] = node("sum_q4", RABBIT_ENV + [
             "WORDS_EXCHANGE=Words",
-            "SUM_PARTIALS_EXCHANGE=sum_partials",
-            f"PARTITIONS_R={r}",
+            "WORDS_QUEUE=words.sum_q4",
+            "SUM_PREFIX=sum_q4",
+            f"TOKENIZER_AMOUNT={cfg['TOKENIZER_QUANTITY']}",
+            "TOP20_PREFIX=top20",
+            f"TOP20_AMOUNT={r}",
+            f"REPLICA_ID={i}",
+            "LOG_LEVEL=info",
         ])
 
     for j in range(r):
         services[f"top20_reducer_{j}"] = node("top20_reducer", RABBIT_ENV + [
-            f"PARTITION_ID={j}",
-            f"PARTITIONS_R={r}",
-            f"QUEUE_NAME=sum_{j}",
-            "SUM_PARTIALS_EXCHANGE=sum_partials",
-            "TOP20_PARCIAL_QUEUE=top20_parcial",
+            f"REPLICA_ID={j + 1}",
+            "TOP20_PREFIX=top20",
+            f"SUM_AMOUNT={cfg['SUM_Q4_QUANTITY']}",
+            "JOIN_PREFIX=top20_join",
+            f"JOIN_AMOUNT={cfg['TOP20_JOINER_QUANTITY']}",
+            "LOG_LEVEL=info",
         ])
 
-    services["top20_joiner"] = node("top20_joiner", RABBIT_ENV + [
-        "TOP20_PARCIAL_QUEUE=top20_parcial",
-        "RESULTS_EXCHANGE=results",
-        f"PARTITIONS_R={r}",
-    ])
+    for i in range(1, cfg["TOP20_JOINER_QUANTITY"] + 1):
+        services[f"top20_joiner_{i}"] = node("top20_joiner", RABBIT_ENV + [
+            f"REPLICA_ID={i}",
+            "JOIN_PREFIX=top20_join",
+            "RESULTS_EXCHANGE=results",
+            f"TOP20REDUCERS_AMOUNT={r}",
+            "LOG_LEVEL=info",
+        ])
 
     for i in range(1, cfg["COUNT_WORDS_QUANTITY"] + 1):
         services[f"count_words_{i}"] = node("count_words", RABBIT_ENV + [
