@@ -24,7 +24,7 @@ func TestJoinReceivesPartialSsFromNSums(t *testing.T) {
 		Id:               1,
 		JoinPrefix:       "agg",
 		PromedioExchange: "promedio",
-		SumAmount:        3,
+		SumQuantity:      3,
 	}, input, filters)
 
 	var wg sync.WaitGroup
@@ -77,7 +77,7 @@ func TestJoinIgnoresDuplicatedPartialFromSameSum(t *testing.T) {
 		Id:               1,
 		JoinPrefix:       "agg",
 		PromedioExchange: "promedio",
-		SumAmount:        2,
+		SumQuantity:      2,
 	}, input, filters)
 
 	var wg sync.WaitGroup
@@ -117,7 +117,7 @@ func TestJoinRequeuesPartialWhenSendFailsAndSendsAverageOnce(t *testing.T) {
 		Id:               1,
 		JoinPrefix:       "agg",
 		PromedioExchange: "promedio",
-		SumAmount:        2,
+		SumQuantity:      2,
 	}, input, filters)
 
 	var wg sync.WaitGroup

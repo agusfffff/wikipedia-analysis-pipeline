@@ -1,9 +1,12 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"math/rand"
 	"net"
+	"strings"
 	"time"
 
 	"tp-wikimedia/common/messageprotocol/external"
@@ -14,6 +17,38 @@ type GatewayInfo struct {
 	Host     string
 	Port     int
 	ClientID string
+}
+
+// gatewayAddrs expands a gateway host list ("gw1,gw2" with GATEWAY_HOSTS) into
+// dial addresses, in a per-process random order so clients spread across the
+// gateways instead of hammering the first one.
+func gatewayAddrs(info *GatewayInfo) []string {
+	hosts := strings.Split(info.Host, ",")
+	rand.Shuffle(len(hosts), func(i, j int) { hosts[i], hosts[j] = hosts[j], hosts[i] })
+	addrs := make([]string, 0, len(hosts))
+	for _, host := range hosts {
+		host = strings.TrimSpace(host)
+		if host != "" {
+			addrs = append(addrs, fmt.Sprintf("%s:%d", host, info.Port))
+		}
+	}
+	return addrs
+}
+
+// dialAnyGateway tries every host:port address in order and returns the first
+// connection a gateway accepts. When all of them refuse, it returns the last
+// error seen.
+func dialAnyGateway(ctx context.Context, addrs []string) (net.Conn, error) {
+	var dialer net.Dialer
+	var lastErr error
+	for _, addr := range addrs {
+		conn, err := dialer.DialContext(ctx, "tcp", addr)
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
 }
 
 // DiscoverGateway contacts the Router service to obtain an assigned Gateway endpoint
@@ -31,7 +66,6 @@ func DiscoverGateway(cfg Config) (*GatewayInfo, error) {
 			ClientID: clientID,
 		}, nil
 	}
-
 	routerAddr := fmt.Sprintf("%s:%d", cfg.RouterHost, cfg.RouterPort)
 	conn, err := net.DialTimeout("tcp", routerAddr, 5*time.Second)
 	if err != nil {
@@ -71,4 +105,3 @@ func DiscoverGateway(cfg Config) (*GatewayInfo, error) {
 		ClientID: assignedClientID,
 	}, nil
 }
-

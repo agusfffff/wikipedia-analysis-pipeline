@@ -15,17 +15,23 @@ import (
 // IngestionHandler handles the incoming article stream from a client session.
 type IngestionHandler struct {
 	publisher middleware.Middleware
+	sourceID  string
 }
 
-// NewIngestionHandler creates a new IngestionHandler instance.
-func NewIngestionHandler(publisher middleware.Middleware) *IngestionHandler {
-	return &IngestionHandler{publisher: publisher}
+// NewIngestionHandler creates a new IngestionHandler instance. sourceID
+// identifies this gateway in the EOF it forwards (for upstream deduplication
+// at the parser stage).
+func NewIngestionHandler(publisher middleware.Middleware, sourceID string) *IngestionHandler {
+	return &IngestionHandler{publisher: publisher, sourceID: sourceID}
 }
 
 // HandleClientIngestion reads raw article batches from the client, transforms them
 // from 19 fields to 7 columns, publishes them to RabbitMQ, and returns ACKs.
-// It terminates when MsgEndOfRecords is received and forwarded as an EOF batch.
-func (h *IngestionHandler) HandleClientIngestion(session *ClientSession) error {
+// It terminates when MsgEndOfRecords is received and forwarded as an EOF message
+// announcing the total amount of batches published (alreadySent counts batches
+// processed before this call, e.g. a first batch read during the handshake).
+func (h *IngestionHandler) HandleClientIngestion(session *ClientSession, alreadySent int) error {
+	sentBatches := alreadySent
 	for {
 		msgType, err := external.ReadMsgType(session.Conn)
 		if err != nil {
@@ -45,14 +51,15 @@ func (h *IngestionHandler) HandleClientIngestion(session *ClientSession) error {
 			if err := h.ProcessBatch(session, rawArticles); err != nil {
 				return err
 			}
+			sentBatches++
 
 		case external.MsgEndOfRecords:
 			log.Printf("[Gateway] Received EndOfRecords from client %s. Forwarding EOF to pipeline...", session.ID)
 
-			// Forward EOF batch to RabbitMQ
-			eofMsg, err := inner.SerializeArticlesBatch(session.ID, nil, true)
+			// Forward EOF message to RabbitMQ, announcing the batch total
+			eofMsg, err := inner.SerializeArticlesEOF(session.ID, h.sourceID, uint32(sentBatches))
 			if err != nil {
-				return fmt.Errorf("error serializing EOF batch for client %s: %w", session.ID, err)
+				return fmt.Errorf("error serializing EOF message for client %s: %w", session.ID, err)
 			}
 
 			if err := h.publisher.Send(*eofMsg); err != nil {
@@ -93,4 +100,3 @@ func (h *IngestionHandler) ProcessBatch(session *ClientSession, rawArticles []mo
 	}
 	return nil
 }
-

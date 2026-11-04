@@ -1,0 +1,258 @@
+package q2
+
+import (
+	"bytes"
+	"fmt"
+	"log/slog"
+	"strconv"
+	"strings"
+	"sync"
+
+	"tp-wikimedia/common/messageprotocol/external"
+	"tp-wikimedia/common/messageprotocol/inner"
+	"tp-wikimedia/common/middleware"
+	"tp-wikimedia/common/model"
+	"tp-wikimedia/common/shutdown"
+	"tp-wikimedia/common/stagesync"
+)
+
+// ControlEOFKey is the key every replica binds its control queue to, so each
+// report reaches all of them.
+const ControlEOFKey = "eof"
+
+// ResultsQ2 accumulates the biography articles with their downloaded images
+// of each client and flushes them as Query2 results once the parser stage
+// closed the client: every parser replica's closure report passed through
+// the downloader to this node's queue, and each replica of this node saw
+// them all through the control broadcast. The closure reports announce how
+// many batches each parser published for Q2; this node closes the client
+// when every report arrived and the messages it counted match the announced
+// total.
+type ResultsQ2 struct {
+	input   middleware.Middleware
+	output  middleware.Middleware
+	control middleware.Middleware
+	tracker *stagesync.Tracker
+	mu      sync.Mutex
+	state   map[string][]model.Q2Result
+}
+
+func New(input, output, control middleware.Middleware, replicaID, parserQuantity int) *ResultsQ2 {
+	return &ResultsQ2{
+		input:   input,
+		output:  output,
+		control: control,
+		tracker: stagesync.New(replicaID, parserQuantity),
+		state:   make(map[string][]model.Q2Result),
+	}
+}
+
+func (r *ResultsQ2) Run() error {
+	shutdown.StopConsumingOnSignal(r.input)
+	shutdown.StopConsumingOnSignal(r.control)
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		if err := r.control.StartConsuming(r.handleControlMessage); err != nil {
+			slog.Error("while consuming control exchange", "err", err)
+		}
+	})
+
+	err := r.input.StartConsuming(r.handleMessage)
+
+	if stopErr := r.control.StopConsuming(); stopErr != nil {
+		slog.Error("while stopping control consumer", "err", stopErr)
+	}
+	wg.Wait()
+	return err
+}
+
+func (r *ResultsQ2) handleMessage(msg middleware.Message, ack func(), nack func()) {
+	if err := r.process(msg); err != nil {
+		slog.Error("processing message, will be requeued", "err", err)
+		nack()
+		return
+	}
+	ack()
+}
+
+// process dispatches an input message by its type: Q2 results accumulate
+// towards the client's results, StageEOF messages are the downloader stage's
+// closure reports.
+func (r *ResultsQ2) process(msg middleware.Message) error {
+	if len(msg.Body) == 0 {
+		return fmt.Errorf("empty message")
+	}
+
+	switch msg.Body[0] {
+	case inner.MsgQueryResult:
+		clientID, queryID, isEnd, payload, err := inner.DeserializeQueryResult(&msg)
+		if err != nil {
+			return fmt.Errorf("deserializing query result: %w", err)
+		}
+		if queryID != model.Query2 {
+			slog.Warn("result for another query, dropping", "client", clientID, "query", queryID)
+			return nil
+		}
+		if isEnd {
+			slog.Warn("end marker received upstream, ignoring", "client", clientID)
+			return nil
+		}
+		if err := r.accumulate(clientID, payload); err != nil {
+			return err
+		}
+		res := r.tracker.RecordData(clientID)
+		return r.act(clientID, res)
+
+	case inner.MsgParsedEOF:
+		clientID, replicaID, _, bio, _, err := inner.DeserializeParsedEOF(&msg)
+		if err != nil {
+			return fmt.Errorf("deserializing ParsedEOF: %w", err)
+		}
+		slog.Info("ParsedEOF received", "client", clientID, "parser", replicaID, "bio", bio)
+		// the closure report is forwarded to every replica through the control
+		// broadcast (see act), so each one can match the announced batch
+		// count against the messages it received
+		res := r.tracker.RecordUpstreamEOF(clientID, strconv.Itoa(replicaID), bio)
+		return r.act(clientID, res)
+
+	default:
+		slog.Warn("unknown message type, dropping", "type", msg.Body[0])
+		return nil
+	}
+}
+
+// accumulate must be idempotent under redelivery: results are keyed by URL so
+// a republished result overwrites its previous entry instead of duplicating.
+func (r *ResultsQ2) accumulate(clientID, payload string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.tracker.IsFinished(clientID) {
+		slog.Warn("data for an already finished client, dropping", "client", clientID)
+		return nil
+	}
+
+	reader := bytes.NewReader([]byte(payload))
+	for reader.Len() > 0 {
+		if _, err := external.ReadMsgType(reader); err != nil {
+			return fmt.Errorf("reading result payload: %w", err)
+		}
+		result, err := external.ReadResultQ2(reader)
+		if err != nil {
+			return fmt.Errorf("decoding Q2 result payload: %w", err)
+		}
+		r.state[clientID] = upsert(r.state[clientID], *result)
+	}
+	return nil
+}
+
+func upsert(results []model.Q2Result, result model.Q2Result) []model.Q2Result {
+	for i := range results {
+		if results[i].URL == result.URL {
+			results[i] = result
+			return results
+		}
+	}
+	return append(results, result)
+}
+
+func (r *ResultsQ2) handleControlMessage(msg middleware.Message, ack func(), nack func()) {
+	if err := r.handleReportMessage(msg); err != nil {
+		slog.Error("while handling report", "err", err)
+		nack()
+		return
+	}
+	ack()
+}
+
+func (r *ResultsQ2) handleReportMessage(msg middleware.Message) error {
+	clientID, replicaID, received, eofs, expected, err := inner.DeserializeStageEOF(&msg)
+	if err != nil {
+		slog.Error("while deserializing report", "client", clientID, "err", err)
+		return nil
+	}
+	slog.Debug("report received", "client", clientID, "origin", replicaID, "received", received, "eofs", eofs, "expected", expected)
+
+	res := r.tracker.HandleReport(clientID, stagesync.Report{ReplicaID: replicaID, Received: received, Eofs: eofs, Expected: expected})
+	return r.act(clientID, res)
+}
+
+// act publishes the report broadcast and, when the tracker closed the client,
+// flushes the accumulated results.
+func (r *ResultsQ2) act(clientID string, res stagesync.Result) error {
+	if res.Broadcast != nil {
+		if err := r.publishReport(clientID, res.Broadcast); err != nil {
+			return err
+		}
+	}
+	if !res.Closed {
+		return nil
+	}
+	slog.Info("client closed, flushing Q2 results", "client", clientID)
+	return r.flush(clientID)
+}
+
+// flush publishes every accumulated result of clientID to the results
+// exchange followed by the end-of-query marker, then drops the client's
+// state. Results are routed to the gateway that owns the client, identified
+// by the client ID prefix (see the gateway handshake). On publish error the
+// state is kept and the error is returned so the caller requeues the
+// triggering message.
+func (r *ResultsQ2) flush(clientID string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	key := gatewayKey(clientID)
+	for _, result := range r.state[clientID] {
+		msg, err := r.serializeResult(clientID, result)
+		if err != nil {
+			return err
+		}
+		if err := r.output.SendWithKey(*msg, key); err != nil {
+			return fmt.Errorf("publishing Q2 result for client %s: %w", clientID, err)
+		}
+	}
+
+	endMsg, err := inner.SerializeQueryResult(clientID, model.Query2, true, "")
+	if err != nil {
+		return fmt.Errorf("serializing end of Query2 for client %s: %w", clientID, err)
+	}
+	if err := r.output.SendWithKey(*endMsg, key); err != nil {
+		return fmt.Errorf("publishing end of Query2 for client %s: %w", clientID, err)
+	}
+
+	delete(r.state, clientID)
+	r.tracker.Finish(clientID)
+	return nil
+}
+
+// gatewayKey extracts the routing key that identifies the gateway owning the
+// client: the prefix of the client ID up to the first ":". Clients without a
+// prefix (e.g. in unit tests) route by their whole ID.
+func gatewayKey(clientID string) string {
+	if before, _, ok := strings.Cut(clientID, ":"); ok {
+		return before
+	}
+	return clientID
+}
+
+func (r *ResultsQ2) publishReport(clientID string, rep *stagesync.Report) error {
+	msg, err := inner.SerializeStageEOF(clientID, rep.ReplicaID, rep.Received, rep.Eofs, rep.Expected)
+	if err != nil {
+		return err
+	}
+	return r.control.SendWithKey(*msg, ControlEOFKey)
+}
+
+func (r *ResultsQ2) serializeResult(clientID string, result model.Q2Result) (*middleware.Message, error) {
+	var buf bytes.Buffer
+	if err := external.WriteResultQ2(&buf, &result); err != nil {
+		return nil, fmt.Errorf("serializing Q2 result payload: %w", err)
+	}
+	msg, err := inner.SerializeQueryResult(clientID, model.Query2, false, buf.String())
+	if err != nil {
+		return nil, fmt.Errorf("serializing Q2 result message: %w", err)
+	}
+	return msg, nil
+}

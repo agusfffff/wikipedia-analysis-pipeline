@@ -7,21 +7,23 @@ import (
 
 // Message type identifiers for inner binary protocol.
 const (
-	InnerMsgArticlesBatch      byte = 0x01
-	InnerMsgBioBatch           byte = 0x02
-	InnerMsgImageDownloadBatch byte = 0x03
-	InnerMsgAbstractBatch      byte = 0x04
-	InnerMsgWordsBatch         byte = 0x05
-	InnerMsgSplitWordsBatch    byte = 0x06
-	InnerMsgSumQ4Batch         byte = 0x07
-	InnerMsgTop20LocalBatch    byte = 0x08
-	InnerMsgCountWordsBatch    byte = 0x09
-	InnerMsgSumQ5Partial       byte = 0x0A
-	InnerMsgAverageBroadcast   byte = 0x0B
-	InnerMsgQueryResult        byte = 0x0C
-	InnerMsgStageEOF           byte = 0x0D
-	InnerMsgCountWordsSum      byte = 0x0E
-	InnerMsgDownloadPause      byte = 0x0F
+	MsgArticlesBatch       byte = 0x01
+	MsgAbstractItem        byte = 0x04
+	MsgWordsBatch          byte = 0x05
+	MsgSplitWordsBatch     byte = 0x06
+	MsgSumQ4Batch          byte = 0x07
+	MsgTop20LocalBatch     byte = 0x08
+	MsgCountWordsBatch     byte = 0x09
+	MsgSumQ5Partial        byte = 0x0A
+	MsgAverageBroadcast    byte = 0x0B
+	MsgQueryResult         byte = 0x0C
+	MsgStageEOF            byte = 0x0D
+	MsgWordItem            byte = 0x0E
+	MsgParsedArticle       byte = 0x0F
+	MsgParsedArticlesBatch byte = 0x10
+	MsgParsedEOF           byte = 0x11
+	MsgCountWordsSum       byte = 0x12
+	MsgDownloadPause       byte = 0x13
 )
 
 // MessageType returns the type identifier of a message, so a consumer that receives
@@ -37,10 +39,23 @@ func MessageType(message *middleware.Message) byte {
 
 // SerializeArticlesBatch serializes a batch of articles in binary format.
 func SerializeArticlesBatch(clientID string, articles []model.Article, isEOF bool) (*middleware.Message, error) {
+	return serializeArticlesBatch(clientID, articles, isEOF, 0, "")
+}
+
+// SerializeArticlesEOF serializes the end of a client's article stream in
+// binary format. sourceID identifies the gateway that handled the client and
+// expected is the total amount of batches it published for the client.
+func SerializeArticlesEOF(clientID, sourceID string, expected uint32) (*middleware.Message, error) {
+	return serializeArticlesBatch(clientID, nil, true, expected, sourceID)
+}
+
+func serializeArticlesBatch(clientID string, articles []model.Article, isEOF bool, expected uint32, sourceID string) (*middleware.Message, error) {
 	w := newBinaryWriter()
-	w.WriteByte(InnerMsgArticlesBatch)
+	w.WriteByte(MsgArticlesBatch)
 	w.WriteString(clientID)
 	w.WriteBool(isEOF)
+	w.WriteUint32(expected)
+	w.WriteString(sourceID)
 	w.WriteUint32(uint32(len(articles)))
 
 	for _, art := range articles {
@@ -56,15 +71,19 @@ func SerializeArticlesBatch(clientID string, articles []model.Article, isEOF boo
 	return w.ToMessage(), nil
 }
 
-// DeserializeArticlesBatch extracts articles from a binary middleware message.
-func DeserializeArticlesBatch(message *middleware.Message) (string, []model.Article, bool, error) {
+// DeserializeArticlesBatch extracts articles and stream metadata from a binary
+// middleware message. For EOF messages, expected and sourceID carry the
+// announced batch total and the id of the producer that closed the stream.
+func DeserializeArticlesBatch(message *middleware.Message) (string, []model.Article, bool, uint32, string, error) {
 	r := newBinaryReader([]byte(message.Body))
-	if err := r.ExpectByte(InnerMsgArticlesBatch); err != nil {
-		return "", nil, false, err
+	if err := r.ExpectByte(MsgArticlesBatch); err != nil {
+		return "", nil, false, 0, "", err
 	}
 
 	clientID := r.ReadString()
 	isEOF := r.ReadBool()
+	expected := r.ReadUint32()
+	sourceID := r.ReadString()
 	count := r.ReadUint32()
 
 	articles := make([]model.Article, count)
@@ -80,158 +99,132 @@ func DeserializeArticlesBatch(message *middleware.Message) (string, []model.Arti
 		}
 	}
 	if err := r.Err(); err != nil {
-		return "", nil, false, err
+		return "", nil, false, 0, "", err
 	}
-	return clientID, articles, isEOF, nil
+	return clientID, articles, isEOF, expected, sourceID, nil
 }
 
-// Bio Batch (Parser -> Bio queue -> FilterBio)
+// Abstract Item (Parser -> Abstract queue -> Tokenizer)
 
-// SerializeBioBatch serializes bio candidate items in binary format.
-func SerializeBioBatch(clientID string, items []BioItem, isEOF bool) (*middleware.Message, error) {
+// SerializeAbstractItem serializes a single article abstract in binary format.
+func SerializeAbstractItem(clientID string, item AbstractItem) (*middleware.Message, error) {
 	w := newBinaryWriter()
-	w.WriteByte(InnerMsgBioBatch)
+	w.WriteByte(MsgAbstractItem)
 	w.WriteString(clientID)
-	w.WriteBool(isEOF)
-	w.WriteUint32(uint32(len(items)))
-
-	for _, item := range items {
-		w.WriteString(item.Name)
-		w.WriteString(item.URL)
-		w.WriteString(item.ImageURL)
-		w.WriteString(item.Sections)
-	}
+	w.WriteBool(false)
+	w.WriteUint32(0)
+	writeAbstractItem(w, item)
 
 	return w.ToMessage(), nil
 }
 
-// DeserializeBioBatch extracts bio items from a binary middleware message.
-func DeserializeBioBatch(message *middleware.Message) (string, []BioItem, bool, error) {
-	r := newBinaryReader([]byte(message.Body))
-	if err := r.ExpectByte(InnerMsgBioBatch); err != nil {
-		return "", nil, false, err
-	}
-
-	clientID := r.ReadString()
-	isEOF := r.ReadBool()
-	count := r.ReadUint32()
-
-	items := make([]BioItem, count)
-	for i := 0; i < int(count); i++ {
-		items[i] = BioItem{
-			Name:     r.ReadString(),
-			URL:      r.ReadString(),
-			ImageURL: r.ReadString(),
-			Sections: r.ReadString(),
-		}
-	}
-	if err := r.Err(); err != nil {
-		return "", nil, false, err
-	}
-	return clientID, items, isEOF, nil
-}
-
-// Image Download Batch (FilterBio -> Images queue -> ImageDownloader)
-
-// SerializeImageDownloadBatch serializes biography articles in binary format.
-// expected is only meaningful when isEOF: the number of data batches sent for the client.
-func SerializeImageDownloadBatch(clientID string, items []ImageDownloadItem, isEOF bool, expected uint32) (*middleware.Message, error) {
+// SerializeAbstractEOF serializes the client's end of abstract stream in binary format.
+// totalArticles is the amount of articles with abstract the client announced.
+func SerializeAbstractEOF(clientID string, totalArticles uint32) (*middleware.Message, error) {
 	w := newBinaryWriter()
-	w.WriteByte(InnerMsgImageDownloadBatch)
+	w.WriteByte(MsgAbstractItem)
 	w.WriteString(clientID)
-	w.WriteBool(isEOF)
-	w.WriteUint32(expected)
-	w.WriteUint32(uint32(len(items)))
-
-	for _, item := range items {
-		w.WriteString(item.Name)
-		w.WriteString(item.URL)
-		w.WriteString(item.ImageURL)
-	}
+	w.WriteBool(true)
+	w.WriteUint32(totalArticles)
 
 	return w.ToMessage(), nil
 }
 
-// DeserializeImageDownloadBatch extracts image download items from a binary middleware message.
-func DeserializeImageDownloadBatch(message *middleware.Message) (string, []ImageDownloadItem, bool, uint32, error) {
+// DeserializeAbstractItem extracts a single abstract item from a binary middleware message.
+func DeserializeAbstractItem(message *middleware.Message) (string, AbstractItem, bool, uint32, error) {
 	r := newBinaryReader([]byte(message.Body))
-	if err := r.ExpectByte(InnerMsgImageDownloadBatch); err != nil {
-		return "", nil, false, 0, err
+	if err := r.ExpectByte(MsgAbstractItem); err != nil {
+		return "", AbstractItem{}, false, 0, err
 	}
 
 	clientID := r.ReadString()
 	isEOF := r.ReadBool()
-	expected := r.ReadUint32()
-	count := r.ReadUint32()
+	totalArticles := r.ReadUint32()
 
-	items := make([]ImageDownloadItem, count)
-	for i := 0; i < int(count); i++ {
-		items[i] = ImageDownloadItem{
-			Name:     r.ReadString(),
-			URL:      r.ReadString(),
-			ImageURL: r.ReadString(),
-		}
+	var item AbstractItem
+	if !isEOF {
+		item = readAbstractItem(r)
 	}
 	if err := r.Err(); err != nil {
-		return "", nil, false, 0, err
+		return "", AbstractItem{}, false, 0, err
 	}
-	return clientID, items, isEOF, expected, nil
+	return clientID, item, isEOF, totalArticles, nil
 }
 
-// Abstract Batch (Parser -> Abstract queue -> Tokenizer)
+func writeAbstractItem(w *binaryWriter, item AbstractItem) {
+	w.WriteString(item.URL)
+	w.WriteString(item.Language)
+	w.WriteString(item.DateModified)
+	w.WriteString(item.Abstract)
+	w.WriteUint32(item.ArticleNumber)
+	w.WriteUint32(item.TotalArticles)
+}
 
-// SerializeAbstractBatch serializes articles with abstracts in binary format.
-func SerializeAbstractBatch(clientID string, items []AbstractItem, isEOF bool) (*middleware.Message, error) {
-	w := newBinaryWriter()
-	w.WriteByte(InnerMsgAbstractBatch)
-	w.WriteString(clientID)
-	w.WriteBool(isEOF)
-	w.WriteUint32(uint32(len(items)))
-
-	for _, item := range items {
-		w.WriteString(item.URL)
-		w.WriteString(item.Language)
-		w.WriteString(item.DateModified)
-		w.WriteString(item.Abstract)
+func readAbstractItem(r *binaryReader) AbstractItem {
+	return AbstractItem{
+		URL:           r.ReadString(),
+		Language:      r.ReadString(),
+		DateModified:  r.ReadString(),
+		Abstract:      r.ReadString(),
+		ArticleNumber: r.ReadUint32(),
+		TotalArticles: r.ReadUint32(),
 	}
+}
+
+// Word Item (Tokenizer -> Words exchange fanout -> Q3, Q4, Q5)
+
+// SerializeWordItem serializes a single tokenized word with its article and word numbering.
+func SerializeWordItem(clientID string, item WordItem) (*middleware.Message, error) {
+	w := newBinaryWriter()
+	w.WriteByte(MsgWordItem)
+	w.WriteString(clientID)
+	w.WriteString(item.URL)
+	w.WriteString(item.Language)
+	w.WriteString(item.DateModified)
+	w.WriteString(item.Word)
+	w.WriteUint32(item.ArticleNumber)
+	w.WriteUint32(item.TotalArticles)
+	w.WriteUint32(item.WordNumber)
+	w.WriteUint32(item.TotalWords)
 
 	return w.ToMessage(), nil
 }
 
-// DeserializeAbstractBatch extracts abstract items from a binary middleware message.
-func DeserializeAbstractBatch(message *middleware.Message) (string, []AbstractItem, bool, error) {
+// DeserializeWordItem extracts a single tokenized word from a binary middleware message.
+func DeserializeWordItem(message *middleware.Message) (string, WordItem, error) {
 	r := newBinaryReader([]byte(message.Body))
-	if err := r.ExpectByte(InnerMsgAbstractBatch); err != nil {
-		return "", nil, false, err
+	if err := r.ExpectByte(MsgWordItem); err != nil {
+		return "", WordItem{}, err
 	}
 
 	clientID := r.ReadString()
-	isEOF := r.ReadBool()
-	count := r.ReadUint32()
+	item := WordItem{
+		URL:           r.ReadString(),
+		Language:      r.ReadString(),
+		DateModified:  r.ReadString(),
+		Word:          r.ReadString(),
+		ArticleNumber: r.ReadUint32(),
+		TotalArticles: r.ReadUint32(),
+		WordNumber:    r.ReadUint32(),
+		TotalWords:    r.ReadUint32(),
+	}
 
-	items := make([]AbstractItem, count)
-	for i := 0; i < int(count); i++ {
-		items[i] = AbstractItem{
-			URL:          r.ReadString(),
-			Language:     r.ReadString(),
-			DateModified: r.ReadString(),
-			Abstract:     r.ReadString(),
-		}
-	}
 	if err := r.Err(); err != nil {
-		return "", nil, false, err
+		return "", WordItem{}, err
 	}
-	return clientID, items, isEOF, nil
+	return clientID, item, nil
 }
 
 // Words Batch (Tokenizer -> Words exchange fanout -> Q3, Q4, Q5)
 
 // SerializeWordsBatch serializes tokenized articles in binary format.
+// origin is the Tokenizer replica that sends it.
 // expected is only meaningful when isEOF: the number of data batches sent for the client.
-func SerializeWordsBatch(clientID string, items []TokenizedArticle, isEOF bool, expected uint32) (*middleware.Message, error) {
+func SerializeWordsBatch(clientID string, origin int, items []TokenizedArticle, isEOF bool, expected uint32) (*middleware.Message, error) {
 	w := newBinaryWriter()
-	w.WriteByte(InnerMsgWordsBatch)
+	w.WriteByte(MsgWordsBatch)
 	w.WriteString(clientID)
+	w.WriteUint32(uint32(origin))
 	w.WriteBool(isEOF)
 	w.WriteUint32(expected)
 	w.WriteUint32(uint32(len(items)))
@@ -247,13 +240,14 @@ func SerializeWordsBatch(clientID string, items []TokenizedArticle, isEOF bool, 
 }
 
 // DeserializeWordsBatch extracts tokenized articles from a binary middleware message.
-func DeserializeWordsBatch(message *middleware.Message) (string, []TokenizedArticle, bool, uint32, error) {
+func DeserializeWordsBatch(message *middleware.Message) (string, int, []TokenizedArticle, bool, uint32, error) {
 	r := newBinaryReader([]byte(message.Body))
-	if err := r.ExpectByte(InnerMsgWordsBatch); err != nil {
-		return "", nil, false, 0, err
+	if err := r.ExpectByte(MsgWordsBatch); err != nil {
+		return "", 0, nil, false, 0, err
 	}
 
 	clientID := r.ReadString()
+	origin := int(r.ReadUint32())
 	isEOF := r.ReadBool()
 	expected := r.ReadUint32()
 	count := r.ReadUint32()
@@ -268,9 +262,9 @@ func DeserializeWordsBatch(message *middleware.Message) (string, []TokenizedArti
 		}
 	}
 	if err := r.Err(); err != nil {
-		return "", nil, false, 0, err
+		return "", 0, nil, false, 0, err
 	}
-	return clientID, items, isEOF, expected, nil
+	return clientID, origin, items, isEOF, expected, nil
 }
 
 // Split Words Batch (SplitWords -> split_words exchange -> WordsShared)
@@ -278,7 +272,7 @@ func DeserializeWordsBatch(message *middleware.Message) (string, []TokenizedArti
 // SerializeSplitWordsBatch serializes partitioned words in binary format.
 func SerializeSplitWordsBatch(clientID string, partition int, pairs []WordLanguagesPair, isEOF bool) (*middleware.Message, error) {
 	w := newBinaryWriter()
-	w.WriteByte(InnerMsgSplitWordsBatch)
+	w.WriteByte(MsgSplitWordsBatch)
 	w.WriteString(clientID)
 	w.WriteUint32(uint32(partition))
 	w.WriteBool(isEOF)
@@ -295,7 +289,7 @@ func SerializeSplitWordsBatch(clientID string, partition int, pairs []WordLangua
 // DeserializeSplitWordsBatch extracts split word pairs from a binary middleware message.
 func DeserializeSplitWordsBatch(message *middleware.Message) (string, int, []WordLanguagesPair, bool, error) {
 	r := newBinaryReader([]byte(message.Body))
-	if err := r.ExpectByte(InnerMsgSplitWordsBatch); err != nil {
+	if err := r.ExpectByte(MsgSplitWordsBatch); err != nil {
 		return "", 0, nil, false, err
 	}
 
@@ -322,7 +316,7 @@ func DeserializeSplitWordsBatch(message *middleware.Message) (string, int, []Wor
 // SerializeSumQ4Batch serializes partitioned word counts in binary format.
 func SerializeSumQ4Batch(clientID string, partition int, counts []WordCountPair, isEOF bool) (*middleware.Message, error) {
 	w := newBinaryWriter()
-	w.WriteByte(InnerMsgSumQ4Batch)
+	w.WriteByte(MsgSumQ4Batch)
 	w.WriteString(clientID)
 	w.WriteUint32(uint32(partition))
 	w.WriteBool(isEOF)
@@ -339,7 +333,7 @@ func SerializeSumQ4Batch(clientID string, partition int, counts []WordCountPair,
 // DeserializeSumQ4Batch extracts word count pairs from a binary middleware message.
 func DeserializeSumQ4Batch(message *middleware.Message) (string, int, []WordCountPair, bool, error) {
 	r := newBinaryReader([]byte(message.Body))
-	if err := r.ExpectByte(InnerMsgSumQ4Batch); err != nil {
+	if err := r.ExpectByte(MsgSumQ4Batch); err != nil {
 		return "", 0, nil, false, err
 	}
 
@@ -366,7 +360,7 @@ func DeserializeSumQ4Batch(message *middleware.Message) (string, int, []WordCoun
 // SerializeTop20LocalBatch serializes the local top 20 in binary format.
 func SerializeTop20LocalBatch(clientID string, partition int, items []model.Q4Result, isEOF bool) (*middleware.Message, error) {
 	w := newBinaryWriter()
-	w.WriteByte(InnerMsgTop20LocalBatch)
+	w.WriteByte(MsgTop20LocalBatch)
 	w.WriteString(clientID)
 	w.WriteUint32(uint32(partition))
 	w.WriteBool(isEOF)
@@ -383,7 +377,7 @@ func SerializeTop20LocalBatch(clientID string, partition int, items []model.Q4Re
 // DeserializeTop20LocalBatch extracts local top 20 items from a binary middleware message.
 func DeserializeTop20LocalBatch(message *middleware.Message) (string, int, []model.Q4Result, bool, error) {
 	r := newBinaryReader([]byte(message.Body))
-	if err := r.ExpectByte(InnerMsgTop20LocalBatch); err != nil {
+	if err := r.ExpectByte(MsgTop20LocalBatch); err != nil {
 		return "", 0, nil, false, err
 	}
 
@@ -412,7 +406,7 @@ func DeserializeTop20LocalBatch(message *middleware.Message) (string, int, []mod
 // expected is meaningful when isEOF: the number of data batches sent for the client.
 func SerializeCountWordsBatch(clientID string, origin int, period string, items []CountWordsPair, isEOF bool, expected uint32) (*middleware.Message, error) {
 	w := newBinaryWriter()
-	w.WriteByte(InnerMsgCountWordsBatch)
+	w.WriteByte(MsgCountWordsBatch)
 	w.WriteString(clientID)
 	w.WriteUint32(uint32(origin))
 	w.WriteString(period)
@@ -431,7 +425,7 @@ func SerializeCountWordsBatch(clientID string, origin int, period string, items 
 // DeserializeCountWordsBatch extracts word counts from a binary middleware message.
 func DeserializeCountWordsBatch(message *middleware.Message) (string, int, string, []CountWordsPair, bool, uint32, error) {
 	r := newBinaryReader([]byte(message.Body))
-	if err := r.ExpectByte(InnerMsgCountWordsBatch); err != nil {
+	if err := r.ExpectByte(MsgCountWordsBatch); err != nil {
 		return "", 0, "", nil, false, 0, err
 	}
 
@@ -463,7 +457,7 @@ func DeserializeCountWordsBatch(message *middleware.Message) (string, int, strin
 // expected is meaningful when isEOF: the number of data batches sent for the client
 func SerializeCountWordsSum(clientID string, origin int, sum int64, count int64, isEOF bool, expected uint32) (*middleware.Message, error) {
 	w := newBinaryWriter()
-	w.WriteByte(InnerMsgCountWordsSum)
+	w.WriteByte(MsgCountWordsSum)
 	w.WriteString(clientID)
 	w.WriteUint32(uint32(origin))
 	w.WriteBool(isEOF)
@@ -477,7 +471,7 @@ func SerializeCountWordsSum(clientID string, origin int, sum int64, count int64,
 // DeserializeCountWordsSum extracts the word sum of a batch from a binary middleware message.
 func DeserializeCountWordsSum(message *middleware.Message) (string, int, int64, int64, bool, uint32, error) {
 	r := newBinaryReader([]byte(message.Body))
-	if err := r.ExpectByte(InnerMsgCountWordsSum); err != nil {
+	if err := r.ExpectByte(MsgCountWordsSum); err != nil {
 		return "", 0, 0, 0, false, 0, err
 	}
 
@@ -499,7 +493,7 @@ func DeserializeCountWordsSum(message *middleware.Message) (string, int, int64, 
 // SerializeSumQ5Partial serializes partial word sum in binary format.
 func SerializeSumQ5Partial(clientID string, replicaID int, sum int64, count int64) (*middleware.Message, error) {
 	w := newBinaryWriter()
-	w.WriteByte(InnerMsgSumQ5Partial)
+	w.WriteByte(MsgSumQ5Partial)
 	w.WriteString(clientID)
 	w.WriteUint32(uint32(replicaID))
 	w.WriteInt64(sum)
@@ -511,7 +505,7 @@ func SerializeSumQ5Partial(clientID string, replicaID int, sum int64, count int6
 // DeserializeSumQ5Partial extracts partial sum from a binary middleware message.
 func DeserializeSumQ5Partial(message *middleware.Message) (string, int, int64, int64, error) {
 	r := newBinaryReader([]byte(message.Body))
-	if err := r.ExpectByte(InnerMsgSumQ5Partial); err != nil {
+	if err := r.ExpectByte(MsgSumQ5Partial); err != nil {
 		return "", 0, 0, 0, err
 	}
 
@@ -531,7 +525,7 @@ func DeserializeSumQ5Partial(message *middleware.Message) (string, int, int64, i
 // SerializeAverageBroadcast serializes computed average in binary format.
 func SerializeAverageBroadcast(clientID string, average float64) (*middleware.Message, error) {
 	w := newBinaryWriter()
-	w.WriteByte(InnerMsgAverageBroadcast)
+	w.WriteByte(MsgAverageBroadcast)
 	w.WriteString(clientID)
 	w.WriteFloat64(average)
 
@@ -541,7 +535,7 @@ func SerializeAverageBroadcast(clientID string, average float64) (*middleware.Me
 // DeserializeAverageBroadcast extracts global average from a binary middleware message.
 func DeserializeAverageBroadcast(message *middleware.Message) (string, float64, error) {
 	r := newBinaryReader([]byte(message.Body))
-	if err := r.ExpectByte(InnerMsgAverageBroadcast); err != nil {
+	if err := r.ExpectByte(MsgAverageBroadcast); err != nil {
 		return "", 0, err
 	}
 
@@ -559,7 +553,7 @@ func DeserializeAverageBroadcast(message *middleware.Message) (string, float64, 
 // SerializeQueryResult serializes query result to results exchange in binary format.
 func SerializeQueryResult(clientID string, queryID model.QueryID, isEnd bool, payload string) (*middleware.Message, error) {
 	w := newBinaryWriter()
-	w.WriteByte(InnerMsgQueryResult)
+	w.WriteByte(MsgQueryResult)
 	w.WriteString(clientID)
 	w.WriteUint32(uint32(queryID))
 	w.WriteBool(isEnd)
@@ -571,7 +565,7 @@ func SerializeQueryResult(clientID string, queryID model.QueryID, isEnd bool, pa
 // DeserializeQueryResult extracts a query result from a binary middleware message.
 func DeserializeQueryResult(message *middleware.Message) (string, model.QueryID, bool, string, error) {
 	r := newBinaryReader([]byte(message.Body))
-	if err := r.ExpectByte(InnerMsgQueryResult); err != nil {
+	if err := r.ExpectByte(MsgQueryResult); err != nil {
 		return "", 0, false, "", err
 	}
 
@@ -594,7 +588,7 @@ func DeserializeQueryResult(message *middleware.Message) (string, model.QueryID,
 // The client is done when: all EOFs accounted for and the received add up to the expected (of everything)
 func SerializeStageEOF(clientID string, replicaID int, received uint32, eofs uint32, expected uint32) (*middleware.Message, error) {
 	w := newBinaryWriter()
-	w.WriteByte(InnerMsgStageEOF)
+	w.WriteByte(MsgStageEOF)
 	w.WriteString(clientID)
 	w.WriteUint32(uint32(replicaID))
 	w.WriteUint32(received)
@@ -607,7 +601,7 @@ func SerializeStageEOF(clientID string, replicaID int, received uint32, eofs uin
 // DeserializeStageEOF extracts stage EOF information from a binary middleware message.
 func DeserializeStageEOF(message *middleware.Message) (string, int, uint32, uint32, uint32, error) {
 	r := newBinaryReader([]byte(message.Body))
-	if err := r.ExpectByte(InnerMsgStageEOF); err != nil {
+	if err := r.ExpectByte(MsgStageEOF); err != nil {
 		return "", 0, 0, 0, 0, err
 	}
 
@@ -623,23 +617,156 @@ func DeserializeStageEOF(message *middleware.Message) (string, int, uint32, uint
 	return clientID, replicaID, received, eofs, expected, nil
 }
 
+// Parsed Article (Parser -> parsed_articles topic exchange -> downstream queues)
+
+// SerializeParsedArticle serializes a single parsed article in binary format,
+// destined for the topic exchange with a routing key computed from its attributes.
+func SerializeParsedArticle(clientID string, article model.Article) (*middleware.Message, error) {
+	w := newBinaryWriter()
+	w.WriteByte(MsgParsedArticle)
+	w.WriteString(clientID)
+	w.WriteString(article.URL)
+	w.WriteString(article.Name)
+	w.WriteString(article.DateModified)
+	w.WriteString(article.Language)
+	w.WriteString(article.Sections)
+	w.WriteString(article.ImageURL)
+	w.WriteString(article.Abstract)
+
+	return w.ToMessage(), nil
+}
+
+// DeserializeParsedArticle extracts a single parsed article from a binary middleware message.
+func DeserializeParsedArticle(message *middleware.Message) (string, model.Article, error) {
+	r := newBinaryReader([]byte(message.Body))
+	if err := r.ExpectByte(MsgParsedArticle); err != nil {
+		return "", model.Article{}, err
+	}
+
+	clientID := r.ReadString()
+	article := model.Article{
+		URL:          r.ReadString(),
+		Name:         r.ReadString(),
+		DateModified: r.ReadString(),
+		Language:     r.ReadString(),
+		Sections:     r.ReadString(),
+		ImageURL:     r.ReadString(),
+		Abstract:     r.ReadString(),
+	}
+	if err := r.Err(); err != nil {
+		return "", model.Article{}, err
+	}
+	return clientID, article, nil
+}
+
+// Parsed Articles Batch (Parser -> parsed_articles topic exchange -> downstream queues)
+
+// SerializeParsedArticlesBatch serializes a group of parsed articles that share
+// the same topic routing key, in binary format.
+func SerializeParsedArticlesBatch(clientID string, articles []model.Article, isEOF bool) (*middleware.Message, error) {
+	w := newBinaryWriter()
+	w.WriteByte(MsgParsedArticlesBatch)
+	w.WriteString(clientID)
+	w.WriteBool(isEOF)
+	w.WriteUint32(uint32(len(articles)))
+
+	for _, art := range articles {
+		w.WriteString(art.URL)
+		w.WriteString(art.Name)
+		w.WriteString(art.DateModified)
+		w.WriteString(art.Language)
+		w.WriteString(art.Sections)
+		w.WriteString(art.ImageURL)
+		w.WriteString(art.Abstract)
+	}
+
+	return w.ToMessage(), nil
+}
+
+// DeserializeParsedArticlesBatch extracts a group of parsed articles from a binary middleware message.
+func DeserializeParsedArticlesBatch(message *middleware.Message) (string, []model.Article, bool, error) {
+	r := newBinaryReader([]byte(message.Body))
+	if err := r.ExpectByte(MsgParsedArticlesBatch); err != nil {
+		return "", nil, false, err
+	}
+
+	clientID := r.ReadString()
+	isEOF := r.ReadBool()
+	count := r.ReadUint32()
+
+	articles := make([]model.Article, count)
+	for i := 0; i < int(count); i++ {
+		articles[i] = model.Article{
+			URL:          r.ReadString(),
+			Name:         r.ReadString(),
+			DateModified: r.ReadString(),
+			Language:     r.ReadString(),
+			Sections:     r.ReadString(),
+			ImageURL:     r.ReadString(),
+			Abstract:     r.ReadString(),
+		}
+	}
+	if err := r.Err(); err != nil {
+		return "", nil, false, err
+	}
+	return clientID, articles, isEOF, nil
+}
+
+// Parsed EOF (Parser -> parsed_articles topic exchange, routing key "eof")
+
+// SerializeParsedEOF serializes a parser replica's closure report for a
+// client in binary format. The counters are the batches the replica published
+// towards each downstream query class: Q1 (pre-2021 English), Q2 biographies
+// and the abstracts consumed by the tokenizer (Q3/Q4/Q5).
+func SerializeParsedEOF(clientID string, replicaID int, q1, bio, abstract uint32) (*middleware.Message, error) {
+	w := newBinaryWriter()
+	w.WriteByte(MsgParsedEOF)
+	w.WriteString(clientID)
+	w.WriteUint32(uint32(replicaID))
+	w.WriteUint32(q1)
+	w.WriteUint32(bio)
+	w.WriteUint32(abstract)
+
+	return w.ToMessage(), nil
+}
+
 // Download Pause (ImagesDownloader replica -> ImagesDownloader control exchange)
 
 // SerializeDownloadPause serializes the notice a replica sends when Wikimedia answers 429:
 // no replica downloads until the until time (unix milliseconds).
 func SerializeDownloadPause(replicaID int, until int64) (*middleware.Message, error) {
 	w := newBinaryWriter()
-	w.WriteByte(InnerMsgDownloadPause)
+	w.WriteByte(MsgDownloadPause)
 	w.WriteUint32(uint32(replicaID))
 	w.WriteInt64(until)
 
 	return w.ToMessage(), nil
 }
 
+// DeserializeParsedEOF extracts a parser replica's closure report from a
+// binary middleware message.
+func DeserializeParsedEOF(message *middleware.Message) (string, int, uint32, uint32, uint32, error) {
+	r := newBinaryReader([]byte(message.Body))
+	if err := r.ExpectByte(MsgParsedEOF); err != nil {
+		return "", 0, 0, 0, 0, err
+	}
+
+	clientID := r.ReadString()
+	replicaID := int(r.ReadUint32())
+	q1 := r.ReadUint32()
+	bio := r.ReadUint32()
+	abstract := r.ReadUint32()
+
+	if err := r.Err(); err != nil {
+		return "", 0, 0, 0, 0, err
+	}
+	return clientID, replicaID, q1, bio, abstract, nil
+}
+
 // DeserializeDownloadPause extracts a download pause from a binary middleware message.
 func DeserializeDownloadPause(message *middleware.Message) (int, int64, error) {
 	r := newBinaryReader([]byte(message.Body))
-	if err := r.ExpectByte(InnerMsgDownloadPause); err != nil {
+	if err := r.ExpectByte(MsgDownloadPause); err != nil {
 		return 0, 0, err
 	}
 
