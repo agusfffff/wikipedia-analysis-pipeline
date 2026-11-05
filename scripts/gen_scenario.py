@@ -13,8 +13,8 @@ etapas stateful reciben ademas la cantidad de sus productores upstream para
 la coordinacion de EOF (stagesync):
   - results_q1 espera PARSER_QUANTITY closure reports
   - results_q2 espera PARSER_QUANTITY closure reports (reenviados por el downloader)
-  - split_words, sum_q4 y count_words esperan PARSER_QUANTITY EOFs (el tokenizer
-    reenvia el EOF de cada parser) y los top20_reducer esperan SUM_Q4_QUANTITY
+  - sum_q4/split_words/count_words esperan PARSER_QUANTITY EOFs (los tokenizers
+    reenvian uno por parser) y los top20_reducer esperan SUM_Q4_QUANTITY
   - top20_joiner espera PARTITIONS_R parciales y reparte por TOP20_JOINER_QUANTITY
   - sum_q5 espera COUNT_WORDS_QUANTITY EOFs y reparte entre AVG_JOINER_QUANTITY joiners
   - avg_joiner espera SUM_Q5_QUANTITY parciales
@@ -47,6 +47,7 @@ DEFAULTS = {
 }
 
 NETWORK = "distri_net"
+GO_IMAGE = "tp-wikimedia"
 RABBIT_ENV = ["RABBIT_HOST=rabbitmq", "RABBIT_PORT=5672"]
 
 
@@ -119,9 +120,21 @@ def ready_healthcheck():
     }
 
 
-def node(dockerfile, env, ports=None, depends_on_rabbit=True, healthcheck=True):
+def go_service(name):
+    """Every Go service runs the same image (src/Dockerfile holds all the
+    binaries); entrypoint picks the binary. Only the router builds it: compose
+    exports one image per service with a build key, even if they share it, and
+    dozens of parallel exports crash BuildKit."""
+    return {
+        "image": GO_IMAGE,
+        "pull_policy": "never",
+        "entrypoint": FlowSeq([f"/app/{name}"]),
+    }
+
+
+def node(name, env, ports=None, depends_on_rabbit=True, healthcheck=True):
     service = {
-        "build": {"context": "./src", "dockerfile": f"{dockerfile}/Dockerfile"},
+        **go_service(name),
         "environment": env,
     }
     if ports:
@@ -152,7 +165,9 @@ def rabbitmq():
 
 def router(gateway_addrs):
     return {
-        "build": {"context": "./src", "dockerfile": "router/Dockerfile"},
+        **go_service("router"),
+        "build": {"context": "./src"},
+        "pull_policy": "missing",
         "container_name": "router",
         "ports": ["8000:8000"],
         "environment": [
@@ -235,7 +250,7 @@ def build_services(cfg):
             "WORDS_EXCHANGE=Words",
             "SPLIT_WORDS_EXCHANGE=split_words",
             f"PARTITIONS_R={cfg['PARTITIONS_R']}",
-            f"TOKENIZER_AMOUNT={cfg['PARSER_QUANTITY']}",
+            f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             f"REPLICA_ID={i}",
         ])
 
@@ -255,7 +270,7 @@ def build_services(cfg):
             "WORDS_EXCHANGE=Words",
             "WORDS_QUEUE=words.sum_q4",
             "SUM_PREFIX=sum_q4",
-            f"TOKENIZER_AMOUNT={cfg['PARSER_QUANTITY']}",
+            f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             "TOP20_PREFIX=top20",
             f"TOP20_AMOUNT={r}",
             f"REPLICA_ID={i}",
@@ -288,7 +303,7 @@ def build_services(cfg):
             "QUEUE_2020=2020",
             "QUEUE_2021=2021",
             "COUNT_WORDS_PREFIX=count_words",
-            f"TOKENIZER_AMOUNT={cfg['PARSER_QUANTITY']}",
+            f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             f"REPLICA_ID={i}",
             "LOG_LEVEL=info",
         ])

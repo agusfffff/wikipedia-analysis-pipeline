@@ -222,9 +222,9 @@ func (p *Parser) handleControlMessage(msg middleware.Message, ack func(), nack f
 }
 
 // act publishes the report broadcast and, when the tracker closed the client,
-// this replica's closure message in every query queue: the same ParsedEOF with
-// the per-class batch counts goes to Q1, Q2 and the tokenizer's queue, so each
-// consumer can match the batches it received against what the parsers sent.
+// this replica's closure message in every query queue: a ParsedEOF with the
+// replica id and the per-class batch counts, so every downstream stage can
+// tell the parser replicas apart when counting closure EOFs.
 func (p *Parser) act(clientID string, res stagesync.Result) error {
 	if res.Broadcast != nil {
 		if err := p.publishReport(clientID, res.Broadcast); err != nil {

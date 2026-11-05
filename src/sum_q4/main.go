@@ -42,9 +42,9 @@ func loadConfig() (sum.SumConfig, error) {
 		return sum.SumConfig{}, errors.New("SUM_PREFIX environment variable is required")
 	}
 
-	tokenizerAmount, err := strconv.Atoi(os.Getenv("TOKENIZER_AMOUNT"))
-	if err != nil || tokenizerAmount <= 0 {
-		return sum.SumConfig{}, errors.New("TOKENIZER_AMOUNT environment variable is required and must be a positive number")
+	parsers, err := strconv.Atoi(os.Getenv("PARSER_QUANTITY"))
+	if err != nil || parsers <= 0 {
+		return sum.SumConfig{}, errors.New("PARSER_QUANTITY environment variable is required and must be a positive number")
 	}
 
 	top20Prefix := os.Getenv("TOP20_PREFIX")
@@ -58,15 +58,15 @@ func loadConfig() (sum.SumConfig, error) {
 	}
 
 	return sum.SumConfig{
-		Id:              id,
-		MomHost:         momHost,
-		MomPort:         momPort,
-		WordsExchange:   wordsExchange,
-		WordsQueue:      wordsQueue,
-		Top20Prefix:     top20Prefix,
-		Top20Amount:     top20Amount,
-		SumPrefix:       sumPrefix,
-		TokenizerAmount: tokenizerAmount,
+		Id:            id,
+		MomHost:       momHost,
+		MomPort:       momPort,
+		WordsExchange: wordsExchange,
+		WordsQueue:    wordsQueue,
+		Top20Prefix:   top20Prefix,
+		Top20Amount:   top20Amount,
+		SumPrefix:     sumPrefix,
+		Parsers:       parsers,
 	}, nil
 }
 

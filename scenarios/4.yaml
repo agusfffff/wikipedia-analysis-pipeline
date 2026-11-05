@@ -17,9 +17,9 @@ services:
       - distri_net
 
   gateway_1:
-    build:
-      context: ./src
-      dockerfile: gateway/Dockerfile
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/gateway"]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -66,7 +66,7 @@ services:
         condition: service_healthy
       filter_q5_1:
         condition: service_healthy
-      results_q5:
+      results_q5_1:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "test", "-f", "/tmp/ready"]
@@ -77,9 +77,11 @@ services:
       - distri_net
 
   router:
+    image: tp-wikimedia
+    pull_policy: missing
+    entrypoint: ["/app/router"]
     build:
       context: ./src
-      dockerfile: router/Dockerfile
     container_name: router
     ports:
       - "8000:8000"
@@ -98,9 +100,9 @@ services:
       - distri_net
 
   parser_1:
-    build:
-      context: ./src
-      dockerfile: parser/Dockerfile
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/parser"]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -122,9 +124,9 @@ services:
       - distri_net
 
   results_q1_1:
-    build:
-      context: ./src
-      dockerfile: results_q1/Dockerfile
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/results_q1"]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -146,9 +148,9 @@ services:
       - distri_net
 
   tokenizer_1:
-    build:
-      context: ./src
-      dockerfile: tokenizer/Dockerfile
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/tokenizer"]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -167,9 +169,9 @@ services:
       - distri_net
 
   images_downloader_1:
-    build:
-      context: ./src
-      dockerfile: images_downloader/Dockerfile
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/images_downloader"]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -191,9 +193,9 @@ services:
       - distri_net
 
   results_q2_1:
-    build:
-      context: ./src
-      dockerfile: results_q2/Dockerfile
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/results_q2"]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -215,16 +217,16 @@ services:
       - distri_net
 
   split_words_1:
-    build:
-      context: ./src
-      dockerfile: split_words/Dockerfile
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/split_words"]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
       - WORDS_EXCHANGE=Words
       - SPLIT_WORDS_EXCHANGE=split_words
       - PARTITIONS_R=3
-      - TOKENIZER_AMOUNT=1
+      - PARSER_QUANTITY=1
       - REPLICA_ID=1
     depends_on:
       rabbitmq:
@@ -238,9 +240,9 @@ services:
       - distri_net
 
   words_shared_0:
-    build:
-      context: ./src
-      dockerfile: words_shared/Dockerfile
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/words_shared"]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -262,9 +264,9 @@ services:
       - distri_net
 
   words_shared_1:
-    build:
-      context: ./src
-      dockerfile: words_shared/Dockerfile
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/words_shared"]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -286,9 +288,9 @@ services:
       - distri_net
 
   words_shared_2:
-    build:
-      context: ./src
-      dockerfile: words_shared/Dockerfile
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/words_shared"]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -310,16 +312,16 @@ services:
       - distri_net
 
   sum_q4_1:
-    build:
-      context: ./src
-      dockerfile: sum_q4/Dockerfile
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/sum_q4"]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
       - WORDS_EXCHANGE=Words
       - WORDS_QUEUE=words.sum_q4
       - SUM_PREFIX=sum_q4
-      - TOKENIZER_AMOUNT=1
+      - PARSER_QUANTITY=1
       - TOP20_PREFIX=top20
       - TOP20_AMOUNT=3
       - REPLICA_ID=1
@@ -336,9 +338,9 @@ services:
       - distri_net
 
   top20_reducer_0:
-    build:
-      context: ./src
-      dockerfile: top20_reducer/Dockerfile
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/top20_reducer"]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -360,9 +362,9 @@ services:
       - distri_net
 
   top20_reducer_1:
-    build:
-      context: ./src
-      dockerfile: top20_reducer/Dockerfile
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/top20_reducer"]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -384,9 +386,9 @@ services:
       - distri_net
 
   top20_reducer_2:
-    build:
-      context: ./src
-      dockerfile: top20_reducer/Dockerfile
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/top20_reducer"]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -408,9 +410,9 @@ services:
       - distri_net
 
   top20_joiner_1:
-    build:
-      context: ./src
-      dockerfile: top20_joiner/Dockerfile
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/top20_joiner"]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -431,9 +433,9 @@ services:
       - distri_net
 
   count_words_1:
-    build:
-      context: ./src
-      dockerfile: count_words/Dockerfile
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/count_words"]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -442,7 +444,7 @@ services:
       - QUEUE_2020=2020
       - QUEUE_2021=2021
       - COUNT_WORDS_PREFIX=count_words
-      - TOKENIZER_AMOUNT=1
+      - PARSER_QUANTITY=1
       - REPLICA_ID=1
       - LOG_LEVEL=info
     depends_on:
@@ -457,9 +459,9 @@ services:
       - distri_net
 
   sum_q5_1:
-    build:
-      context: ./src
-      dockerfile: sum_q5/Dockerfile
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/sum_q5"]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -482,9 +484,9 @@ services:
       - distri_net
 
   avg_joiner_1:
-    build:
-      context: ./src
-      dockerfile: avg_joiner/Dockerfile
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/avg_joiner"]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -505,9 +507,9 @@ services:
       - distri_net
 
   filter_q5_1:
-    build:
-      context: ./src
-      dockerfile: filter_q5/Dockerfile
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/filter_q5"]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -529,10 +531,10 @@ services:
     networks:
       - distri_net
 
-  results_q5:
-    build:
-      context: ./src
-      dockerfile: results_q5/Dockerfile
+  results_q5_1:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/results_q5"]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -554,9 +556,9 @@ services:
       - distri_net
 
   client_1:
-    build:
-      context: ./src
-      dockerfile: client/Dockerfile
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/client"]
     environment:
       - ROUTER_HOST=router
       - ROUTER_PORT=8000

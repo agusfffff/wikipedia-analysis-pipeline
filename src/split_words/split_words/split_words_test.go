@@ -36,13 +36,13 @@ func wordsEOF(t *testing.T, clientId string, expected uint32) middleware.Message
 	return *msg
 }
 
-func createSplitWords(t *testing.T, id int, tokenizerAmount int, partitionsR int, splitExchange *middlewaretest.FakeMiddleware) (*SplitWords, *middlewaretest.FakeMiddleware, *middlewaretest.FakeMiddleware) {
+func createSplitWords(t *testing.T, id int, parsers int, partitionsR int, splitExchange *middlewaretest.FakeMiddleware) (*SplitWords, *middlewaretest.FakeMiddleware, *middlewaretest.FakeMiddleware) {
 	t.Helper()
 	input := middlewaretest.New()
 	control := middlewaretest.New()
 	sw := NewSplitWords(SplitWordsConfig{
 		Id:                 id,
-		TokenizerAmount:    tokenizerAmount,
+		Parsers:            parsers,
 		PartitionsR:        partitionsR,
 		SplitWordsPrefix:   "q3",
 		SplitWordsExchange: "split_words",
@@ -227,4 +227,3 @@ func Test2SplitWordsFinishWhenBatchAndEOFGoToDifferentReplicas(t *testing.T) {
 		t.Errorf("expected replica 1 with expected=1 and replica 2 with expected=0, got %v", gotEOFs)
 	}
 }
-

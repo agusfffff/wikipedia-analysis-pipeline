@@ -16,15 +16,15 @@ import (
 const ControlEOFKey = "eof"
 
 type SumConfig struct {
-	Id              int
-	MomHost         string
-	MomPort         int
-	WordsExchange   string
-	WordsQueue      string
-	Top20Amount     int
-	SumPrefix       string
-	TokenizerAmount int
-	Top20Prefix     string
+	Id            int
+	MomHost       string
+	MomPort       int
+	WordsExchange string
+	WordsQueue    string
+	Top20Amount   int
+	SumPrefix     string
+	Parsers       int
+	Top20Prefix   string
 }
 
 // partial is the state of a client
@@ -48,7 +48,7 @@ type Sum struct {
 func NewSum(config SumConfig, inputExchange, controlExchange, top20Exchange middleware.Middleware) *Sum {
 	return &Sum{
 		id:              config.Id,
-		tracker:         stagesync.New(config.Id, config.TokenizerAmount),
+		tracker:         stagesync.New(config.Id, config.Parsers),
 		inputExchange:   inputExchange,
 		controlExchange: controlExchange,
 		top20Exchange:   top20Exchange,

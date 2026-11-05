@@ -66,15 +66,14 @@ func TestPublishesOneWordsBatchPerInputBatch(t *testing.T) {
 	}
 }
 
-func TestPropagatesEOFBatch(t *testing.T) {
+func TestPropagatesParsedEOF(t *testing.T) {
 	input := middlewaretest.New()
 	output := middlewaretest.New()
 	tk := New(1, input, output)
 
-	article := model.Article{URL: "http://example.com/a", Language: "en", Abstract: "cat"}
-	msg, err := inner.SerializeParsedArticlesBatch("client-1", []model.Article{article}, true)
+	msg, err := inner.SerializeParsedEOF("client-1", 7, 3, 2, 42)
 	if err != nil {
-		t.Fatalf("serialize parsed articles batch: %v", err)
+		t.Fatalf("serialize parsed EOF: %v", err)
 	}
 
 	acked, nacked := false, false
@@ -85,12 +84,42 @@ func TestPropagatesEOFBatch(t *testing.T) {
 	}
 
 	sent := middlewaretest.WaitForSent(t, output, 1)
-	_, _, items, isEOF, _, err := inner.DeserializeWordsBatch(&sent[0].Msg)
+	clientID, origin, items, isEOF, expected, err := inner.DeserializeWordsBatch(&sent[0].Msg)
 	if err != nil {
 		t.Fatalf("deserialize words batch: %v", err)
 	}
-	if !isEOF || len(items) != 1 {
-		t.Errorf("isEOF = %v, items = %d, want true, 1", isEOF, len(items))
+	if clientID != "client-1" || !isEOF {
+		t.Errorf("client = %q, isEOF = %v, want client-1, true", clientID, isEOF)
+	}
+	if origin != 7 {
+		t.Errorf("origin = %d, want 7 (the parser replica id)", origin)
+	}
+	if expected != 42 {
+		t.Errorf("expected = %d, want 42 (the parser's abstract batch count)", expected)
+	}
+	if len(items) != 0 {
+		t.Errorf("items = %d, want 0", len(items))
+	}
+}
+
+func TestIgnoresLegacyBatchEOF(t *testing.T) {
+	input := middlewaretest.New()
+	output := middlewaretest.New()
+	tk := New(1, input, output)
+
+	msg, err := inner.SerializeParsedArticlesBatch("client-1", nil, true)
+	if err != nil {
+		t.Fatalf("serialize parsed articles batch: %v", err)
+	}
+
+	acked, nacked := false, false
+	tk.handleMessage(*msg, func() { acked = true }, func() { nacked = true })
+
+	if !acked || nacked {
+		t.Fatalf("ack = %v, nack = %v, want ack only", acked, nacked)
+	}
+	if got := len(output.GetSent()); got != 0 {
+		t.Errorf("%d messages were sent, want 0", got)
 	}
 }
 
@@ -135,23 +164,19 @@ func TestAcksAndDropsUndecodableMessage(t *testing.T) {
 	}
 }
 
-func TestForwardsParsedEOFWithParserIDAndCount(t *testing.T) {
+func TestAcksAndDropsUndecodableParsedEOF(t *testing.T) {
 	input := middlewaretest.New()
 	output := middlewaretest.New()
 	tk := New(1, input, output)
 
-	msg, err := inner.SerializeParsedEOF("client-1", 3, 0, 0, 7) // parser 3 sent 7 abstract batches
-	if err != nil {
-		t.Fatalf("serialize ParsedEOF: %v", err)
-	}
-	tk.handleMessage(*msg, func() {}, func() { t.Fatal("nack") })
+	truncated := middleware.Message{Body: string([]byte{inner.MsgParsedEOF, 0xff})}
+	acked := false
+	tk.handleMessage(truncated, func() { acked = true }, func() { t.Fatal("nack on undecodable ParsedEOF") })
 
-	sent := middlewaretest.WaitForSent(t, output, 1)
-	_, origin, _, isEOF, expected, err := inner.DeserializeWordsBatch(&sent[0].Msg)
-	if err != nil {
-		t.Fatalf("deserialize words batch: %v", err)
+	if !acked {
+		t.Fatal("undecodable ParsedEOF was not acked")
 	}
-	if !isEOF || origin != 3 || expected != 7 {
-		t.Errorf("EOF = (isEOF %v, origin %d, expected %d), want (true, 3, 7)", isEOF, origin, expected)
+	if got := len(output.GetSent()); got != 0 {
+		t.Errorf("%d messages were sent, want 0", got)
 	}
 }

@@ -30,7 +30,7 @@ func wordsEOF(t *testing.T, clientId string, expected uint32) middleware.Message
 	return *msg
 }
 
-func createCountWords(t *testing.T, id int, tokenizerAmount int, queue2020 *middlewaretest.FakeMiddleware, queues2021 *middlewaretest.FakeQueues) (*CountWords, *middlewaretest.FakeMiddleware, *middlewaretest.FakeMiddleware) {
+func createCountWords(t *testing.T, id int, parsers int, queue2020 *middlewaretest.FakeMiddleware, queues2021 *middlewaretest.FakeQueues) (*CountWords, *middlewaretest.FakeMiddleware, *middlewaretest.FakeMiddleware) {
 	t.Helper()
 	createQueue := func(clientId string) (middleware.Middleware, error) {
 		return queues2021.Get(clientId), nil
@@ -38,8 +38,8 @@ func createCountWords(t *testing.T, id int, tokenizerAmount int, queue2020 *midd
 	input := middlewaretest.New()
 	control := middlewaretest.New()
 	countWords := NewCountWords(CountWordsConfig{
-		Id:              id,
-		TokenizerAmount: tokenizerAmount,
+		Id:      id,
+		Parsers: parsers,
 	}, createQueue, input, control, queue2020)
 	return countWords, input, control
 }

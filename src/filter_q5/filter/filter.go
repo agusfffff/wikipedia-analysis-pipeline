@@ -22,6 +22,7 @@ type FilterConfig struct {
 	PromedioExchange string
 	CountWordsAmount int
 	FilterPrefix     string
+	ControlExchange  string
 	ResultsQueue     string
 }
 
