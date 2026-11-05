@@ -15,6 +15,7 @@ type ClientSession struct {
 	writeMu          sync.Mutex
 	queriesMu        sync.Mutex
 	completedQueries map[model.QueryID]bool
+	endedReplicas    map[model.QueryID]map[int]bool
 	done             chan struct{}
 	closed           bool
 }
@@ -25,6 +26,7 @@ func NewClientSession(clientID string, conn net.Conn) *ClientSession {
 		ID:               clientID,
 		Conn:             conn,
 		completedQueries: make(map[model.QueryID]bool),
+		endedReplicas:    make(map[model.QueryID]map[int]bool),
 		done:             make(chan struct{}),
 	}
 }
@@ -36,13 +38,26 @@ func (s *ClientSession) WriteSafe(writeFn func(w io.Writer) error) error {
 	return writeFn(s.Conn)
 }
 
-// MarkQueryCompleted registers completion of a query and reports if all 5 queries are done.
-func (s *ClientSession) MarkQueryCompleted(qid model.QueryID) (allDone bool) {
+// MarkReplicaEnded registers that one of the total replicas producing a query
+// finished it. The query completes once every replica ended; queryDone is true
+// only on that call. allDone reports if all 5 queries are done.
+func (s *ClientSession) MarkReplicaEnded(qid model.QueryID, replicaID, total int) (queryDone, allDone bool) {
 	s.queriesMu.Lock()
 	defer s.queriesMu.Unlock()
 
+	if s.completedQueries[qid] {
+		return false, len(s.completedQueries) >= 5
+	}
+	if s.endedReplicas[qid] == nil {
+		s.endedReplicas[qid] = make(map[int]bool)
+	}
+	s.endedReplicas[qid][replicaID] = true
+	if len(s.endedReplicas[qid]) < total {
+		return false, false
+	}
+
 	s.completedQueries[qid] = true
-	return len(s.completedQueries) >= 5
+	return true, len(s.completedQueries) >= 5
 }
 
 // CompletedCount returns the number of queries that have completed for this client.

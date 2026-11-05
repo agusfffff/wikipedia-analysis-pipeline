@@ -20,6 +20,7 @@ type config struct {
 	resultsExchange string
 	controlExchange string
 	parserQuantity  int
+	resultsQuantity int
 }
 
 func loadConfig() (config, error) {
@@ -58,6 +59,11 @@ func loadConfig() (config, error) {
 		return config{}, errors.New("PARSER_QUANTITY environment variable is required and must be a positive number")
 	}
 
+	resultsQuantity, err := strconv.Atoi(os.Getenv("RESULTS_QUANTITY"))
+	if err != nil || resultsQuantity <= 0 {
+		return config{}, errors.New("RESULTS_QUANTITY environment variable is required and must be a positive number")
+	}
+
 	return config{
 		replicaID:       id,
 		momHost:         momHost,
@@ -66,6 +72,7 @@ func loadConfig() (config, error) {
 		resultsExchange: resultsExchange,
 		controlExchange: controlExchange,
 		parserQuantity:  parserQuantity,
+		resultsQuantity: resultsQuantity,
 	}, nil
 }
 
@@ -100,7 +107,7 @@ func main() {
 
 	slog.Info("results_q1 started", "queue", cfg.inputQueue, "results_exchange", cfg.resultsExchange, "control", cfg.controlExchange)
 	ready.Mark()
-	if err := q1.New(input, output, control, cfg.replicaID, cfg.parserQuantity).Run(); err != nil {
+	if err := q1.New(input, output, control, cfg.replicaID, cfg.parserQuantity, cfg.resultsQuantity).Run(); err != nil {
 		slog.Error("results_q1 stopped with error", "err", err)
 	}
 }

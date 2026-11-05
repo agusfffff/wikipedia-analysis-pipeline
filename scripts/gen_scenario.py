@@ -199,6 +199,7 @@ def build_services(cfg):
             "RESULTS_EXCHANGE=results",
             "CONTROL_EXCHANGE=q1_control",
             f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
+            f"RESULTS_QUANTITY={cfg['RESULTS_Q1_QUANTITY']}",
             f"REPLICA_ID={i}",
         ])
 
@@ -225,6 +226,7 @@ def build_services(cfg):
             "RESULTS_EXCHANGE=results",
             "CONTROL_EXCHANGE=q2_control",
             f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
+            f"RESULTS_QUANTITY={cfg['RESULTS_Q2_QUANTITY']}",
             f"REPLICA_ID={i}",
         ])
 
@@ -328,6 +330,7 @@ def build_services(cfg):
             "RESULTS_EXCHANGE=results",
             "CONTROL_EXCHANGE=q5_control",
             f"FILTER_QUANTITY={cfg['FILTER_Q5_QUANTITY']}",
+            f"RESULTS_QUANTITY={cfg['RESULTS_Q5_QUANTITY']}",
             f"REPLICA_ID={i}",
         ])
 

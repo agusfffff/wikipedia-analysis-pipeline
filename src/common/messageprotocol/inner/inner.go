@@ -586,6 +586,43 @@ func DeserializeQueryResult(message *middleware.Message) (string, model.QueryID,
 	return clientID, queryID, isEnd, payload, nil
 }
 
+// SerializeQueryEnd serializes the end of a query sent by one replica: the
+// gateway closes the query once it got the end of every one of the total
+// replicas. It is a query result with isEnd set plus replicaID and total, so
+// DeserializeQueryResult still reads it as an end marker.
+func SerializeQueryEnd(clientID string, queryID model.QueryID, replicaID, total int) (*middleware.Message, error) {
+	w := newBinaryWriter()
+	w.WriteByte(MsgQueryResult)
+	w.WriteString(clientID)
+	w.WriteUint32(uint32(queryID))
+	w.WriteBool(true)
+	w.WriteString("")
+	w.WriteUint32(uint32(replicaID))
+	w.WriteUint32(uint32(total))
+
+	return w.ToMessage(), nil
+}
+
+// DeserializeQueryEnd extracts the replica and total replicas of a query end.
+func DeserializeQueryEnd(message *middleware.Message) (replicaID, total int, err error) {
+	r := newBinaryReader([]byte(message.Body))
+	if err := r.ExpectByte(MsgQueryResult); err != nil {
+		return 0, 0, err
+	}
+
+	r.ReadString()
+	r.ReadUint32()
+	r.ReadBool()
+	r.ReadString()
+	replicaID = int(r.ReadUint32())
+	total = int(r.ReadUint32())
+
+	if err := r.Err(); err != nil {
+		return 0, 0, err
+	}
+	return replicaID, total, nil
+}
+
 // Stage EOF / Control Synchronization
 
 // SerializeStageEOF serializes EOF coordination message.

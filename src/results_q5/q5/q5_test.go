@@ -19,7 +19,7 @@ func startAccumulator(t *testing.T, input middleware.Middleware, output middlewa
 	control.Subscribe(control)
 	done := make(chan struct{})
 	go func() {
-		_ = New(input, output, control, 1, 1).Run()
+		_ = New(input, output, control, 1, 1, 1).Run()
 		close(done)
 	}()
 	t.Cleanup(func() {
@@ -182,7 +182,7 @@ func TestDoesNotFlushBeforeEveryFilterEOF(t *testing.T) {
 	control.Subscribe(control)
 	done := make(chan struct{})
 	go func() {
-		_ = New(input, output, control, 1, 2).Run()
+		_ = New(input, output, control, 1, 2, 1).Run()
 		close(done)
 	}()
 	t.Cleanup(func() {
@@ -209,7 +209,7 @@ func TestFlushReturnsErrorWhenPublishFails(t *testing.T) {
 	input := middlewaretest.New()
 	output := middlewaretest.New()
 	control := middlewaretest.New()
-	acc := New(input, output, control, 1, 1)
+	acc := New(input, output, control, 1, 1, 1)
 
 	batchMsg, err := inner.SerializeCountWordsBatch("c1", 1, "", []inner.CountWordsPair{pair("https://wiki/A", 20)}, false, 0)
 	if err != nil {

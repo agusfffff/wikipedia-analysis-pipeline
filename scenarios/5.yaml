@@ -9,10 +9,72 @@ services:
       - "5672:5672"
       - "15672:15672"
     healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
       interval: 5s
       timeout: 5s
       retries: 5
+    networks:
+      - distri_net
+
+  gateway_1:
+    build:
+      context: ./src
+      dockerfile: gateway/Dockerfile
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - GATEWAY_PORT=8001
+      - GATEWAY_ID=gateway_1
+      - ARTICLES_QUEUE=Articles
+      - RESULTS_EXCHANGE=results
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      parser_1:
+        condition: service_healthy
+      parser_2:
+        condition: service_healthy
+      parser_3:
+        condition: service_healthy
+      results_q1_1:
+        condition: service_healthy
+      results_q1_2:
+        condition: service_healthy
+      tokenizer_1:
+        condition: service_healthy
+      images_downloader_1:
+        condition: service_healthy
+      results_q2_1:
+        condition: service_healthy
+      split_words_1:
+        condition: service_healthy
+      words_shared_0:
+        condition: service_healthy
+      words_shared_1:
+        condition: service_healthy
+      sum_q4_1:
+        condition: service_healthy
+      top20_reducer_0:
+        condition: service_healthy
+      top20_reducer_1:
+        condition: service_healthy
+      top20_joiner_1:
+        condition: service_healthy
+      count_words_1:
+        condition: service_healthy
+      sum_q5_1:
+        condition: service_healthy
+      avg_joiner_1:
+        condition: service_healthy
+      filter_q5_1:
+        condition: service_healthy
+      results_q5:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
     networks:
       - distri_net
 
@@ -25,27 +87,15 @@ services:
       - "8000:8000"
     environment:
       - ROUTER_PORT=8000
-      - GATEWAY_HOSTS=gateway:8000
+      - "GATEWAY_HOSTS=gateway_1:8001"
     depends_on:
-      - gateway
-    networks:
-      - distri_net
-
-  gateway:
-    build:
-      context: ./src
-      dockerfile: gateway/Dockerfile
-    container_name: gateway
-    environment:
-      - GATEWAY_ID=gateway
-      - GATEWAY_PORT=8000
-      - RABBIT_HOST=rabbitmq
-      - RABBIT_PORT=5672
-      - ARTICLES_QUEUE=Articles
-      - RESULTS_EXCHANGE=results
-    depends_on:
-      rabbitmq:
+      gateway_1:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
     networks:
       - distri_net
 
@@ -65,6 +115,11 @@ services:
     depends_on:
       rabbitmq:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
     networks:
       - distri_net
 
@@ -84,6 +139,11 @@ services:
     depends_on:
       rabbitmq:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
     networks:
       - distri_net
 
@@ -103,10 +163,15 @@ services:
     depends_on:
       rabbitmq:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
     networks:
       - distri_net
 
-  results_q1:
+  results_q1_1:
     build:
       context: ./src
       dockerfile: results_q1/Dockerfile
@@ -115,12 +180,18 @@ services:
       - RABBIT_PORT=5672
       - Q1_QUEUE=q1_results
       - RESULTS_EXCHANGE=results
-      - REPLICA_ID=1
       - CONTROL_EXCHANGE=q1_control
       - PARSER_QUANTITY=3
+      - RESULTS_QUANTITY=2
+      - REPLICA_ID=1
     depends_on:
       rabbitmq:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
     networks:
       - distri_net
 
@@ -133,16 +204,22 @@ services:
       - RABBIT_PORT=5672
       - Q1_QUEUE=q1_results
       - RESULTS_EXCHANGE=results
-      - REPLICA_ID=2
       - CONTROL_EXCHANGE=q1_control
       - PARSER_QUANTITY=3
+      - RESULTS_QUANTITY=2
+      - REPLICA_ID=2
     depends_on:
       rabbitmq:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
     networks:
       - distri_net
 
-  tokenizer:
+  tokenizer_1:
     build:
       context: ./src
       dockerfile: tokenizer/Dockerfile
@@ -155,14 +232,18 @@ services:
     depends_on:
       rabbitmq:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
     networks:
       - distri_net
 
-  images_downloader:
+  images_downloader_1:
     build:
       context: ./src
       dockerfile: images_downloader/Dockerfile
-    container_name: images_downloader
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -175,43 +256,58 @@ services:
     depends_on:
       rabbitmq:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
     networks:
       - distri_net
 
-  results_q2:
+  results_q2_1:
     build:
       context: ./src
       dockerfile: results_q2/Dockerfile
-    container_name: results_q2
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
       - Q2_RESULTS_QUEUE=q2_results
       - RESULTS_EXCHANGE=results
-      - REPLICA_ID=1
       - CONTROL_EXCHANGE=q2_control
       - PARSER_QUANTITY=3
+      - RESULTS_QUANTITY=1
+      - REPLICA_ID=1
     depends_on:
       rabbitmq:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
     networks:
       - distri_net
 
-  split_words:
+  split_words_1:
     build:
       context: ./src
       dockerfile: split_words/Dockerfile
-    container_name: split_words
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
       - WORDS_EXCHANGE=Words
       - SPLIT_WORDS_EXCHANGE=split_words
-      - TOKENIZER_AMOUNT=3
       - PARTITIONS_R=2
+      - TOKENIZER_AMOUNT=3
+      - REPLICA_ID=1
     depends_on:
       rabbitmq:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
     networks:
       - distri_net
 
@@ -219,7 +315,6 @@ services:
     build:
       context: ./src
       dockerfile: words_shared/Dockerfile
-    container_name: words_shared_0
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -227,10 +322,16 @@ services:
       - PARTITIONS_R=2
       - QUEUE_NAME=q3_0
       - SPLIT_WORDS_EXCHANGE=split_words
+      - SPLIT_WORDS_AMOUNT=1
       - RESULTS_EXCHANGE=results
     depends_on:
       rabbitmq:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
     networks:
       - distri_net
 
@@ -238,7 +339,6 @@ services:
     build:
       context: ./src
       dockerfile: words_shared/Dockerfile
-    container_name: words_shared_1
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -246,27 +346,42 @@ services:
       - PARTITIONS_R=2
       - QUEUE_NAME=q3_1
       - SPLIT_WORDS_EXCHANGE=split_words
+      - SPLIT_WORDS_AMOUNT=1
       - RESULTS_EXCHANGE=results
     depends_on:
       rabbitmq:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
     networks:
       - distri_net
 
-  sum_q4:
+  sum_q4_1:
     build:
       context: ./src
       dockerfile: sum_q4/Dockerfile
-    container_name: sum_q4
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
       - WORDS_EXCHANGE=Words
-      - SUM_PARTIALS_EXCHANGE=sum_partials
-      - PARTITIONS_R=2
+      - WORDS_QUEUE=words.sum_q4
+      - SUM_PREFIX=sum_q4
+      - TOKENIZER_AMOUNT=3
+      - TOP20_PREFIX=top20
+      - TOP20_AMOUNT=2
+      - REPLICA_ID=1
+      - LOG_LEVEL=info
     depends_on:
       rabbitmq:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
     networks:
       - distri_net
 
@@ -274,18 +389,23 @@ services:
     build:
       context: ./src
       dockerfile: top20_reducer/Dockerfile
-    container_name: top20_reducer_0
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
-      - PARTITION_ID=0
-      - PARTITIONS_R=2
-      - QUEUE_NAME=sum_0
-      - SUM_PARTIALS_EXCHANGE=sum_partials
-      - TOP20_PARCIAL_QUEUE=top20_parcial
+      - REPLICA_ID=1
+      - TOP20_PREFIX=top20
+      - SUM_AMOUNT=1
+      - JOIN_PREFIX=top20_join
+      - JOIN_AMOUNT=1
+      - LOG_LEVEL=info
     depends_on:
       rabbitmq:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
     networks:
       - distri_net
 
@@ -293,43 +413,53 @@ services:
     build:
       context: ./src
       dockerfile: top20_reducer/Dockerfile
-    container_name: top20_reducer_1
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
-      - PARTITION_ID=1
-      - PARTITIONS_R=2
-      - QUEUE_NAME=sum_1
-      - SUM_PARTIALS_EXCHANGE=sum_partials
-      - TOP20_PARCIAL_QUEUE=top20_parcial
+      - REPLICA_ID=2
+      - TOP20_PREFIX=top20
+      - SUM_AMOUNT=1
+      - JOIN_PREFIX=top20_join
+      - JOIN_AMOUNT=1
+      - LOG_LEVEL=info
     depends_on:
       rabbitmq:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
     networks:
       - distri_net
 
-  top20_joiner:
+  top20_joiner_1:
     build:
       context: ./src
       dockerfile: top20_joiner/Dockerfile
-    container_name: top20_joiner
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
-      - TOP20_PARCIAL_QUEUE=top20_parcial
+      - REPLICA_ID=1
+      - JOIN_PREFIX=top20_join
       - RESULTS_EXCHANGE=results
-      - PARTITIONS_R=2
+      - TOP20REDUCERS_AMOUNT=2
+      - LOG_LEVEL=info
     depends_on:
       rabbitmq:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
     networks:
       - distri_net
 
-  count_words:
+  count_words_1:
     build:
       context: ./src
       dockerfile: count_words/Dockerfile
-    container_name: count_words
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -344,54 +474,66 @@ services:
     depends_on:
       rabbitmq:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
     networks:
       - distri_net
 
-  sum_q5:
+  sum_q5_1:
     build:
       context: ./src
       dockerfile: sum_q5/Dockerfile
-    container_name: sum_q5
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
       - QUEUE_2020=2020
       - JOIN_PREFIX=agg
-      - REPLICA_ID=1
       - SUM_PREFIX=sum_q5
       - JOIN_QUANTITY=1
       - COUNT_WORDS_QUANTITY=1
       - LOG_LEVEL=info
+      - REPLICA_ID=1
     depends_on:
       rabbitmq:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
     networks:
       - distri_net
 
-  avg_joiner:
+  avg_joiner_1:
     build:
       context: ./src
       dockerfile: avg_joiner/Dockerfile
-    container_name: avg_joiner
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
       - JOIN_PREFIX=agg
       - PROMEDIO_EXCHANGE=promedio
       - SUM_QUANTITY=1
-      - REPLICA_ID=1
       - LOG_LEVEL=info
+      - REPLICA_ID=1
     depends_on:
       rabbitmq:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
     networks:
       - distri_net
 
-  filter_q5:
+  filter_q5_1:
     build:
       context: ./src
       dockerfile: filter_q5/Dockerfile
-    container_name: filter_q5
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -405,6 +547,11 @@ services:
     depends_on:
       rabbitmq:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
     networks:
       - distri_net
 
@@ -412,7 +559,6 @@ services:
     build:
       context: ./src
       dockerfile: results_q5/Dockerfile
-    container_name: results_q5
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -420,32 +566,38 @@ services:
       - RESULTS_EXCHANGE=results
       - CONTROL_EXCHANGE=q5_control
       - FILTER_QUANTITY=1
+      - RESULTS_QUANTITY=1
       - REPLICA_ID=1
     depends_on:
       rabbitmq:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
     networks:
       - distri_net
 
-  client:
+  client_1:
     build:
       context: ./src
       dockerfile: client/Dockerfile
-    container_name: client_1
     environment:
       - ROUTER_HOST=router
       - ROUTER_PORT=8000
       - DATA_DIR=/data/full
       - OUTPUT_DIR=/output
       - BATCH_SIZE=500
-    volumes:
-      - ./datasets:/data:ro
-      - ./output:/output:rw
-    depends_on:
-      - router
     networks:
       - distri_net
-
+    volumes:
+      - "./datasets:/data:ro"
+      - "./output/client_1:/output:rw"
+    depends_on:
+      router:
+        condition: service_healthy
 networks:
+
   distri_net:
     driver: bridge

@@ -271,7 +271,7 @@ func (ws *WordsShared) handleControlMessage(msg middleware.Message, ack func(), 
 
 func (ws *WordsShared) finishClient(clientId string, p *partial) error {
 	if ws.partitionID == 0 {
-		msg, err := inner.SerializeQueryResult(clientId, model.Query3, true, "")
+		msg, err := inner.SerializeQueryEnd(clientId, model.Query3, 1, 1) // only partition 0 ends Q3
 		if err != nil {
 			return err
 		}

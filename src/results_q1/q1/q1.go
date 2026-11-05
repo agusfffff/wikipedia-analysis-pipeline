@@ -30,16 +30,20 @@ type ResultsQ1 struct {
 	output  middleware.Middleware
 	control middleware.Middleware
 	tracker *stagesync.Tracker
+	id      int
+	total   int // replicas of this stage, announced in each query end
 	mu      sync.Mutex
 	state   map[string][]model.Q1Result
 }
 
-func New(input, output, control middleware.Middleware, replicaID, parserQuantity int) *ResultsQ1 {
+func New(input, output, control middleware.Middleware, replicaID, parserQuantity, resultsQuantity int) *ResultsQ1 {
 	return &ResultsQ1{
 		input:   input,
 		output:  output,
 		control: control,
 		tracker: stagesync.New(replicaID, parserQuantity),
+		id:      replicaID,
+		total:   resultsQuantity,
 		state:   make(map[string][]model.Q1Result),
 	}
 }
@@ -188,7 +192,7 @@ func (r *ResultsQ1) flush(clientID string) error {
 		}
 	}
 
-	endMsg, err := inner.SerializeQueryResult(clientID, model.Query1, true, "")
+	endMsg, err := inner.SerializeQueryEnd(clientID, model.Query1, r.id, r.total)
 	if err != nil {
 		return fmt.Errorf("serializing end of Query1 for client %s: %w", clientID, err)
 	}
