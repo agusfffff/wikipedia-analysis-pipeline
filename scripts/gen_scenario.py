@@ -31,6 +31,7 @@ DEFAULTS = {
     "PARSER_QUANTITY": 1,
     "RESULTS_Q1_QUANTITY": 1,
     "RESULTS_Q2_QUANTITY": 1,
+    "RESULTS_Q5_QUANTITY": 1,
     "TOKENIZER_QUANTITY": 1,
     "IMAGES_DOWNLOADER_QUANTITY": 1,
     "SPLIT_WORDS_QUANTITY": 1,
@@ -321,13 +322,14 @@ def build_services(cfg):
             "LOG_LEVEL=info",
         ])
 
-    services["results_q5"] = node("results_q5", RABBIT_ENV + [
-        "Q5_QUEUE=q5_results",
-        "RESULTS_EXCHANGE=results",
-        "CONTROL_EXCHANGE=q5_control",
-        f"FILTER_QUANTITY={cfg['FILTER_Q5_QUANTITY']}",
-        "REPLICA_ID=1",
-    ])
+    for i in range(1, cfg["RESULTS_Q5_QUANTITY"] + 1):
+        services[f"results_q5_{i}"] = node("results_q5", RABBIT_ENV + [
+            "Q5_QUEUE=q5_results",
+            "RESULTS_EXCHANGE=results",
+            "CONTROL_EXCHANGE=q5_control",
+            f"FILTER_QUANTITY={cfg['FILTER_Q5_QUANTITY']}",
+            f"REPLICA_ID={i}",
+        ])
 
     # startup chain: nodes -> gateways -> router -> clients. A gateway starts
     # only once every node is healthy (ready to consume), so no client can
