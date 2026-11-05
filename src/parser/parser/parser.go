@@ -4,10 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
-	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
@@ -343,25 +341,8 @@ func groupByClass(articles []model.Article) [ClassCount][]model.Article {
 }
 
 func modifiedBefore2021(dateModified string) bool {
-	year, ok := extractYear(dateModified)
+	year, ok := model.YearOf(dateModified)
 	return ok && year <= 2020
-}
-
-func extractYear(s string) (int, bool) {
-	// The dataset stores date_modified as a parquet TIMESTAMP, which the
-	// reader surfaces as epoch milliseconds in string form.
-	if millis, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64); err == nil && millis > 1_000_000_000_000 {
-		return time.UnixMilli(millis).UTC().Year(), true
-	}
-	if len(s) >= 4 {
-		if year, err := strconv.Atoi(s[:4]); err == nil {
-			return year, true
-		}
-	}
-	if t, err := time.Parse(time.RFC3339, s); err == nil {
-		return t.Year(), true
-	}
-	return 0, false
 }
 
 func hasAbstract(abstract string) bool {
