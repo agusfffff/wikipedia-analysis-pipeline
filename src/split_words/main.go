@@ -64,12 +64,12 @@ func loadConfig() (split_words.SplitWordsConfig, error) {
 		}
 	}
 
-	tokenizerAmount := 1
-	if tokStr := os.Getenv("TOKENIZER_AMOUNT"); tokStr != "" {
+	parsers := 1
+	if tokStr := os.Getenv("PARSER_QUANTITY"); tokStr != "" {
 		var err error
-		tokenizerAmount, err = strconv.Atoi(tokStr)
-		if err != nil || tokenizerAmount <= 0 {
-			return split_words.SplitWordsConfig{}, errors.New("TOKENIZER_AMOUNT must be a positive number")
+		parsers, err = strconv.Atoi(tokStr)
+		if err != nil || parsers <= 0 {
+			return split_words.SplitWordsConfig{}, errors.New("PARSER_QUANTITY must be a positive number")
 		}
 	}
 
@@ -82,7 +82,7 @@ func loadConfig() (split_words.SplitWordsConfig, error) {
 		SplitWordsExchange: splitWordsExchange,
 		SplitWordsPrefix:   splitWordsPrefix,
 		PartitionsR:        partitionsR,
-		TokenizerAmount:    tokenizerAmount,
+		Parsers:            parsers,
 	}, nil
 }
 

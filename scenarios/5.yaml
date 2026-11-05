@@ -208,6 +208,7 @@ services:
       - WORDS_EXCHANGE=Words
       - SPLIT_WORDS_EXCHANGE=split_words
       - PARTITIONS_R=2
+      - PARSER_QUANTITY=3
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -261,8 +262,13 @@ services:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
       - WORDS_EXCHANGE=Words
-      - SUM_PARTIALS_EXCHANGE=sum_partials
-      - PARTITIONS_R=2
+      - WORDS_QUEUE=words.sum_q4
+      - SUM_PREFIX=sum_q4
+      - PARSER_QUANTITY=3
+      - TOP20_PREFIX=top20
+      - TOP20_AMOUNT=2
+      - REPLICA_ID=1
+      - LOG_LEVEL=info
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -277,11 +283,12 @@ services:
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
-      - PARTITION_ID=0
-      - PARTITIONS_R=2
-      - QUEUE_NAME=sum_0
-      - SUM_PARTIALS_EXCHANGE=sum_partials
-      - TOP20_PARCIAL_QUEUE=top20_parcial
+      - REPLICA_ID=1
+      - TOP20_PREFIX=top20
+      - SUM_AMOUNT=1
+      - JOIN_PREFIX=top20_join
+      - JOIN_AMOUNT=1
+      - LOG_LEVEL=info
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -296,11 +303,12 @@ services:
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
-      - PARTITION_ID=1
-      - PARTITIONS_R=2
-      - QUEUE_NAME=sum_1
-      - SUM_PARTIALS_EXCHANGE=sum_partials
-      - TOP20_PARCIAL_QUEUE=top20_parcial
+      - REPLICA_ID=2
+      - TOP20_PREFIX=top20
+      - SUM_AMOUNT=1
+      - JOIN_PREFIX=top20_join
+      - JOIN_AMOUNT=1
+      - LOG_LEVEL=info
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -315,9 +323,11 @@ services:
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
-      - TOP20_PARCIAL_QUEUE=top20_parcial
+      - REPLICA_ID=1
+      - JOIN_PREFIX=top20_join
       - RESULTS_EXCHANGE=results
-      - PARTITIONS_R=2
+      - TOP20REDUCERS_AMOUNT=2
+      - LOG_LEVEL=info
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -337,7 +347,7 @@ services:
       - QUEUE_2020=2020
       - QUEUE_2021=2021
       - COUNT_WORDS_PREFIX=count_words
-      - TOKENIZER_AMOUNT=1
+      - PARSER_QUANTITY=3
       - REPLICA_ID=1
       - LOG_LEVEL=info
     depends_on:
@@ -398,6 +408,7 @@ services:
       - PROMEDIO_EXCHANGE=promedio
       - Q5_QUEUE=q5_results
       - FILTER_PREFIX=filter_q5
+      - CONTROL_EXCHANGE=q5_control
       - COUNT_WORDS_AMOUNT=1
       - REPLICA_ID=1
       - LOG_LEVEL=info

@@ -24,7 +24,7 @@ type CountWordsConfig struct {
 	Queue2020        string
 	Queue2021        string
 	CountWordsPrefix string
-	TokenizerAmount  int
+	Parsers          int
 }
 
 // partial is the state of a client
@@ -36,7 +36,7 @@ type partial struct {
 
 type CountWords struct {
 	id              int
-	tokenizerAmount int
+	parsers         int
 	inputExchange   middleware.Middleware
 	controlExchange middleware.Middleware
 	queue2020       middleware.Middleware
@@ -51,11 +51,11 @@ type QueueFactory func(clientId string) (middleware.Middleware, error)
 func NewCountWords(config CountWordsConfig, createQueue2021 QueueFactory, inputExchange, controlExchange, queue2020 middleware.Middleware) *CountWords {
 	return &CountWords{
 		id:              config.Id,
-		tokenizerAmount: config.TokenizerAmount,
+		parsers:         config.Parsers,
 		inputExchange:   inputExchange,
 		controlExchange: controlExchange,
 		queue2020:       queue2020,
-		tracker:         stagesync.New(config.Id, config.TokenizerAmount),
+		tracker:         stagesync.New(config.Id, config.Parsers),
 		clientPartials:  make(map[string]*partial),
 		createQueue2021: createQueue2021,
 	}

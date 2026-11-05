@@ -41,6 +41,11 @@ func loadConfig() (filter.FilterConfig, error) {
 		return filter.FilterConfig{}, errors.New("FILTER_PREFIX environment variable is required")
 	}
 
+	controlExchange := os.Getenv("CONTROL_EXCHANGE")
+	if controlExchange == "" {
+		controlExchange = filterPrefix + "_control"
+	}
+
 	resultsQueue := os.Getenv("Q5_QUEUE")
 	if resultsQueue == "" {
 		return filter.FilterConfig{}, errors.New("Q5_QUEUE environment variable is required")
@@ -58,6 +63,7 @@ func loadConfig() (filter.FilterConfig, error) {
 		Queue2021:        queue2021,
 		PromedioExchange: promedioExchange,
 		FilterPrefix:     filterPrefix,
+		ControlExchange:  controlExchange,
 		ResultsQueue:     resultsQueue,
 		CountWordsAmount: countWordsAmount,
 	}, nil
@@ -72,7 +78,7 @@ func createMiddlewares(config filter.FilterConfig) (middleware.Middleware, middl
 	}
 
 	controlKeys := []string{filter.ControlEOFKey, strconv.Itoa(config.Id)}
-	controlExchange, err := middleware.CreateExchangeMiddleware(config.FilterPrefix+"_control", controlKeys, connSettings)
+	controlExchange, err := middleware.CreateExchangeMiddleware(config.ControlExchange, controlKeys, connSettings)
 	if err != nil {
 		promedioExchange.Close()
 		return nil, nil, nil, err

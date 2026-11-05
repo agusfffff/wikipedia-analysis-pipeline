@@ -155,6 +155,7 @@ services:
       - WORDS_EXCHANGE=Words
       - SPLIT_WORDS_EXCHANGE=split_words
       - PARTITIONS_R=3
+      - PARSER_QUANTITY=1
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -199,6 +200,25 @@ services:
     networks:
       - distri_net
 
+  words_shared_2:
+    build:
+      context: ./src
+      dockerfile: words_shared/Dockerfile
+    container_name: words_shared_2
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - PARTITION_ID=2
+      - PARTITIONS_R=3
+      - QUEUE_NAME=q3_2
+      - SPLIT_WORDS_EXCHANGE=split_words
+      - RESULTS_EXCHANGE=results
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - distri_net
+
   sum_q4:
     build:
       context: ./src
@@ -210,7 +230,7 @@ services:
       - WORDS_EXCHANGE=Words
       - WORDS_QUEUE=words.sum_q4
       - SUM_PREFIX=sum_q4
-      - TOKENIZER_AMOUNT=1
+      - PARSER_QUANTITY=1
       - TOP20_PREFIX=top20
       - TOP20_AMOUNT=3
       - REPLICA_ID=1
@@ -313,7 +333,7 @@ services:
       - QUEUE_2020=2020
       - QUEUE_2021=2021
       - COUNT_WORDS_PREFIX=count_words
-      - TOKENIZER_AMOUNT=1
+      - PARSER_QUANTITY=1
       - REPLICA_ID=1
       - LOG_LEVEL=info
     depends_on:
@@ -374,6 +394,7 @@ services:
       - PROMEDIO_EXCHANGE=promedio
       - Q5_QUEUE=q5_results
       - FILTER_PREFIX=filter_q5
+      - CONTROL_EXCHANGE=q5_control
       - COUNT_WORDS_AMOUNT=1
       - REPLICA_ID=1
       - LOG_LEVEL=info

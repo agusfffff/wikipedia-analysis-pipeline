@@ -27,7 +27,7 @@ type SplitWordsConfig struct {
 	SplitWordsExchange string
 	SplitWordsPrefix   string
 	PartitionsR        int
-	TokenizerAmount    int
+	Parsers            int
 }
 
 // partial holds the state of a client in this replica.
@@ -38,7 +38,7 @@ type partial struct {
 
 type SplitWords struct {
 	id                 int
-	tokenizerAmount    int
+	parsers            int
 	partitionsR        int
 	splitWordsPrefix   string
 	inputExchange      middleware.Middleware
@@ -58,20 +58,20 @@ func NewSplitWords(config SplitWordsConfig, inputExchange, controlExchange, spli
 	if partitionsR <= 0 {
 		partitionsR = 2
 	}
-	tokenizerAmount := config.TokenizerAmount
-	if tokenizerAmount <= 0 {
-		tokenizerAmount = 1
+	parsers := config.Parsers
+	if parsers <= 0 {
+		parsers = 1
 	}
 
 	return &SplitWords{
 		id:                 config.Id,
-		tokenizerAmount:    tokenizerAmount,
+		parsers:            parsers,
 		partitionsR:        partitionsR,
 		splitWordsPrefix:   prefix,
 		inputExchange:      inputExchange,
 		controlExchange:    controlExchange,
 		splitWordsExchange: splitWordsExchange,
-		tracker:            stagesync.New(config.Id, tokenizerAmount),
+		tracker:            stagesync.New(config.Id, parsers),
 		clientPartials:     make(map[string]*partial),
 	}
 }

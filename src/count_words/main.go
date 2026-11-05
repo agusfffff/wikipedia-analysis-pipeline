@@ -51,9 +51,9 @@ func loadConfig() (count_words.CountWordsConfig, error) {
 		return count_words.CountWordsConfig{}, errors.New("COUNT_WORDS_PREFIX environment variable is required")
 	}
 
-	tokenizerAmount, err := strconv.Atoi(os.Getenv("TOKENIZER_AMOUNT"))
-	if err != nil || tokenizerAmount <= 0 {
-		return count_words.CountWordsConfig{}, errors.New("TOKENIZER_AMOUNT environment variable is required and must be a positive number")
+	parsers, err := strconv.Atoi(os.Getenv("PARSER_QUANTITY"))
+	if err != nil || parsers <= 0 {
+		return count_words.CountWordsConfig{}, errors.New("PARSER_QUANTITY environment variable is required and must be a positive number")
 	}
 
 	return count_words.CountWordsConfig{
@@ -65,7 +65,7 @@ func loadConfig() (count_words.CountWordsConfig, error) {
 		Queue2020:        queue2020,
 		Queue2021:        queue2021,
 		CountWordsPrefix: countWordsPrefix,
-		TokenizerAmount:  tokenizerAmount,
+		Parsers:          parsers,
 	}, nil
 }
 
