@@ -9,6 +9,7 @@ import (
 
 	"tp-wikimedia/common/logging"
 	"tp-wikimedia/common/middleware"
+	"tp-wikimedia/common/ready"
 	"tp-wikimedia/words_shared/words_shared"
 )
 
@@ -75,11 +76,6 @@ func loadConfig() (words_shared.WordsSharedConfig, error) {
 		queueName = fmt.Sprintf("%s_%d", splitWordsPrefix, partitionID)
 	}
 
-	wordsSharedPrefix := os.Getenv("WORDS_SHARED_PREFIX")
-	if wordsSharedPrefix == "" {
-		wordsSharedPrefix = "words_shared"
-	}
-
 	resultsExchange := os.Getenv("RESULTS_EXCHANGE")
 	if resultsExchange == "" {
 		resultsExchange = "results"
@@ -94,40 +90,26 @@ func loadConfig() (words_shared.WordsSharedConfig, error) {
 		SplitWordsExchange: splitWordsExchange,
 		SplitWordsPrefix:   splitWordsPrefix,
 		QueueName:          queueName,
-		WordsSharedPrefix:  wordsSharedPrefix,
 		ResultsExchange:    resultsExchange,
 	}, nil
 }
 
-func createMiddlewares(config words_shared.WordsSharedConfig) (middleware.Middleware, middleware.Middleware, middleware.Middleware, error) {
+func createMiddlewares(config words_shared.WordsSharedConfig) (middleware.Middleware, middleware.Middleware, error) {
 	connSettings := middleware.ConnSettings{Hostname: config.MomHost, Port: config.MomPort}
 
 	partitionKey := config.QueueName
 	inputExchange, err := middleware.CreateExchangeMiddleware(config.SplitWordsExchange, []string{partitionKey}, connSettings)
 	if err != nil {
-		return nil, nil, nil, err
-	}
-
-	var controlExchange middleware.Middleware
-	if config.PartitionsR > 1 {
-		controlKeys := []string{words_shared.ControlEOFKey, strconv.Itoa(config.PartitionID)}
-		controlExchange, err = middleware.CreateExchangeMiddleware(config.WordsSharedPrefix+"_control", controlKeys, connSettings)
-		if err != nil {
-			inputExchange.Close()
-			return nil, nil, nil, err
-		}
+		return nil, nil, err
 	}
 
 	resultsExchange, err := middleware.CreateExchangeMiddleware(config.ResultsExchange, nil, connSettings)
 	if err != nil {
 		inputExchange.Close()
-		if controlExchange != nil {
-			controlExchange.Close()
-		}
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 
-	return inputExchange, controlExchange, resultsExchange, nil
+	return inputExchange, resultsExchange, nil
 }
 
 func run() int {
@@ -142,16 +124,17 @@ func run() int {
 		return 1
 	}
 
-	inputExchange, controlExchange, resultsExchange, err := createMiddlewares(config)
+	inputExchange, resultsExchange, err := createMiddlewares(config)
 	if err != nil {
 		slog.Error("While creating middlewares", "err", err)
 		return 1
 	}
 
-	server := words_shared.NewWordsShared(config, inputExchange, controlExchange, resultsExchange)
+	server := words_shared.NewWordsShared(config, inputExchange, resultsExchange)
 
 	slog.Info("node started", "partition_id", config.PartitionID, "partitions_r", config.PartitionsR, "queue", config.QueueName)
 
+	ready.Mark()
 	if err := server.Run(); err != nil {
 		slog.Error("While running words_shared", "err", err)
 		return 1

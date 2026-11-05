@@ -30,15 +30,15 @@ func wordsEOF(t *testing.T, clientId string, expected uint32) middleware.Message
 	return *msg
 }
 
-func createSum(t *testing.T, id int, tokenizerAmount int, top20Amount int, top20 *middlewaretest.FakeMiddleware) (*Sum, *middlewaretest.FakeMiddleware, *middlewaretest.FakeMiddleware) {
+func createSum(t *testing.T, id int, parsers int, top20Amount int, top20 *middlewaretest.FakeMiddleware) (*Sum, *middlewaretest.FakeMiddleware, *middlewaretest.FakeMiddleware) {
 	t.Helper()
 	input := middlewaretest.New()
 	control := middlewaretest.New()
 	sum := NewSum(SumConfig{
-		Id:              id,
-		TokenizerAmount: tokenizerAmount,
-		Top20Amount:     top20Amount,
-		Top20Prefix:     "top20",
+		Id:          id,
+		Parsers:     parsers,
+		Top20Amount: top20Amount,
+		Top20Prefix: "top20",
 	}, input, control, top20)
 	return sum, input, control
 }

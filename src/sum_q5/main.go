@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"tp-wikimedia/common/logging"
 	"tp-wikimedia/common/middleware"
+	"tp-wikimedia/common/ready"
 	"tp-wikimedia/sum_q5/sum"
 )
 
@@ -110,6 +111,7 @@ func run() int {
 
 	slog.Info("node started")
 
+	ready.Mark()
 	if err := server.Run(); err != nil {
 		slog.Error("While running sum", "err", err)
 		return 1

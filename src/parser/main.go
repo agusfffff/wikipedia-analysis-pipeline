@@ -8,6 +8,7 @@ import (
 
 	"tp-wikimedia/common/logging"
 	"tp-wikimedia/common/middleware"
+	"tp-wikimedia/common/ready"
 	"tp-wikimedia/parser/parser"
 )
 
@@ -136,6 +137,7 @@ func run() int {
 
 	slog.Info("node started", "input", config.InputQueue, "q1_queue", config.Q1Queue, "q2_queue", config.Q2Queue, "q3_queue", config.Q3Queue, "control", config.ControlExchange)
 
+	ready.Mark()
 	if err := parser.NewParser(queues, controlExchange, config.Id).Run(inputQueue); err != nil {
 		slog.Error("While running parser", "err", err)
 		return 1

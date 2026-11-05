@@ -13,7 +13,8 @@ etapas stateful reciben ademas la cantidad de sus productores upstream para
 la coordinacion de EOF (stagesync):
   - results_q1 espera PARSER_QUANTITY closure reports
   - results_q2 espera PARSER_QUANTITY closure reports (reenviados por el downloader)
-  - sum_q4 espera TOKENIZER_QUANTITY EOFs y los top20_reducer esperan SUM_Q4_QUANTITY
+  - sum_q4/split_words/count_words esperan PARSER_QUANTITY EOFs (los tokenizers
+    reenvian uno por parser) y los top20_reducer esperan SUM_Q4_QUANTITY
   - top20_joiner espera PARTITIONS_R parciales y reparte por TOP20_JOINER_QUANTITY
   - sum_q5 espera COUNT_WORDS_QUANTITY EOFs y reparte entre AVG_JOINER_QUANTITY joiners
   - avg_joiner espera SUM_Q5_QUANTITY parciales
@@ -30,6 +31,7 @@ DEFAULTS = {
     "PARSER_QUANTITY": 1,
     "RESULTS_Q1_QUANTITY": 1,
     "RESULTS_Q2_QUANTITY": 1,
+    "RESULTS_Q5_QUANTITY": 1,
     "TOKENIZER_QUANTITY": 1,
     "IMAGES_DOWNLOADER_QUANTITY": 1,
     "SPLIT_WORDS_QUANTITY": 1,
@@ -45,6 +47,7 @@ DEFAULTS = {
 }
 
 NETWORK = "distri_net"
+GO_IMAGE = "tp-wikimedia"
 RABBIT_ENV = ["RABBIT_HOST=rabbitmq", "RABBIT_PORT=5672"]
 
 
@@ -69,7 +72,7 @@ ComposeDumper.add_representer(str, _str_representer)
 
 class FlowSeq(list):
     """A list that dumps in flow style with quoted items, e.g.
-    test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]"""
+    test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]"""
 
 
 def _flowseq_representer(dumper, data):
@@ -106,15 +109,40 @@ def load_config(path):
     return cfg
 
 
-def node(dockerfile, env, ports=None, depends_on_rabbit=True):
+def ready_healthcheck():
+    """Healthy once the node created /tmp/ready (common/ready), i.e. it is
+    about to consume. Clients wait for every node to be healthy."""
+    return {
+        "test": FlowSeq(["CMD", "test", "-f", "/tmp/ready"]),
+        "interval": "1s",
+        "timeout": "1s",
+        "retries": 60,
+    }
+
+
+def go_service(name):
+    """Every Go service runs the same image (src/Dockerfile holds all the
+    binaries); entrypoint picks the binary. Only the router builds it: compose
+    exports one image per service with a build key, even if they share it, and
+    dozens of parallel exports crash BuildKit."""
+    return {
+        "image": GO_IMAGE,
+        "pull_policy": "never",
+        "entrypoint": FlowSeq([f"/app/{name}"]),
+    }
+
+
+def node(name, env, ports=None, depends_on_rabbit=True, healthcheck=True):
     service = {
-        "build": {"context": "./src", "dockerfile": f"{dockerfile}/Dockerfile"},
+        **go_service(name),
         "environment": env,
     }
     if ports:
         service["ports"] = ports
     if depends_on_rabbit:
         service["depends_on"] = {"rabbitmq": {"condition": "service_healthy"}}
+    if healthcheck:
+        service["healthcheck"] = ready_healthcheck()
     service["networks"] = [NETWORK]
     return service
 
@@ -126,7 +154,7 @@ def rabbitmq():
         "hostname": "rabbitmq",
         "ports": ["5672:5672", "15672:15672"],
         "healthcheck": {
-            "test": FlowSeq(["CMD", "rabbitmq-diagnostics", "-q", "ping"]),
+            "test": FlowSeq(["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]),
             "interval": "5s",
             "timeout": "5s",
             "retries": 5,
@@ -137,7 +165,9 @@ def rabbitmq():
 
 def router(gateway_addrs):
     return {
-        "build": {"context": "./src", "dockerfile": "router/Dockerfile"},
+        **go_service("router"),
+        "build": {"context": "./src"},
+        "pull_policy": "missing",
         "container_name": "router",
         "ports": ["8000:8000"],
         "environment": [
@@ -145,6 +175,7 @@ def router(gateway_addrs):
             f"GATEWAY_HOSTS={','.join(gateway_addrs)}",
         ],
         "depends_on": [addr.split(":")[0] for addr in gateway_addrs],
+        "healthcheck": ready_healthcheck(),
         "networks": [NETWORK],
     }
 
@@ -183,6 +214,7 @@ def build_services(cfg):
             "RESULTS_EXCHANGE=results",
             "CONTROL_EXCHANGE=q1_control",
             f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
+            f"RESULTS_QUANTITY={cfg['RESULTS_Q1_QUANTITY']}",
             f"REPLICA_ID={i}",
         ])
 
@@ -209,6 +241,7 @@ def build_services(cfg):
             "RESULTS_EXCHANGE=results",
             "CONTROL_EXCHANGE=q2_control",
             f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
+            f"RESULTS_QUANTITY={cfg['RESULTS_Q2_QUANTITY']}",
             f"REPLICA_ID={i}",
         ])
 
@@ -217,6 +250,8 @@ def build_services(cfg):
             "WORDS_EXCHANGE=Words",
             "SPLIT_WORDS_EXCHANGE=split_words",
             f"PARTITIONS_R={cfg['PARTITIONS_R']}",
+            f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
+            f"REPLICA_ID={i}",
         ])
 
     r = cfg["PARTITIONS_R"]
@@ -226,6 +261,7 @@ def build_services(cfg):
             f"PARTITIONS_R={r}",
             f"QUEUE_NAME=q3_{j}",
             "SPLIT_WORDS_EXCHANGE=split_words",
+            f"SPLIT_WORDS_AMOUNT={cfg['SPLIT_WORDS_QUANTITY']}",
             "RESULTS_EXCHANGE=results",
         ])
 
@@ -234,7 +270,7 @@ def build_services(cfg):
             "WORDS_EXCHANGE=Words",
             "WORDS_QUEUE=words.sum_q4",
             "SUM_PREFIX=sum_q4",
-            f"TOKENIZER_AMOUNT={cfg['TOKENIZER_QUANTITY']}",
+            f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             "TOP20_PREFIX=top20",
             f"TOP20_AMOUNT={r}",
             f"REPLICA_ID={i}",
@@ -267,7 +303,7 @@ def build_services(cfg):
             "QUEUE_2020=2020",
             "QUEUE_2021=2021",
             "COUNT_WORDS_PREFIX=count_words",
-            f"TOKENIZER_AMOUNT={cfg['TOKENIZER_QUANTITY']}",
+            f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             f"REPLICA_ID={i}",
             "LOG_LEVEL=info",
         ])
@@ -303,14 +339,24 @@ def build_services(cfg):
             "LOG_LEVEL=info",
         ])
 
-    services["results_q5"] = node("results_q5", RABBIT_ENV + [
-        "Q5_QUEUE=q5_results",
-        "RESULTS_EXCHANGE=results",
-        "CONTROL_EXCHANGE=q5_control",
-        f"FILTER_QUANTITY={cfg['FILTER_Q5_QUANTITY']}",
-        "REPLICA_ID=1",
-    ])
+    for i in range(1, cfg["RESULTS_Q5_QUANTITY"] + 1):
+        services[f"results_q5_{i}"] = node("results_q5", RABBIT_ENV + [
+            "Q5_QUEUE=q5_results",
+            "RESULTS_EXCHANGE=results",
+            "CONTROL_EXCHANGE=q5_control",
+            f"FILTER_QUANTITY={cfg['FILTER_Q5_QUANTITY']}",
+            f"RESULTS_QUANTITY={cfg['RESULTS_Q5_QUANTITY']}",
+            f"REPLICA_ID={i}",
+        ])
 
+    # startup chain: nodes -> gateways -> router -> clients. A gateway starts
+    # only once every node is healthy (ready to consume), so no client can
+    # send data before the pipeline is up.
+    healthy = {"condition": "service_healthy"}
+    nodes = [n for n in services if n not in gateways and n != "router"]
+    for name in gateways:
+        services[name]["depends_on"] = {n: dict(healthy) for n in nodes}
+    services["router"]["depends_on"] = {name: dict(healthy) for name in gateways}
     for i in range(1, cfg["CLIENT_QUANTITY"] + 1):
         client = node("client", [
             "ROUTER_HOST=router",
@@ -318,10 +364,10 @@ def build_services(cfg):
             f"DATA_DIR={cfg['CLIENT_DATA_DIR']}",
             "OUTPUT_DIR=/output",
             "BATCH_SIZE=500",
-        ], ports=None, depends_on_rabbit=False)
+        ], ports=None, depends_on_rabbit=False, healthcheck=False)
         # each client gets its own output directory so their CSVs never collide
         client["volumes"] = ["./datasets:/data:ro", f"./output/client_{i}:/output:rw"]
-        client["depends_on"] = ["router"]
+        client["depends_on"] = {"router": dict(healthy)}
         services[f"client_{i}"] = client
 
     return services

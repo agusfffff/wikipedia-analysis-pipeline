@@ -83,11 +83,13 @@ func (r *ParquetReader) Close() error {
 		if err := r.reader.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
+		r.reader = nil
 	}
 	if r.file != nil {
 		if err := r.file.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
+		r.file = nil
 	}
 	return firstErr
 }
@@ -120,34 +122,53 @@ func NewCSVFileReader(filePath string) (*CSVReader, error) {
 	return r, nil
 }
 
-// multiReader chains several DatasetReaders, reading them in order and
-// moving to the next one when the current returns io.EOF.
-type multiReader struct {
-	readers []DatasetReader
+// lazyMultiReader chains several dataset files by path, opening each file
+// lazily on demand when reached, and closing it as soon as io.EOF is reached.
+// This prevents opening hundreds of files upfront at startup, drastically reducing memory usage.
+type lazyMultiReader struct {
+	paths   []string
+	open    func(string) (DatasetReader, error)
 	idx     int
+	current DatasetReader
 }
 
-func (m *multiReader) ReadBatch(batchSize int) ([]model.RawArticle, error) {
-	for m.idx < len(m.readers) {
-		batch, err := m.readers[m.idx].ReadBatch(batchSize)
+func (m *lazyMultiReader) ReadBatch(batchSize int) ([]model.RawArticle, error) {
+	for m.idx < len(m.paths) {
+		if m.current == nil {
+			r, err := m.open(m.paths[m.idx])
+			if err != nil {
+				return nil, fmt.Errorf("failed to open dataset file %s: %w", m.paths[m.idx], err)
+			}
+			m.current = r
+		}
+
+		batch, err := m.current.ReadBatch(batchSize)
+		if len(batch) > 0 {
+			if errors.Is(err, io.EOF) {
+				_ = m.current.Close()
+				m.current = nil
+				m.idx++
+			}
+			return batch, nil
+		}
 		if errors.Is(err, io.EOF) {
-			_ = m.readers[m.idx].Close()
+			_ = m.current.Close()
+			m.current = nil
 			m.idx++
 			continue
 		}
-		return batch, err
+		return nil, err
 	}
 	return nil, io.EOF
 }
 
-func (m *multiReader) Close() error {
-	var firstErr error
-	for _, r := range m.readers {
-		if err := r.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
+func (m *lazyMultiReader) Close() error {
+	if m.current != nil {
+		err := m.current.Close()
+		m.current = nil
+		return err
 	}
-	return firstErr
+	return nil
 }
 
 // NewDatasetReader opens a dataset by path (supporting directories, .parquet, or .csv).
@@ -186,31 +207,23 @@ func NewDatasetReader(path string) (DatasetReader, error) {
 	return nil, fmt.Errorf("unsupported dataset format %q (supported: .parquet, .csv)", ext)
 }
 
-// openDirEntries builds DatasetReaders for every entry with the given suffix.
+// openDirEntries collects file paths with the given suffix and returns a lazyMultiReader.
 // Entries from os.ReadDir arrive in filename order, so the dataset is read in
 // a deterministic sequence. Returns nil when no file matches.
 func openDirEntries(entries []os.DirEntry, dir, suffix string, open func(string) (DatasetReader, error)) DatasetReader {
-	var readers []DatasetReader
+	var paths []string
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), suffix) {
 			continue
 		}
-		r, err := open(filepath.Join(dir, entry.Name()))
-		if err != nil {
-			for _, opened := range readers {
-				_ = opened.Close()
-			}
-			return nil
-		}
-		readers = append(readers, r)
+		paths = append(paths, filepath.Join(dir, entry.Name()))
 	}
-	switch len(readers) {
-	case 0:
+	if len(paths) == 0 {
 		return nil
-	case 1:
-		return readers[0]
-	default:
-		return &multiReader{readers: readers}
+	}
+	return &lazyMultiReader{
+		paths: paths,
+		open:  open,
 	}
 }
 

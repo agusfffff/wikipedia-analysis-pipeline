@@ -12,6 +12,7 @@ import (
 	"time"
 	"tp-wikimedia/common/logging"
 	"tp-wikimedia/common/middleware"
+	"tp-wikimedia/common/ready"
 	"tp-wikimedia/images_downloader/downloader"
 	"tp-wikimedia/images_downloader/transport_mock"
 )
@@ -61,6 +62,8 @@ func loadConfig() (downloader.DownloaderConfig, error) {
 		return downloader.DownloaderConfig{}, errors.New("USER_AGENT valid environment variable is required")
 	}
 
+	mockImages := os.Getenv("MOCK_IMAGE_DOWNLOAD") == "true" || os.Getenv("WIKIMEDIA_STUB") == "true"
+
 	return downloader.DownloaderConfig{
 		Id:               id,
 		MomHost:          momHost,
@@ -69,6 +72,7 @@ func loadConfig() (downloader.DownloaderConfig, error) {
 		DownloaderPrefix: downloaderPrefix,
 		ResultsQueue:     resultsQueue,
 		UserAgent:        userAgent,
+		MockImages:       mockImages,
 	}, nil
 }
 
@@ -116,14 +120,15 @@ func run() int {
 	}
 
 	httpClient := &http.Client{Timeout: requestTimeout}
-	if os.Getenv("WIKIMEDIA_STUB") == "true" {
+	if config.MockImages {
 		httpClient.Transport = transport_mock.NewTransport()
-		slog.Warn("using wikimedia stub, no real requests will be made")
+		slog.Warn("using wikimedia stub/mock, no real requests will be made")
 	}
 	server := downloader.NewDownloader(config, httpClient, inputQueue, controlExchange, resultsQueue)
 
 	slog.Info("node started")
 
+	ready.Mark()
 	if err := server.Run(); err != nil {
 		slog.Error("While running images downloader", "err", err)
 		return 1

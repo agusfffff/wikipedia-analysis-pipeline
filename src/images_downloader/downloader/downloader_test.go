@@ -305,6 +305,32 @@ func TestDownloaderPushesResultsBeforeForwardingEOF(t *testing.T) {
 	}
 }
 
+func TestDownloaderMockMode(t *testing.T) {
+	results := middlewaretest.New()
+	input := middlewaretest.New()
+	control := middlewaretest.New()
+
+	downloader := NewDownloader(DownloaderConfig{
+		Id:         1,
+		UserAgent:  testUserAgent,
+		MockImages: true,
+	}, nil, input, control, results)
+
+	runDownloaders(t, []*Downloader{downloader}, []*middlewaretest.FakeMiddleware{input})
+
+	input.Deliver(parsedBatch(t, "c1", article("mock_article"), model.Article{Name: "no_image", URL: "https://wiki/no_image", ImageURL: ""}))
+
+	sent := middlewaretest.WaitForSent(t, results, 1)
+	if inner.MessageType(&sent[0].Msg) != inner.MsgQueryResult {
+		t.Fatalf("expected MsgQueryResult, got %v", inner.MessageType(&sent[0].Msg))
+	}
+
+	msgs := resultMessagesSent(t, results, "c1", 1)
+	if len(msgs) != 1 {
+		t.Fatalf("expected 1 result message, got %d", len(msgs))
+	}
+}
+
 // func Test2DownloadersPauseWhenOneIsRateLimited(t *testing.T) {
 // 	results := middlewaretest.New()
 // 	wikimedia := newWikimedia(map[string][]int{"a": {http.StatusTooManyRequests}})

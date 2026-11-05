@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"io"
 	"net"
 	"sync"
@@ -12,19 +13,29 @@ import (
 type ClientSession struct {
 	ID               string
 	Conn             net.Conn
+	Reader           *bufio.Reader
 	writeMu          sync.Mutex
 	queriesMu        sync.Mutex
 	completedQueries map[model.QueryID]bool
+	endedReplicas    map[model.QueryID]map[int]bool
 	done             chan struct{}
 	closed           bool
 }
 
 // NewClientSession creates a new session for a connected client socket.
-func NewClientSession(clientID string, conn net.Conn) *ClientSession {
+func NewClientSession(clientID string, conn net.Conn, r ...*bufio.Reader) *ClientSession {
+	var reader *bufio.Reader
+	if len(r) > 0 && r[0] != nil {
+		reader = r[0]
+	} else if conn != nil {
+		reader = bufio.NewReaderSize(conn, 128*1024)
+	}
 	return &ClientSession{
 		ID:               clientID,
 		Conn:             conn,
+		Reader:           reader,
 		completedQueries: make(map[model.QueryID]bool),
+		endedReplicas:    make(map[model.QueryID]map[int]bool),
 		done:             make(chan struct{}),
 	}
 }
@@ -36,13 +47,26 @@ func (s *ClientSession) WriteSafe(writeFn func(w io.Writer) error) error {
 	return writeFn(s.Conn)
 }
 
-// MarkQueryCompleted registers completion of a query and reports if all 5 queries are done.
-func (s *ClientSession) MarkQueryCompleted(qid model.QueryID) (allDone bool) {
+// MarkReplicaEnded registers that one of the total replicas producing a query
+// finished it. The query completes once every replica ended; queryDone is true
+// only on that call. allDone reports if all 5 queries are done.
+func (s *ClientSession) MarkReplicaEnded(qid model.QueryID, replicaID, total int) (queryDone, allDone bool) {
 	s.queriesMu.Lock()
 	defer s.queriesMu.Unlock()
 
+	if s.completedQueries[qid] {
+		return false, len(s.completedQueries) >= 5
+	}
+	if s.endedReplicas[qid] == nil {
+		s.endedReplicas[qid] = make(map[int]bool)
+	}
+	s.endedReplicas[qid][replicaID] = true
+	if len(s.endedReplicas[qid]) < total {
+		return false, false
+	}
+
 	s.completedQueries[qid] = true
-	return len(s.completedQueries) >= 5
+	return true, len(s.completedQueries) >= 5
 }
 
 // CompletedCount returns the number of queries that have completed for this client.
@@ -87,11 +111,11 @@ func NewSessionManager() *SessionManager {
 }
 
 // Register adds a new client session to the manager.
-func (m *SessionManager) Register(clientID string, conn net.Conn) *ClientSession {
+func (m *SessionManager) Register(clientID string, conn net.Conn, r ...*bufio.Reader) *ClientSession {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	session := NewClientSession(clientID, conn)
+	session := NewClientSession(clientID, conn, r...)
 	m.sessions[clientID] = session
 	return session
 }

@@ -35,7 +35,11 @@ func (h *ResultHandler) ProcessResultMessage(msg middleware.Message) error {
 	}
 
 	if isEnd {
-		return h.handleQueryEnd(session, queryID)
+		replicaID, total, err := inner.DeserializeQueryEnd(&msg)
+		if err != nil {
+			return fmt.Errorf("error deserializing query end: %w", err)
+		}
+		return h.handleQueryEnd(session, queryID, replicaID, total)
 	}
 
 	if len(payload) == 0 {
@@ -56,8 +60,11 @@ func (h *ResultHandler) ProcessResultMessage(msg middleware.Message) error {
 	return nil
 }
 
-func (h *ResultHandler) handleQueryEnd(session *ClientSession, queryID model.QueryID) error {
-	allDone := session.MarkQueryCompleted(queryID)
+func (h *ResultHandler) handleQueryEnd(session *ClientSession, queryID model.QueryID, replicaID, total int) error {
+	queryDone, allDone := session.MarkReplicaEnded(queryID, replicaID, total)
+	if !queryDone {
+		return nil
+	}
 
 	// Notify client of this query's completion
 	err := session.WriteSafe(func(w io.Writer) error {

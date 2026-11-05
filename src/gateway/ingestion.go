@@ -32,8 +32,13 @@ func NewIngestionHandler(publisher middleware.Middleware, sourceID string) *Inge
 // processed before this call, e.g. a first batch read during the handshake).
 func (h *IngestionHandler) HandleClientIngestion(session *ClientSession, alreadySent int) error {
 	sentBatches := alreadySent
+	reader := io.Reader(session.Conn)
+	if session.Reader != nil {
+		reader = session.Reader
+	}
+
 	for {
-		msgType, err := external.ReadMsgType(session.Conn)
+		msgType, err := external.ReadMsgType(reader)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				log.Printf("[Gateway] Client %s closed connection before EndOfRecords", session.ID)
@@ -44,7 +49,7 @@ func (h *IngestionHandler) HandleClientIngestion(session *ClientSession, already
 
 		switch msgType {
 		case external.MsgArticleBatch:
-			rawArticles, err := external.ReadArticleBatch(session.Conn)
+			rawArticles, err := external.ReadArticleBatch(reader)
 			if err != nil {
 				return fmt.Errorf("error reading article batch from client %s: %w", session.ID, err)
 			}

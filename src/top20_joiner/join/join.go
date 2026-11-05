@@ -143,7 +143,7 @@ func (join *Join) sendTop20(clientId string, p *partial) error {
 	if err != nil {
 		return err
 	}
-	endMsg, err := inner.SerializeQueryResult(clientId, model.Query4, true, "")
+	endMsg, err := inner.SerializeQueryEnd(clientId, model.Query4, 1, 1) // a client goes to a single joiner
 	if err != nil {
 		return err
 	}

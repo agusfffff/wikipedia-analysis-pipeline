@@ -27,21 +27,19 @@ func createWordsShared(
 	partitionsR int,
 	splitWordsAmount int,
 	resultsMiddleware *middlewaretest.FakeMiddleware,
-) (*WordsShared, *middlewaretest.FakeMiddleware, *middlewaretest.FakeMiddleware) {
+) (*WordsShared, *middlewaretest.FakeMiddleware) {
 	t.Helper()
 	input := middlewaretest.New()
-	control := middlewaretest.New()
 	cfg := WordsSharedConfig{
 		PartitionID:        partitionID,
 		PartitionsR:        partitionsR,
 		SplitWordsAmount:   splitWordsAmount,
 		SplitWordsExchange: "split_words",
 		SplitWordsPrefix:   "q3",
-		WordsSharedPrefix:  "words_shared",
 		ResultsExchange:    "results",
 	}
-	ws := NewWordsShared(cfg, input, control, resultsMiddleware)
-	return ws, input, control
+	ws := NewWordsShared(cfg, input, resultsMiddleware)
+	return ws, input
 }
 
 func runWordsShared(t *testing.T, nodes []*WordsShared, inputs []*middlewaretest.FakeMiddleware) {
@@ -101,7 +99,7 @@ func extractResults(t *testing.T, sent []middlewaretest.Sent) (results []string,
 
 func TestWordsSharedEmitsMatchingWord(t *testing.T) {
 	results := middlewaretest.New()
-	ws, input, control := createWordsShared(t, 0, 1, 1, results)
+	ws, input := createWordsShared(t, 0, 1, 1, results)
 	runWordsShared(t, []*WordsShared{ws}, []*middlewaretest.FakeMiddleware{input})
 
 	// "paris" has ["en", "fr"], "cloud" only ["en"], "soleil" only ["fr"]
@@ -127,12 +125,11 @@ func TestWordsSharedEmitsMatchingWord(t *testing.T) {
 	if len(words) != 1 || words[0] != "paris" {
 		t.Fatalf("expected exactly ['paris'], got %v", words)
 	}
-	_ = control
 }
 
 func TestWordsSharedEmitsWordMatchingAcrossBatches(t *testing.T) {
 	results := middlewaretest.New()
-	ws, input, _ := createWordsShared(t, 0, 1, 1, results)
+	ws, input := createWordsShared(t, 0, 1, 1, results)
 	runWordsShared(t, []*WordsShared{ws}, []*middlewaretest.FakeMiddleware{input})
 
 	// Batch 1: "bridge" seen only in English
@@ -156,16 +153,10 @@ func TestWordsSharedEmitsWordMatchingAcrossBatches(t *testing.T) {
 	}
 }
 
-func TestWordsSharedMultiplePartitionsCoordinateSingleEnd(t *testing.T) {
+func TestWordsSharedMultiplePartitionsEachSendsItsEnd(t *testing.T) {
 	results := middlewaretest.New()
-	ws0, input0, control0 := createWordsShared(t, 0, 2, 1, results)
-	ws1, input1, control1 := createWordsShared(t, 1, 2, 1, results)
-
-	// Cross-subscribe control exchange so partitions hear each other's EOF reports
-	control0.Subscribe(control0)
-	control0.Subscribe(control1)
-	control1.Subscribe(control0)
-	control1.Subscribe(control1)
+	ws0, input0 := createWordsShared(t, 0, 2, 1, results)
+	ws1, input1 := createWordsShared(t, 1, 2, 1, results)
 
 	runWordsShared(t, []*WordsShared{ws0, ws1}, []*middlewaretest.FakeMiddleware{input0, input1})
 
@@ -184,9 +175,9 @@ func TestWordsSharedMultiplePartitionsCoordinateSingleEnd(t *testing.T) {
 	// Expected results:
 	// - 1 data message from part 0 ("apple")
 	// - 1 data message from part 1 ("banana")
-	// - EXACTLY 1 EOF message (from part 0)
-	// Total = 3 messages in results
-	sent := middlewaretest.WaitForSent(t, results, 3)
+	// - 1 EOF message from each partition
+	// Total = 4 messages in results
+	sent := middlewaretest.WaitForSent(t, results, 4)
 
 	endCount := 0
 	var allWords []string
@@ -216,8 +207,8 @@ func TestWordsSharedMultiplePartitionsCoordinateSingleEnd(t *testing.T) {
 		}
 	}
 
-	if endCount != 1 {
-		t.Fatalf("expected exactly 1 EOF message, got %d", endCount)
+	if endCount != 2 {
+		t.Fatalf("expected 2 EOF messages, got %d", endCount)
 	}
 	if len(allWords) != 2 {
 		t.Fatalf("expected 2 words, got %v", allWords)

@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"fmt"
 	"log/slog"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
 
+	"tp-wikimedia/common/client_record"
 	"tp-wikimedia/common/messageprotocol/external"
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
@@ -30,17 +32,21 @@ type ResultsQ1 struct {
 	output  middleware.Middleware
 	control middleware.Middleware
 	tracker *stagesync.Tracker
+	id      int
+	total   int // replicas of this stage, announced in each query end
 	mu      sync.Mutex
-	state   map[string][]model.Q1Result
+	results *client_record.ClientRecord
 }
 
-func New(input, output, control middleware.Middleware, replicaID, parserQuantity int) *ResultsQ1 {
+func New(input, output, control middleware.Middleware, replicaID, parserQuantity, resultsQuantity int) *ResultsQ1 {
 	return &ResultsQ1{
 		input:   input,
 		output:  output,
 		control: control,
 		tracker: stagesync.New(replicaID, parserQuantity),
-		state:   make(map[string][]model.Q1Result),
+		id:      replicaID,
+		total:   resultsQuantity,
+		results: client_record.New(os.TempDir()),
 	}
 }
 
@@ -100,7 +106,9 @@ func (r *ResultsQ1) process(msg middleware.Message) error {
 			slog.Warn("legacy batch EOF ignored, waiting for ParsedEOF", "client", clientID)
 			return nil
 		}
-		r.accumulate(clientID, articles)
+		if err := r.accumulate(clientID, articles); err != nil {
+			return err
+		}
 		res := r.tracker.RecordData(clientID)
 		return r.act(clientID, res)
 
@@ -115,20 +123,24 @@ func (r *ResultsQ1) process(msg middleware.Message) error {
 
 // accumulate must be idempotent under redelivery: results are keyed by URL so
 // a republished article overwrites its previous entry instead of duplicating.
-func (r *ResultsQ1) accumulate(clientID string, articles []model.Article) {
+func (r *ResultsQ1) accumulate(clientID string, articles []model.Article) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	if r.tracker.IsFinished(clientID) {
 		slog.Warn("data for an already finished client, dropping", "client", clientID)
-		return
+		return nil
 	}
 	for _, article := range articles {
-		r.state[clientID] = append(r.state[clientID], model.Q1Result{
-			URL:          article.URL,
-			DateModified: article.DateModified,
-		})
+		var buf bytes.Buffer
+		if err := external.WriteResultQ1(&buf, &model.Q1Result{URL: article.URL, DateModified: article.DateModified}); err != nil {
+			return fmt.Errorf("serializing Q1 result payload: %w", err)
+		}
+		if err := r.results.Append(clientID, buf.Bytes()); err != nil {
+			return fmt.Errorf("storing Q1 result for client %s: %w", clientID, err)
+		}
 	}
+	return nil
 }
 
 func (r *ResultsQ1) handleControlMessage(msg middleware.Message, ack func(), nack func()) {
@@ -167,28 +179,49 @@ func (r *ResultsQ1) act(clientID string, res stagesync.Result) error {
 	return r.flush(clientID)
 }
 
+const resultBatchSize = 500
+
 // flush publishes every accumulated result of clientID to the results
-// exchange followed by the end-of-query marker, then drops the client's
-// state. Results are routed to the gateway that owns the client, identified
-// by the client ID prefix (see the gateway handshake). On publish error the
-// state is kept and the error is returned so the caller requeues the
+// exchange in batches followed by the end-of-query marker, then drops the
+// client's state. Results are routed to the gateway that owns the client,
+// identified by the client ID prefix (see the gateway handshake). On publish
+// error the state is kept and the error is returned so the caller requeues the
 // triggering message.
 func (r *ResultsQ1) flush(clientID string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	key := gatewayKey(clientID)
-	for _, result := range r.state[clientID] {
-		msg, err := r.serializeResult(clientID, result)
+	var batch bytes.Buffer
+	pending := 0
+	send := func() error {
+		msg, err := inner.SerializeQueryResult(clientID, model.Query1, false, batch.String())
 		if err != nil {
-			return err
+			return fmt.Errorf("serializing Q1 result message: %w", err)
 		}
 		if err := r.output.SendWithKey(*msg, key); err != nil {
-			return fmt.Errorf("publishing Q1 result for client %s: %w", clientID, err)
+			return fmt.Errorf("publishing Q1 batch for client %s: %w", clientID, err)
 		}
+		batch.Reset()
+		pending = 0
+		return nil
+	}
+	err := r.results.ForEach(clientID, func(payload []byte) error {
+		batch.Write(payload)
+		pending++
+		if pending == resultBatchSize {
+			return send()
+		}
+		return nil
+	})
+	if err == nil && pending > 0 {
+		err = send()
+	}
+	if err != nil {
+		return err
 	}
 
-	endMsg, err := inner.SerializeQueryResult(clientID, model.Query1, true, "")
+	endMsg, err := inner.SerializeQueryEnd(clientID, model.Query1, r.id, r.total)
 	if err != nil {
 		return fmt.Errorf("serializing end of Query1 for client %s: %w", clientID, err)
 	}
@@ -196,7 +229,9 @@ func (r *ResultsQ1) flush(clientID string) error {
 		return fmt.Errorf("publishing end of Query1 for client %s: %w", clientID, err)
 	}
 
-	delete(r.state, clientID)
+	if err := r.results.Drop(clientID); err != nil {
+		slog.Error("while dropping Q1 results", "client", clientID, "err", err)
+	}
 	r.tracker.Finish(clientID)
 	return nil
 }
@@ -217,16 +252,4 @@ func (r *ResultsQ1) publishReport(clientID string, rep *stagesync.Report) error 
 		return err
 	}
 	return r.control.SendWithKey(*msg, ControlEOFKey)
-}
-
-func (r *ResultsQ1) serializeResult(clientID string, result model.Q1Result) (*middleware.Message, error) {
-	var buf bytes.Buffer
-	if err := external.WriteResultQ1(&buf, &result); err != nil {
-		return nil, fmt.Errorf("serializing Q1 result payload: %w", err)
-	}
-	msg, err := inner.SerializeQueryResult(clientID, model.Query1, false, buf.String())
-	if err != nil {
-		return nil, fmt.Errorf("serializing Q1 result message: %w", err)
-	}
-	return msg, nil
 }
