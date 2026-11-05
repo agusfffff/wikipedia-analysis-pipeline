@@ -52,6 +52,7 @@ type DownloaderConfig struct {
 	DownloaderPrefix string
 	ResultsQueue     string
 	UserAgent        string
+	MockImages       bool
 }
 
 // Downloader is stateless: for every batch the parser published for Q2 it
@@ -65,6 +66,7 @@ type Downloader struct {
 	inputQueue      middleware.Middleware
 	controlExchange middleware.Middleware
 	resultsQueue    middleware.Middleware
+	mockImages      bool
 	pauseMu         sync.Mutex
 	pausedUntil     time.Time
 }
@@ -77,6 +79,7 @@ func NewDownloader(config DownloaderConfig, httpClient *http.Client, inputQueue,
 		inputQueue:      inputQueue,
 		controlExchange: controlExchange,
 		resultsQueue:    resultsQueue,
+		mockImages:      config.MockImages,
 	}
 }
 
@@ -166,29 +169,16 @@ func (downloader *Downloader) handleControlMessage(msg middleware.Message, ack f
 // reports. Articles whose image is missing or keeps failing are skipped from
 // the payload.
 func (downloader *Downloader) handleDataMessage(clientId string, articles []model.Article) error {
-
 	var payload bytes.Buffer
 	for _, article := range articles {
-
-		/* TODO: sacar cuando podamos descargar imagenes con buen rate limit
-		image, err := downloader.fetchImage(article.ImageURL)
-		switch {
-		case errors.Is(err, errNoImageURL):
-			image = nil
-		case errors.Is(err, errImageNotFound):
-			slog.Warn("Skipping article that image does not exist", "client", clientId, "url", article.URL, "err", err)
-			continue
-		case errors.Is(err, errDownloadFailed):
-			slog.Error("Skipping article that image could not be downloaded", "client", clientId, "url", article.URL, "err", err)
-			continue
-		case err != nil:
+		image, skip, err := downloader.resolveImage(clientId, article)
+		if err != nil {
 			return err
 		}
-		*/
-		image := make([]byte, 1)
-		if article.ImageURL == "" {
-			image = nil
+		if skip {
+			continue
 		}
+
 		res := model.Q2Result{Name: article.Name, URL: article.URL, ImageBytes: image}
 		if err := external.WriteResultQ2(&payload, &res); err != nil {
 			return err
@@ -200,6 +190,34 @@ func (downloader *Downloader) handleDataMessage(clientId string, articles []mode
 		return err
 	}
 	return downloader.resultsQueue.Send(*msg)
+}
+
+// resolveImage retrieves the image bytes for an article.
+// If MockImages is enabled, it returns a 1-byte synthetic image without making network requests.
+// Otherwise, it performs the real HTTP download from Wikimedia with retries and backoff.
+func (downloader *Downloader) resolveImage(clientId string, article model.Article) ([]byte, bool, error) {
+	if downloader.mockImages {
+		if article.ImageURL == "" {
+			return nil, false, nil
+		}
+		return make([]byte, 1), false, nil
+	}
+
+	// Real Wikimedia HTTP download
+	image, err := downloader.fetchImage(article.ImageURL)
+	switch {
+	case errors.Is(err, errNoImageURL):
+		return nil, false, nil
+	case errors.Is(err, errImageNotFound):
+		slog.Warn("Skipping article whose image does not exist", "client", clientId, "url", article.URL, "err", err)
+		return nil, true, nil
+	case errors.Is(err, errDownloadFailed):
+		slog.Error("Skipping article whose image could not be downloaded", "client", clientId, "url", article.URL, "err", err)
+		return nil, true, nil
+	case err != nil:
+		return nil, false, err
+	}
+	return image, false, nil
 }
 
 // fetches images with retries when: a 429 err (pausing every replica), a server error or a network error with exponential backoff and jitter
