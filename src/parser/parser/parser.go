@@ -222,9 +222,9 @@ func (p *Parser) handleControlMessage(msg middleware.Message, ack func(), nack f
 }
 
 // act publishes the report broadcast and, when the tracker closed the client,
-// this replica's closure message in every query queue: a ParsedEOF with the
-// per-class batch count for Q1 and Q2, and a batch EOF for the tokenizer's
-// queue so it can propagate the client's closure downstream.
+// this replica's closure message in every query queue: the same ParsedEOF with
+// the per-class batch counts goes to Q1, Q2 and the tokenizer's queue, so each
+// consumer can match the batches it received against what the parsers sent.
 func (p *Parser) act(clientID string, res stagesync.Result) error {
 	if res.Broadcast != nil {
 		if err := p.publishReport(clientID, res.Broadcast); err != nil {
@@ -248,13 +248,7 @@ func (p *Parser) act(clientID string, res stagesync.Result) error {
 	closures := make([]func() error, 0, ClassCount)
 	for class := range ClassCount {
 		closures = append(closures, func() error {
-			var msg *middleware.Message
-			var err error
-			if class == classAbstract {
-				msg, err = inner.SerializeParsedArticlesBatch(clientID, nil, true)
-			} else {
-				msg, err = inner.SerializeParsedEOF(clientID, p.replicaID, c.q1, c.bio, c.abstract)
-			}
+			msg, err := inner.SerializeParsedEOF(clientID, p.replicaID, c.q1, c.bio, c.abstract)
 			if err != nil {
 				return fmt.Errorf("serializing %s closure: %w", class, err)
 			}

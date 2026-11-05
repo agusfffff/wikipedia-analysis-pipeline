@@ -2,7 +2,6 @@ package tokenizer
 
 import (
 	"log/slog"
-	"sync"
 
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
@@ -13,15 +12,13 @@ import (
 // en/fr, already filtered by the parser) and tokenizes them into word items.
 
 type Tokenizer struct {
-	id          int
-	input       middleware.Middleware
-	output      middleware.Middleware
-	mu          sync.Mutex
-	sentBatches map[string]uint32
+	id     int
+	input  middleware.Middleware
+	output middleware.Middleware
 }
 
 func New(id int, input middleware.Middleware, output middleware.Middleware) *Tokenizer {
-	return &Tokenizer{id: id, input: input, output: output, sentBatches: make(map[string]uint32)}
+	return &Tokenizer{id: id, input: input, output: output}
 }
 
 // Run consumes the input queue until it is stopped or disconnected.
@@ -32,6 +29,11 @@ func (t *Tokenizer) Run() error {
 }
 
 func (t *Tokenizer) handleMessage(msg middleware.Message, ack func(), nack func()) {
+	if inner.MessageType(&msg) == inner.MsgParsedEOF {
+		t.handleEOF(msg, ack, nack)
+		return
+	}
+
 	clientID, articles, isEOF, err := inner.DeserializeParsedArticlesBatch(&msg)
 	if err != nil {
 		slog.Error("undecodable parsed articles batch, dropping", "err", err)
@@ -50,15 +52,7 @@ func (t *Tokenizer) handleMessage(msg middleware.Message, ack func(), nack func(
 	}
 
 	slog.Debug("parsed articles batch received", "client", clientID, "articles", len(articles), "isEOF", isEOF)
-	t.mu.Lock()
-	expected := t.sentBatches[clientID]
-	if isEOF {
-		delete(t.sentBatches, clientID)
-	} else {
-		t.sentBatches[clientID]++
-	}
-	t.mu.Unlock()
-	message, err := inner.SerializeWordsBatch(clientID, t.id, items, isEOF, expected)
+	message, err := inner.SerializeWordsBatch(clientID, t.id, items, isEOF, 0)
 	if err != nil {
 		slog.Error("while serializing words batch", "client", clientID, "err", err)
 		nack()
@@ -66,6 +60,31 @@ func (t *Tokenizer) handleMessage(msg middleware.Message, ack func(), nack func(
 	}
 	if err := t.output.Send(*message); err != nil {
 		slog.Error("while publishing words batch", "client", clientID, "err", err)
+		nack()
+		return
+	}
+	ack()
+}
+
+// handleEOF forwards the parser's EOF keeping its replica id and batch count,
+// so downstream stages expect one EOF per parser.
+func (t *Tokenizer) handleEOF(msg middleware.Message, ack func(), nack func()) {
+	clientID, parserID, _, _, abstract, err := inner.DeserializeParsedEOF(&msg)
+	if err != nil {
+		slog.Error("undecodable ParsedEOF, dropping", "err", err)
+		ack()
+		return
+	}
+
+	slog.Info("ParsedEOF received", "client", clientID, "parser", parserID, "abstract", abstract)
+	message, err := inner.SerializeWordsBatch(clientID, parserID, nil, true, abstract)
+	if err != nil {
+		slog.Error("while serializing EOF", "client", clientID, "err", err)
+		nack()
+		return
+	}
+	if err := t.output.Send(*message); err != nil {
+		slog.Error("while publishing EOF", "client", clientID, "err", err)
 		nack()
 		return
 	}

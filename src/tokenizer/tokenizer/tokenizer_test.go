@@ -134,3 +134,24 @@ func TestAcksAndDropsUndecodableMessage(t *testing.T) {
 		t.Errorf("%d messages were sent, want 0", got)
 	}
 }
+
+func TestForwardsParsedEOFWithParserIDAndCount(t *testing.T) {
+	input := middlewaretest.New()
+	output := middlewaretest.New()
+	tk := New(1, input, output)
+
+	msg, err := inner.SerializeParsedEOF("client-1", 3, 0, 0, 7) // parser 3 sent 7 abstract batches
+	if err != nil {
+		t.Fatalf("serialize ParsedEOF: %v", err)
+	}
+	tk.handleMessage(*msg, func() {}, func() { t.Fatal("nack") })
+
+	sent := middlewaretest.WaitForSent(t, output, 1)
+	_, origin, _, isEOF, expected, err := inner.DeserializeWordsBatch(&sent[0].Msg)
+	if err != nil {
+		t.Fatalf("deserialize words batch: %v", err)
+	}
+	if !isEOF || origin != 3 || expected != 7 {
+		t.Errorf("EOF = (isEOF %v, origin %d, expected %d), want (true, 3, 7)", isEOF, origin, expected)
+	}
+}

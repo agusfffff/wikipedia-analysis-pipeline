@@ -13,7 +13,8 @@ etapas stateful reciben ademas la cantidad de sus productores upstream para
 la coordinacion de EOF (stagesync):
   - results_q1 espera PARSER_QUANTITY closure reports
   - results_q2 espera PARSER_QUANTITY closure reports (reenviados por el downloader)
-  - sum_q4 espera TOKENIZER_QUANTITY EOFs y los top20_reducer esperan SUM_Q4_QUANTITY
+  - split_words, sum_q4 y count_words esperan PARSER_QUANTITY EOFs (el tokenizer
+    reenvia el EOF de cada parser) y los top20_reducer esperan SUM_Q4_QUANTITY
   - top20_joiner espera PARTITIONS_R parciales y reparte por TOP20_JOINER_QUANTITY
   - sum_q5 espera COUNT_WORDS_QUANTITY EOFs y reparte entre AVG_JOINER_QUANTITY joiners
   - avg_joiner espera SUM_Q5_QUANTITY parciales
@@ -217,6 +218,7 @@ def build_services(cfg):
             "WORDS_EXCHANGE=Words",
             "SPLIT_WORDS_EXCHANGE=split_words",
             f"PARTITIONS_R={cfg['PARTITIONS_R']}",
+            f"TOKENIZER_AMOUNT={cfg['PARSER_QUANTITY']}",
         ])
 
     r = cfg["PARTITIONS_R"]
@@ -234,7 +236,7 @@ def build_services(cfg):
             "WORDS_EXCHANGE=Words",
             "WORDS_QUEUE=words.sum_q4",
             "SUM_PREFIX=sum_q4",
-            f"TOKENIZER_AMOUNT={cfg['TOKENIZER_QUANTITY']}",
+            f"TOKENIZER_AMOUNT={cfg['PARSER_QUANTITY']}",
             "TOP20_PREFIX=top20",
             f"TOP20_AMOUNT={r}",
             f"REPLICA_ID={i}",
@@ -267,7 +269,7 @@ def build_services(cfg):
             "QUEUE_2020=2020",
             "QUEUE_2021=2021",
             "COUNT_WORDS_PREFIX=count_words",
-            f"TOKENIZER_AMOUNT={cfg['TOKENIZER_QUANTITY']}",
+            f"TOKENIZER_AMOUNT={cfg['PARSER_QUANTITY']}",
             f"REPLICA_ID={i}",
             "LOG_LEVEL=info",
         ])

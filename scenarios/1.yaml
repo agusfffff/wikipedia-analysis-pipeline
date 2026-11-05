@@ -154,6 +154,7 @@ services:
       - RABBIT_PORT=5672
       - WORDS_EXCHANGE=Words
       - SPLIT_WORDS_EXCHANGE=split_words
+      - TOKENIZER_AMOUNT=1
       - PARTITIONS_R=2
     depends_on:
       rabbitmq:

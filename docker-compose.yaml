@@ -207,6 +207,7 @@ services:
       - RABBIT_PORT=5672
       - WORDS_EXCHANGE=Words
       - SPLIT_WORDS_EXCHANGE=split_words
+      - TOKENIZER_AMOUNT=3
       - PARTITIONS_R=2
     depends_on:
       rabbitmq:
@@ -263,7 +264,7 @@ services:
       - WORDS_EXCHANGE=Words
       - WORDS_QUEUE=words.sum_q4
       - SUM_PREFIX=sum_q4
-      - TOKENIZER_AMOUNT=1
+      - TOKENIZER_AMOUNT=3
       - TOP20_PREFIX=top20
       - TOP20_AMOUNT=2
       - REPLICA_ID=1
@@ -346,7 +347,7 @@ services:
       - QUEUE_2020=2020
       - QUEUE_2021=2021
       - COUNT_WORDS_PREFIX=count_words
-      - TOKENIZER_AMOUNT=1
+      - TOKENIZER_AMOUNT=3
       - REPLICA_ID=1
       - LOG_LEVEL=info
     depends_on:

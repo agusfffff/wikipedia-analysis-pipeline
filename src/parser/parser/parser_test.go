@@ -236,13 +236,11 @@ func TestPublishesClosurePerQueue(t *testing.T) {
 		t.Errorf("Q2 ParsedEOF counts = (q1 %d, bio %d, abstract %d), want (1, 1, 1)", q1c, bioc, abstractc)
 	}
 
-	q3Sent := middlewaretest.WaitForSent(t, q3, 2) // 1 data batch + batch EOF
-	clientID, got, isEOF, err := inner.DeserializeParsedArticlesBatch(&q3Sent[1].Msg)
-	if err != nil {
-		t.Fatalf("deserializing Q3 closure: %v", err)
-	}
-	if clientID != "c1" || !isEOF || len(got) != 0 {
-		t.Errorf("Q3 closure: clientID = %q, isEOF = %v, articles = %d, want c1, true, 0", clientID, isEOF, len(got))
+	q3Sent := middlewaretest.WaitForSent(t, q3, 2) // 1 data batch + ParsedEOF
+	if _, _, q1c, bioc, abstractc, err := inner.DeserializeParsedEOF(&q3Sent[1].Msg); err != nil {
+		t.Fatalf("deserializing Q3 ParsedEOF: %v", err)
+	} else if q1c != 1 || bioc != 1 || abstractc != 1 {
+		t.Errorf("Q3 ParsedEOF counts = (q1 %d, bio %d, abstract %d), want (1, 1, 1)", q1c, bioc, abstractc)
 	}
 }
 
