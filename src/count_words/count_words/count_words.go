@@ -8,6 +8,7 @@ import (
 
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
+	"tp-wikimedia/common/model"
 	"tp-wikimedia/common/shutdown"
 	"tp-wikimedia/common/stagesync"
 )
@@ -221,9 +222,9 @@ func (countwords *CountWords) handleDataMessage(clientId string, items []inner.T
 	for _, item := range items {
 		words := item.Words
 		cant_words := uint32(len(words))
-		period, err := yearOf(item.DateModified)
-		if err != nil {
-			slog.Warn("Skipping article with invalid date", "client", clientId, "url", item.URL, "err", err)
+		period, ok := model.YearOf(item.DateModified)
+		if !ok {
+			slog.Warn("Skipping article with invalid date", "client", clientId, "url", item.URL, "date", item.DateModified)
 			continue
 		}
 		if period <= 2020 {
@@ -286,15 +287,4 @@ func (countwords *CountWords) closeAll() {
 			slog.Error("Closing countwords middleware", "err", err)
 		}
 	}
-}
-
-func yearOf(date string) (int, error) {
-	if len(date) < 4 {
-		return 0, fmt.Errorf("invalid date %q", date)
-	}
-	year, err := strconv.Atoi(date[:4])
-	if err != nil {
-		return 0, fmt.Errorf("invalid date %q", date)
-	}
-	return year, nil
 }
