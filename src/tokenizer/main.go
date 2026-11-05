@@ -8,6 +8,7 @@ import (
 
 	"tp-wikimedia/common/logging"
 	"tp-wikimedia/common/middleware"
+	"tp-wikimedia/common/ready"
 	"tp-wikimedia/common/shutdown"
 	"tp-wikimedia/tokenizer/tokenizer"
 )
@@ -80,6 +81,7 @@ func main() {
 	shutdown.StopConsumingOnSignal(input)
 
 	slog.Info("tokenizer started", "queue", cfg.abstractQueue, "output_exchange", cfg.wordsExchange)
+	ready.Mark()
 	if err := tokenizer.New(cfg.replicaID, input, output).Run(); err != nil {
 		slog.Error("tokenizer stopped with error", "err", err)
 	}

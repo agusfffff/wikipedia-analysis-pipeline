@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"tp-wikimedia/common/messageprotocol/external"
+	"tp-wikimedia/common/ready"
 )
 
 func getEnvOrDefault(key, fallback string) string {
@@ -81,6 +82,7 @@ func main() {
 		log.Fatalf("[Router] Failed to listen on %s: %v", addr, err)
 	}
 	defer listener.Close()
+	ready.Mark()
 
 	log.Printf("[Router] Signaling Server listening on TCP port %s with %d gateways configured (%s)",
 		port, len(endpoints), gatewayHosts)

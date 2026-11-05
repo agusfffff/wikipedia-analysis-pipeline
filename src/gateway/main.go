@@ -16,6 +16,7 @@ import (
 	"tp-wikimedia/common/messageprotocol/external"
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/model"
+	"tp-wikimedia/common/ready"
 )
 
 // Config holds the configuration parameters for the Gateway service.
@@ -306,6 +307,7 @@ func main() {
 		server.Shutdown()
 	}()
 
+	ready.Mark()
 	if err := server.Start(); err != nil && !errors.Is(err, net.ErrClosed) {
 		log.Printf("[Gateway %s] Server exited with error: %v", cfg.GatewayID, err)
 	}

@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"tp-wikimedia/common/logging"
 	"tp-wikimedia/common/middleware"
+	"tp-wikimedia/common/ready"
 	"tp-wikimedia/count_words/count_words"
 )
 
@@ -122,6 +123,7 @@ func run() int {
 
 	slog.Info("node started")
 
+	ready.Mark()
 	if err := server.Run(); err != nil {
 		slog.Error("While running count words", "err", err)
 		return 1

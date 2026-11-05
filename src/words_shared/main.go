@@ -9,6 +9,7 @@ import (
 
 	"tp-wikimedia/common/logging"
 	"tp-wikimedia/common/middleware"
+	"tp-wikimedia/common/ready"
 	"tp-wikimedia/words_shared/words_shared"
 )
 
@@ -152,6 +153,7 @@ func run() int {
 
 	slog.Info("node started", "partition_id", config.PartitionID, "partitions_r", config.PartitionsR, "queue", config.QueueName)
 
+	ready.Mark()
 	if err := server.Run(); err != nil {
 		slog.Error("While running words_shared", "err", err)
 		return 1

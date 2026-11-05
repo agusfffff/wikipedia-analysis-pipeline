@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"tp-wikimedia/common/logging"
 	"tp-wikimedia/common/middleware"
+	"tp-wikimedia/common/ready"
 	reducer "tp-wikimedia/top20_reducer/reducer"
 )
 
@@ -98,6 +99,7 @@ func run() int {
 
 	slog.Info("node started")
 
+	ready.Mark()
 	if err := server.Run(); err != nil {
 		slog.Error("While running reducer", "err", err)
 		return 1

@@ -12,6 +12,7 @@ import (
 	"time"
 	"tp-wikimedia/common/logging"
 	"tp-wikimedia/common/middleware"
+	"tp-wikimedia/common/ready"
 	"tp-wikimedia/images_downloader/downloader"
 	"tp-wikimedia/images_downloader/transport_mock"
 )
@@ -124,6 +125,7 @@ func run() int {
 
 	slog.Info("node started")
 
+	ready.Mark()
 	if err := server.Run(); err != nil {
 		slog.Error("While running images downloader", "err", err)
 		return 1

@@ -8,6 +8,7 @@ import (
 
 	"tp-wikimedia/common/logging"
 	"tp-wikimedia/common/middleware"
+	"tp-wikimedia/common/ready"
 	"tp-wikimedia/split_words/split_words"
 )
 
@@ -133,6 +134,7 @@ func run() int {
 
 	slog.Info("node started", "id", config.Id, "partitions_r", config.PartitionsR, "prefix", config.SplitWordsPrefix)
 
+	ready.Mark()
 	if err := server.Run(); err != nil {
 		slog.Error("While running split_words", "err", err)
 		return 1

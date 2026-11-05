@@ -8,6 +8,7 @@ import (
 
 	"tp-wikimedia/common/logging"
 	"tp-wikimedia/common/middleware"
+	"tp-wikimedia/common/ready"
 	"tp-wikimedia/results_q1/q1"
 )
 
@@ -98,6 +99,7 @@ func main() {
 	defer control.Close()
 
 	slog.Info("results_q1 started", "queue", cfg.inputQueue, "results_exchange", cfg.resultsExchange, "control", cfg.controlExchange)
+	ready.Mark()
 	if err := q1.New(input, output, control, cfg.replicaID, cfg.parserQuantity).Run(); err != nil {
 		slog.Error("results_q1 stopped with error", "err", err)
 	}

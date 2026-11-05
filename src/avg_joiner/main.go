@@ -9,6 +9,7 @@ import (
 	"tp-wikimedia/avg_joiner/join"
 	"tp-wikimedia/common/logging"
 	"tp-wikimedia/common/middleware"
+	"tp-wikimedia/common/ready"
 )
 
 func loadConfig() (join.JoinConfig, error) {
@@ -92,6 +93,7 @@ func run() int {
 
 	slog.Info("node started")
 
+	ready.Mark()
 	if err := server.Run(); err != nil {
 		slog.Error("While running join", "err", err)
 		return 1
