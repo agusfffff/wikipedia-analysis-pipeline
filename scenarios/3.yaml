@@ -431,7 +431,6 @@ services:
       - PROMEDIO_EXCHANGE=promedio
       - Q5_QUEUE=q5_results
       - FILTER_PREFIX=filter_q5
-      - CONTROL_EXCHANGE=q5_control
       - COUNT_WORDS_AMOUNT=1
       - REPLICA_ID=1
       - LOG_LEVEL=info

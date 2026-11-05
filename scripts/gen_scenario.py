@@ -219,6 +219,7 @@ def build_services(cfg):
             "SPLIT_WORDS_EXCHANGE=split_words",
             f"PARTITIONS_R={cfg['PARTITIONS_R']}",
             f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
+            f"REPLICA_ID={i}",
         ])
 
     r = cfg["PARTITIONS_R"]
@@ -229,6 +230,7 @@ def build_services(cfg):
             f"QUEUE_NAME=q3_{j}",
             "SPLIT_WORDS_EXCHANGE=split_words",
             "RESULTS_EXCHANGE=results",
+            f"SPLIT_WORDS_AMOUNT={cfg['SPLIT_WORDS_QUANTITY']}",
         ])
 
     for i in range(1, cfg["SUM_Q4_QUANTITY"] + 1):
@@ -300,7 +302,6 @@ def build_services(cfg):
             "PROMEDIO_EXCHANGE=promedio",
             "Q5_QUEUE=q5_results",
             "FILTER_PREFIX=filter_q5",
-            "CONTROL_EXCHANGE=q5_control",
             f"COUNT_WORDS_AMOUNT={cfg['COUNT_WORDS_QUANTITY']}",
             f"REPLICA_ID={i}",
             "LOG_LEVEL=info",

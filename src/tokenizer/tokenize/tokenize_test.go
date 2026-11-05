@@ -47,6 +47,56 @@ func TestDropsNumericTokens(t *testing.T) {
 	}
 }
 
+func TestKeepsAlphanumericTokensWithDigits(t *testing.T) {
+	// The notebook only drops tokens that are pure numbers; km2/3d survive.
+	words := Words("asteroid km2 big 3d shape 42", "en")
+	want := []string{"asteroid", "km2", "big", "3d", "shape"}
+	if !reflect.DeepEqual(words, want) {
+		t.Errorf("got %v, want %v", words, want)
+	}
+}
+
+func TestAppliesUnionOfEnglishAndFrenchStopwordsRegardlessOfLanguage(t *testing.T) {
+	// "est" is a French stopword: the notebook removes it even from English
+	// text, because it unions both lists for every abstract.
+	enWords := Words("the concert est tonight", "en")
+	if !reflect.DeepEqual(enWords, []string{"concert", "tonight"}) {
+		t.Errorf("en: got %v, want [concert tonight]", enWords)
+	}
+	frWords := Words("le may arrive demain", "fr")
+	if !reflect.DeepEqual(frWords, []string{"arrive", "demain"}) {
+		t.Errorf("fr: got %v, want [arrive demain]", frWords)
+	}
+}
+
+func TestSplitsHyphenatedAndApostropheWords(t *testing.T) {
+	// The notebook's \b\w+\b splits on hyphens and apostrophes instead of
+	// keeping them inside the token. ("well" is a bbalet English stopword
+	// and single-character tokens are dropped, so "n" and "t" disappear.)
+	words := Words("foo-bar rock-n-roll don't", "en")
+	want := []string{"foo", "bar", "rock", "roll", "don"}
+	if !reflect.DeepEqual(words, want) {
+		t.Errorf("got %v, want %v", words, want)
+	}
+}
+
+func TestDropsSingleCharacterTokens(t *testing.T) {
+	// Letters standing alone (not even stopwords) carry no signal.
+	words := Words("x q w r pg 13", "en")
+	want := []string{"pg"}
+	if !reflect.DeepEqual(words, want) {
+		t.Errorf("got %v, want %v", words, want)
+	}
+}
+
+func TestKeepsAccentedWords(t *testing.T) {
+	words := Words("Astéroïde Bélanger découvert", "fr")
+	want := []string{"astéroïde", "bélanger", "découvert"}
+	if !reflect.DeepEqual(words, want) {
+		t.Errorf("got %v, want %v", words, want)
+	}
+}
+
 func TestEmptyAbstractYieldsNoWords(t *testing.T) {
 	words := Words("   ", "en")
 	if len(words) != 0 {
