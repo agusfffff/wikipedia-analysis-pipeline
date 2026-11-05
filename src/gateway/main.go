@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io"
@@ -155,7 +156,9 @@ func (s *Server) handleClient(conn net.Conn) {
 	// Set read deadline for initial handshake
 	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
 
-	msgType, err := external.ReadMsgType(conn)
+	br := bufio.NewReaderSize(conn, 128*1024)
+
+	msgType, err := external.ReadMsgType(br)
 	if err != nil {
 		if !errors.Is(err, io.EOF) {
 			log.Printf("[Gateway %s] Error reading message type from %s: %v", s.config.GatewayID, conn.RemoteAddr(), err)
@@ -170,7 +173,7 @@ func (s *Server) handleClient(conn net.Conn) {
 
 	switch msgType {
 	case external.MsgClientHandshake:
-		id, err := external.ReadClientHandshake(conn)
+		id, err := external.ReadClientHandshake(br)
 		if err != nil {
 			log.Printf("[Gateway %s] Handshake read error from %s: %v", s.config.GatewayID, conn.RemoteAddr(), err)
 			_ = conn.Close()
@@ -190,7 +193,7 @@ func (s *Server) handleClient(conn net.Conn) {
 
 	case external.MsgArticleBatch:
 		// Client directly streamed first batch without handshake; generate client ID
-		rawBatch, err := external.ReadArticleBatch(conn)
+		rawBatch, err := external.ReadArticleBatch(br)
 		if err != nil {
 			log.Printf("[Gateway %s] Error reading first batch from %s: %v", s.config.GatewayID, conn.RemoteAddr(), err)
 			_ = conn.Close()
@@ -207,7 +210,7 @@ func (s *Server) handleClient(conn net.Conn) {
 		return
 	}
 
-	session := s.sessionManager.Register(clientID, conn)
+	session := s.sessionManager.Register(clientID, conn, br)
 	log.Printf("[Gateway %s] Client session registered: %s (remote: %s)", s.config.GatewayID, clientID, conn.RemoteAddr())
 
 	// If there was an already-read first batch, process it now

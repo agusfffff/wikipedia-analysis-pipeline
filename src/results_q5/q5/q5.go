@@ -152,24 +152,31 @@ func (r *ResultsQ5) act(clientID string, res stagesync.Result) error {
 	return r.flush(clientID)
 }
 
+const resultBatchSize = 500
+
 // flush publishes every accumulated result of clientID to the results
-// exchange followed by the end-of-query marker, then drops the client's
-// state. Results are routed to the gateway that owns the client, identified
-// by the client ID prefix (see the gateway handshake). On publish error the
-// state is kept and the error is returned so the caller requeues the
+// exchange in batches followed by the end-of-query marker, then drops the
+// client's state. Results are routed to the gateway that owns the client,
+// identified by the client ID prefix (see the gateway handshake). On publish
+// error the state is kept and the error is returned so the caller requeues the
 // triggering message.
 func (r *ResultsQ5) flush(clientID string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	key := gatewayKey(clientID)
-	for _, result := range r.state[clientID] {
-		msg, err := r.serializeResult(clientID, result)
+	results := r.state[clientID]
+	for i := 0; i < len(results); i += resultBatchSize {
+		end := i + resultBatchSize
+		if end > len(results) {
+			end = len(results)
+		}
+		msg, err := r.serializeBatch(clientID, results[i:end])
 		if err != nil {
 			return err
 		}
 		if err := r.output.SendWithKey(*msg, key); err != nil {
-			return fmt.Errorf("publishing Q5 result for client %s: %w", clientID, err)
+			return fmt.Errorf("publishing Q5 batch for client %s: %w", clientID, err)
 		}
 	}
 
@@ -204,10 +211,12 @@ func (r *ResultsQ5) publishReport(clientID string, rep *stagesync.Report) error 
 	return r.control.SendWithKey(*msg, ControlEOFKey)
 }
 
-func (r *ResultsQ5) serializeResult(clientID string, result model.Q5Result) (*middleware.Message, error) {
+func (r *ResultsQ5) serializeBatch(clientID string, batch []model.Q5Result) (*middleware.Message, error) {
 	var buf bytes.Buffer
-	if err := external.WriteResultQ5(&buf, &result); err != nil {
-		return nil, fmt.Errorf("serializing Q5 result payload: %w", err)
+	for _, result := range batch {
+		if err := external.WriteResultQ5(&buf, &result); err != nil {
+			return nil, fmt.Errorf("serializing Q5 result payload: %w", err)
+		}
 	}
 	msg, err := inner.SerializeQueryResult(clientID, model.Query5, false, buf.String())
 	if err != nil {

@@ -9,7 +9,7 @@ services:
       - "5672:5672"
       - "15672:15672"
     healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      test: [ "CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity" ]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -19,7 +19,7 @@ services:
   gateway_1:
     image: tp-wikimedia
     pull_policy: never
-    entrypoint: ["/app/gateway"]
+    entrypoint: [ "/app/gateway" ]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -91,7 +91,7 @@ services:
       results_q5_2:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
+      test: [ "CMD", "test", "-f", "/tmp/ready" ]
       interval: 1s
       timeout: 1s
       retries: 60
@@ -101,7 +101,7 @@ services:
   gateway_2:
     image: tp-wikimedia
     pull_policy: never
-    entrypoint: ["/app/gateway"]
+    entrypoint: [ "/app/gateway" ]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -173,7 +173,7 @@ services:
       results_q5_2:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
+      test: [ "CMD", "test", "-f", "/tmp/ready" ]
       interval: 1s
       timeout: 1s
       retries: 60
@@ -183,7 +183,7 @@ services:
   router:
     image: tp-wikimedia
     pull_policy: missing
-    entrypoint: ["/app/router"]
+    entrypoint: [ "/app/router" ]
     build:
       context: ./src
     container_name: router
@@ -198,7 +198,7 @@ services:
       gateway_2:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
+      test: [ "CMD", "test", "-f", "/tmp/ready" ]
       interval: 1s
       timeout: 1s
       retries: 60
@@ -208,7 +208,7 @@ services:
   parser_1:
     image: tp-wikimedia
     pull_policy: never
-    entrypoint: ["/app/parser"]
+    entrypoint: [ "/app/parser" ]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -222,7 +222,7 @@ services:
       rabbitmq:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
+      test: [ "CMD", "test", "-f", "/tmp/ready" ]
       interval: 1s
       timeout: 1s
       retries: 60
@@ -232,7 +232,7 @@ services:
   parser_2:
     image: tp-wikimedia
     pull_policy: never
-    entrypoint: ["/app/parser"]
+    entrypoint: [ "/app/parser" ]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -246,7 +246,7 @@ services:
       rabbitmq:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
+      test: [ "CMD", "test", "-f", "/tmp/ready" ]
       interval: 1s
       timeout: 1s
       retries: 60
@@ -256,7 +256,7 @@ services:
   results_q1_1:
     image: tp-wikimedia
     pull_policy: never
-    entrypoint: ["/app/results_q1"]
+    entrypoint: [ "/app/results_q1" ]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -270,7 +270,7 @@ services:
       rabbitmq:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
+      test: [ "CMD", "test", "-f", "/tmp/ready" ]
       interval: 1s
       timeout: 1s
       retries: 60
@@ -280,7 +280,7 @@ services:
   results_q1_2:
     image: tp-wikimedia
     pull_policy: never
-    entrypoint: ["/app/results_q1"]
+    entrypoint: [ "/app/results_q1" ]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -294,7 +294,7 @@ services:
       rabbitmq:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
+      test: [ "CMD", "test", "-f", "/tmp/ready" ]
       interval: 1s
       timeout: 1s
       retries: 60
@@ -304,7 +304,7 @@ services:
   tokenizer_1:
     image: tp-wikimedia
     pull_policy: never
-    entrypoint: ["/app/tokenizer"]
+    entrypoint: [ "/app/tokenizer" ]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -315,7 +315,7 @@ services:
       rabbitmq:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
+      test: [ "CMD", "test", "-f", "/tmp/ready" ]
       interval: 1s
       timeout: 1s
       retries: 60
@@ -325,7 +325,7 @@ services:
   tokenizer_2:
     image: tp-wikimedia
     pull_policy: never
-    entrypoint: ["/app/tokenizer"]
+    entrypoint: [ "/app/tokenizer" ]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -336,7 +336,7 @@ services:
       rabbitmq:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
+      test: [ "CMD", "test", "-f", "/tmp/ready" ]
       interval: 1s
       timeout: 1s
       retries: 60
@@ -346,7 +346,7 @@ services:
   images_downloader_1:
     image: tp-wikimedia
     pull_policy: never
-    entrypoint: ["/app/images_downloader"]
+    entrypoint: [ "/app/images_downloader" ]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -360,7 +360,7 @@ services:
       rabbitmq:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
+      test: [ "CMD", "test", "-f", "/tmp/ready" ]
       interval: 1s
       timeout: 1s
       retries: 60
@@ -370,7 +370,7 @@ services:
   images_downloader_2:
     image: tp-wikimedia
     pull_policy: never
-    entrypoint: ["/app/images_downloader"]
+    entrypoint: [ "/app/images_downloader" ]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -384,7 +384,7 @@ services:
       rabbitmq:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
+      test: [ "CMD", "test", "-f", "/tmp/ready" ]
       interval: 1s
       timeout: 1s
       retries: 60
@@ -394,7 +394,7 @@ services:
   results_q2_1:
     image: tp-wikimedia
     pull_policy: never
-    entrypoint: ["/app/results_q2"]
+    entrypoint: [ "/app/results_q2" ]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -408,7 +408,7 @@ services:
       rabbitmq:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
+      test: [ "CMD", "test", "-f", "/tmp/ready" ]
       interval: 1s
       timeout: 1s
       retries: 60
@@ -418,7 +418,7 @@ services:
   results_q2_2:
     image: tp-wikimedia
     pull_policy: never
-    entrypoint: ["/app/results_q2"]
+    entrypoint: [ "/app/results_q2" ]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -432,7 +432,7 @@ services:
       rabbitmq:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
+      test: [ "CMD", "test", "-f", "/tmp/ready" ]
       interval: 1s
       timeout: 1s
       retries: 60
@@ -442,7 +442,7 @@ services:
   split_words_1:
     image: tp-wikimedia
     pull_policy: never
-    entrypoint: ["/app/split_words"]
+    entrypoint: [ "/app/split_words" ]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -455,7 +455,7 @@ services:
       rabbitmq:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
+      test: [ "CMD", "test", "-f", "/tmp/ready" ]
       interval: 1s
       timeout: 1s
       retries: 60
@@ -465,7 +465,7 @@ services:
   split_words_2:
     image: tp-wikimedia
     pull_policy: never
-    entrypoint: ["/app/split_words"]
+    entrypoint: [ "/app/split_words" ]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -478,7 +478,7 @@ services:
       rabbitmq:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
+      test: [ "CMD", "test", "-f", "/tmp/ready" ]
       interval: 1s
       timeout: 1s
       retries: 60
@@ -488,7 +488,7 @@ services:
   words_shared_0:
     image: tp-wikimedia
     pull_policy: never
-    entrypoint: ["/app/words_shared"]
+    entrypoint: [ "/app/words_shared" ]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -502,7 +502,7 @@ services:
       rabbitmq:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
+      test: [ "CMD", "test", "-f", "/tmp/ready" ]
       interval: 1s
       timeout: 1s
       retries: 60
@@ -512,7 +512,7 @@ services:
   words_shared_1:
     image: tp-wikimedia
     pull_policy: never
-    entrypoint: ["/app/words_shared"]
+    entrypoint: [ "/app/words_shared" ]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -526,7 +526,7 @@ services:
       rabbitmq:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
+      test: [ "CMD", "test", "-f", "/tmp/ready" ]
       interval: 1s
       timeout: 1s
       retries: 60
@@ -536,7 +536,7 @@ services:
   sum_q4_1:
     image: tp-wikimedia
     pull_policy: never
-    entrypoint: ["/app/sum_q4"]
+    entrypoint: [ "/app/sum_q4" ]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -552,7 +552,7 @@ services:
       rabbitmq:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
+      test: [ "CMD", "test", "-f", "/tmp/ready" ]
       interval: 1s
       timeout: 1s
       retries: 60
@@ -562,7 +562,7 @@ services:
   sum_q4_2:
     image: tp-wikimedia
     pull_policy: never
-    entrypoint: ["/app/sum_q4"]
+    entrypoint: [ "/app/sum_q4" ]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -578,7 +578,7 @@ services:
       rabbitmq:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
+      test: [ "CMD", "test", "-f", "/tmp/ready" ]
       interval: 1s
       timeout: 1s
       retries: 60
@@ -588,7 +588,7 @@ services:
   top20_reducer_0:
     image: tp-wikimedia
     pull_policy: never
-    entrypoint: ["/app/top20_reducer"]
+    entrypoint: [ "/app/top20_reducer" ]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -602,7 +602,7 @@ services:
       rabbitmq:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
+      test: [ "CMD", "test", "-f", "/tmp/ready" ]
       interval: 1s
       timeout: 1s
       retries: 60
@@ -612,7 +612,7 @@ services:
   top20_reducer_1:
     image: tp-wikimedia
     pull_policy: never
-    entrypoint: ["/app/top20_reducer"]
+    entrypoint: [ "/app/top20_reducer" ]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -626,7 +626,7 @@ services:
       rabbitmq:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
+      test: [ "CMD", "test", "-f", "/tmp/ready" ]
       interval: 1s
       timeout: 1s
       retries: 60
@@ -636,7 +636,7 @@ services:
   top20_joiner_1:
     image: tp-wikimedia
     pull_policy: never
-    entrypoint: ["/app/top20_joiner"]
+    entrypoint: [ "/app/top20_joiner" ]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -649,7 +649,7 @@ services:
       rabbitmq:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
+      test: [ "CMD", "test", "-f", "/tmp/ready" ]
       interval: 1s
       timeout: 1s
       retries: 60
@@ -659,7 +659,7 @@ services:
   top20_joiner_2:
     image: tp-wikimedia
     pull_policy: never
-    entrypoint: ["/app/top20_joiner"]
+    entrypoint: [ "/app/top20_joiner" ]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -672,7 +672,7 @@ services:
       rabbitmq:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
+      test: [ "CMD", "test", "-f", "/tmp/ready" ]
       interval: 1s
       timeout: 1s
       retries: 60
@@ -682,7 +682,7 @@ services:
   count_words_1:
     image: tp-wikimedia
     pull_policy: never
-    entrypoint: ["/app/count_words"]
+    entrypoint: [ "/app/count_words" ]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -698,7 +698,7 @@ services:
       rabbitmq:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
+      test: [ "CMD", "test", "-f", "/tmp/ready" ]
       interval: 1s
       timeout: 1s
       retries: 60
@@ -708,7 +708,7 @@ services:
   count_words_2:
     image: tp-wikimedia
     pull_policy: never
-    entrypoint: ["/app/count_words"]
+    entrypoint: [ "/app/count_words" ]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -724,7 +724,7 @@ services:
       rabbitmq:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
+      test: [ "CMD", "test", "-f", "/tmp/ready" ]
       interval: 1s
       timeout: 1s
       retries: 60
@@ -734,7 +734,7 @@ services:
   sum_q5_1:
     image: tp-wikimedia
     pull_policy: never
-    entrypoint: ["/app/sum_q5"]
+    entrypoint: [ "/app/sum_q5" ]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -749,7 +749,7 @@ services:
       rabbitmq:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
+      test: [ "CMD", "test", "-f", "/tmp/ready" ]
       interval: 1s
       timeout: 1s
       retries: 60
@@ -759,7 +759,7 @@ services:
   sum_q5_2:
     image: tp-wikimedia
     pull_policy: never
-    entrypoint: ["/app/sum_q5"]
+    entrypoint: [ "/app/sum_q5" ]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -774,7 +774,7 @@ services:
       rabbitmq:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
+      test: [ "CMD", "test", "-f", "/tmp/ready" ]
       interval: 1s
       timeout: 1s
       retries: 60
@@ -784,7 +784,7 @@ services:
   avg_joiner_1:
     image: tp-wikimedia
     pull_policy: never
-    entrypoint: ["/app/avg_joiner"]
+    entrypoint: [ "/app/avg_joiner" ]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -797,7 +797,7 @@ services:
       rabbitmq:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
+      test: [ "CMD", "test", "-f", "/tmp/ready" ]
       interval: 1s
       timeout: 1s
       retries: 60
@@ -807,7 +807,7 @@ services:
   avg_joiner_2:
     image: tp-wikimedia
     pull_policy: never
-    entrypoint: ["/app/avg_joiner"]
+    entrypoint: [ "/app/avg_joiner" ]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -820,7 +820,7 @@ services:
       rabbitmq:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
+      test: [ "CMD", "test", "-f", "/tmp/ready" ]
       interval: 1s
       timeout: 1s
       retries: 60
@@ -830,7 +830,7 @@ services:
   filter_q5_1:
     image: tp-wikimedia
     pull_policy: never
-    entrypoint: ["/app/filter_q5"]
+    entrypoint: [ "/app/filter_q5" ]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -845,7 +845,7 @@ services:
       rabbitmq:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
+      test: [ "CMD", "test", "-f", "/tmp/ready" ]
       interval: 1s
       timeout: 1s
       retries: 60
@@ -855,7 +855,7 @@ services:
   filter_q5_2:
     image: tp-wikimedia
     pull_policy: never
-    entrypoint: ["/app/filter_q5"]
+    entrypoint: [ "/app/filter_q5" ]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -870,7 +870,7 @@ services:
       rabbitmq:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
+      test: [ "CMD", "test", "-f", "/tmp/ready" ]
       interval: 1s
       timeout: 1s
       retries: 60
@@ -880,7 +880,7 @@ services:
   results_q5_1:
     image: tp-wikimedia
     pull_policy: never
-    entrypoint: ["/app/results_q5"]
+    entrypoint: [ "/app/results_q5" ]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -894,7 +894,7 @@ services:
       rabbitmq:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
+      test: [ "CMD", "test", "-f", "/tmp/ready" ]
       interval: 1s
       timeout: 1s
       retries: 60
@@ -904,7 +904,7 @@ services:
   results_q5_2:
     image: tp-wikimedia
     pull_policy: never
-    entrypoint: ["/app/results_q5"]
+    entrypoint: [ "/app/results_q5" ]
     environment:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
@@ -918,7 +918,7 @@ services:
       rabbitmq:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
+      test: [ "CMD", "test", "-f", "/tmp/ready" ]
       interval: 1s
       timeout: 1s
       retries: 60
@@ -928,11 +928,11 @@ services:
   client_1:
     image: tp-wikimedia
     pull_policy: never
-    entrypoint: ["/app/client"]
+    entrypoint: [ "/app/client" ]
     environment:
       - ROUTER_HOST=router
       - ROUTER_PORT=8000
-      - DATA_DIR=/data
+      - DATA_DIR=/data/demo
       - OUTPUT_DIR=/output
       - BATCH_SIZE=500
     networks:
@@ -947,11 +947,11 @@ services:
   client_2:
     image: tp-wikimedia
     pull_policy: never
-    entrypoint: ["/app/client"]
+    entrypoint: [ "/app/client" ]
     environment:
       - ROUTER_HOST=router
       - ROUTER_PORT=8000
-      - DATA_DIR=/data
+      - DATA_DIR=/data/demo
       - OUTPUT_DIR=/output
       - BATCH_SIZE=500
     networks:

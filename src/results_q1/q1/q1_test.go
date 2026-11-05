@@ -68,21 +68,34 @@ func decodeQueryResults(t *testing.T, sent []middlewaretest.Sent) []decodedResul
 	return results
 }
 
-func decodeQ1Payload(t *testing.T, payload string) *model.Q1Result {
+func decodeQ1Payloads(t *testing.T, payload string) []model.Q1Result {
 	t.Helper()
 	sr := strings.NewReader(payload)
-	mt, err := external.ReadMsgType(sr)
-	if err != nil {
-		t.Fatalf("reading payload msg type: %v", err)
+	var list []model.Q1Result
+	for sr.Len() > 0 {
+		mt, err := external.ReadMsgType(sr)
+		if err != nil {
+			t.Fatalf("reading payload msg type: %v", err)
+		}
+		if mt != external.MsgResultQ1 {
+			t.Fatalf("payload msg type = %v, want MsgResultQ1", mt)
+		}
+		got, err := external.ReadResultQ1(sr)
+		if err != nil {
+			t.Fatalf("decoding Q1 payload: %v", err)
+		}
+		list = append(list, *got)
 	}
-	if mt != external.MsgResultQ1 {
-		t.Fatalf("payload msg type = %v, want MsgResultQ1", mt)
+	return list
+}
+
+func decodeQ1Payload(t *testing.T, payload string) *model.Q1Result {
+	t.Helper()
+	list := decodeQ1Payloads(t, payload)
+	if len(list) == 0 {
+		t.Fatal("empty payload")
 	}
-	got, err := external.ReadResultQ1(sr)
-	if err != nil {
-		t.Fatalf("decoding Q1 payload: %v", err)
-	}
-	return got
+	return &list[0]
 }
 
 func TestFlushesAccumulatedResultsOnEOF(t *testing.T) {
@@ -98,21 +111,24 @@ func TestFlushesAccumulatedResultsOnEOF(t *testing.T) {
 	deliverBatch(t, input, "c1", articles)
 	deliverParsedEOF(t, input, "c1", 1, 1)
 
-	sent := middlewaretest.WaitForSent(t, output, 3)
+	sent := middlewaretest.WaitForSent(t, output, 2)
 	results := decodeQueryResults(t, sent)
 
+	r := results[0]
+	if r.clientID != "c1" || r.queryID != model.Query1 || r.isEnd {
+		t.Errorf("result[0] = (client %q, query %d, isEnd %v), want (c1, Query1, false)", r.clientID, r.queryID, r.isEnd)
+	}
+	got := decodeQ1Payloads(t, r.payload)
+	if len(got) != len(articles) {
+		t.Fatalf("got %d articles in batch, want %d", len(got), len(articles))
+	}
 	for i, article := range articles {
-		r := results[i]
-		if r.clientID != "c1" || r.queryID != model.Query1 || r.isEnd {
-			t.Errorf("result[%d] = (client %q, query %d, isEnd %v), want (c1, Query1, false)", i, r.clientID, r.queryID, r.isEnd)
-		}
-		got := decodeQ1Payload(t, r.payload)
-		if got.URL != article.URL || got.DateModified != article.DateModified {
-			t.Errorf("payload[%d] = %+v, want %+v", i, got, model.Q1Result{URL: article.URL, DateModified: article.DateModified})
+		if got[i].URL != article.URL || got[i].DateModified != article.DateModified {
+			t.Errorf("payload[%d] = %+v, want %+v", i, got[i], model.Q1Result{URL: article.URL, DateModified: article.DateModified})
 		}
 	}
 
-	last := results[2]
+	last := results[1]
 	if !last.isEnd || last.payload != "" {
 		t.Errorf("final message = (isEnd %v, payload %q), want (true, empty)", last.isEnd, last.payload)
 	}

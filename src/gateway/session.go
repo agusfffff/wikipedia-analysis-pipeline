@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"io"
 	"net"
 	"sync"
@@ -12,6 +13,7 @@ import (
 type ClientSession struct {
 	ID               string
 	Conn             net.Conn
+	Reader           *bufio.Reader
 	writeMu          sync.Mutex
 	queriesMu        sync.Mutex
 	completedQueries map[model.QueryID]bool
@@ -21,10 +23,17 @@ type ClientSession struct {
 }
 
 // NewClientSession creates a new session for a connected client socket.
-func NewClientSession(clientID string, conn net.Conn) *ClientSession {
+func NewClientSession(clientID string, conn net.Conn, r ...*bufio.Reader) *ClientSession {
+	var reader *bufio.Reader
+	if len(r) > 0 && r[0] != nil {
+		reader = r[0]
+	} else if conn != nil {
+		reader = bufio.NewReaderSize(conn, 128*1024)
+	}
 	return &ClientSession{
 		ID:               clientID,
 		Conn:             conn,
+		Reader:           reader,
 		completedQueries: make(map[model.QueryID]bool),
 		endedReplicas:    make(map[model.QueryID]map[int]bool),
 		done:             make(chan struct{}),
@@ -102,11 +111,11 @@ func NewSessionManager() *SessionManager {
 }
 
 // Register adds a new client session to the manager.
-func (m *SessionManager) Register(clientID string, conn net.Conn) *ClientSession {
+func (m *SessionManager) Register(clientID string, conn net.Conn, r ...*bufio.Reader) *ClientSession {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	session := NewClientSession(clientID, conn)
+	session := NewClientSession(clientID, conn, r...)
 	m.sessions[clientID] = session
 	return session
 }

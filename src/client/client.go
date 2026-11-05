@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"tp-wikimedia/common/messageprotocol/external"
+	"tp-wikimedia/common/model"
 )
 
 // Client coordinates discovering the Gateway, streaming article datasets,
@@ -118,39 +120,74 @@ func (c *Client) waitAck(ctx context.Context, ackCh <-chan struct{}, errCh <-cha
 	}
 }
 
+type rawBatchResult struct {
+	batch []model.RawArticle
+	err   error
+}
+
 func (c *Client) streamDataset(ctx context.Context, conn net.Conn, ackCh <-chan struct{}, errCh <-chan error) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	batchCount := 0
 	totalArticles := 0
 
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-		}
+	// Prefetch channel with capacity 1: concurrently reads and decompresses the next batch
+	// from disk while the current batch is being sent and waiting for ACK from the Gateway.
+	prefetchCh := make(chan rawBatchResult, 1)
 
-		batch, err := c.reader.ReadBatch(c.cfg.BatchSize)
-		if err != nil && !errors.Is(err, io.EOF) {
-			return fmt.Errorf("error reading batch from dataset: %w", err)
-		}
-
-		if len(batch) > 0 {
-			batchCount++
-			totalArticles += len(batch)
-
-			// Send article batch
-			if err := external.WriteArticleBatch(conn, batch); err != nil {
-				return fmt.Errorf("failed to send batch %d to gateway: %w", batchCount, err)
+	go func() {
+		defer close(prefetchCh)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			default:
 			}
 
-			// Await ACK for backpressure / stop-and-wait
-			if err := c.waitAck(ctx, ackCh, errCh); err != nil {
-				return fmt.Errorf("error waiting ACK for batch %d: %w", batchCount, err)
+			batch, err := c.reader.ReadBatch(c.cfg.BatchSize)
+			if err != nil && !errors.Is(err, io.EOF) {
+				select {
+				case prefetchCh <- rawBatchResult{err: err}:
+				case <-ctx.Done():
+				}
+				return
+			}
+
+			if len(batch) > 0 {
+				select {
+				case prefetchCh <- rawBatchResult{batch: batch}:
+				case <-ctx.Done():
+					return
+				}
+			}
+
+			if errors.Is(err, io.EOF) {
+				return
 			}
 		}
+	}()
 
-		if errors.Is(err, io.EOF) {
-			break
+	for item := range prefetchCh {
+		if item.err != nil {
+			return fmt.Errorf("error reading batch from dataset: %w", item.err)
+		}
+		batch := item.batch
+		batchCount++
+		totalArticles += len(batch)
+
+		// Send article batch
+		if err := external.WriteArticleBatch(conn, batch); err != nil {
+			return fmt.Errorf("failed to send batch %d to gateway: %w", batchCount, err)
+		}
+
+		// Await ACK for backpressure / stop-and-wait
+		if err := c.waitAck(ctx, ackCh, errCh); err != nil {
+			return fmt.Errorf("error waiting ACK for batch %d: %w", batchCount, err)
+		}
+
+		if batchCount%200 == 0 {
+			log.Printf("[Client] Progress: sent %d articles in %d batches...", totalArticles, batchCount)
 		}
 	}
 
@@ -178,8 +215,10 @@ func (c *Client) receiveLoop(ctx context.Context, conn net.Conn, ackCh chan<- st
 		errCh <- loopErr
 	}()
 
+	reader := bufio.NewReaderSize(conn, 128*1024)
+
 	for {
-		msgType, err := external.ReadMsgType(conn)
+		msgType, err := external.ReadMsgType(reader)
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				return
@@ -204,7 +243,7 @@ func (c *Client) receiveLoop(ctx context.Context, conn net.Conn, ackCh chan<- st
 			}
 
 		case external.MsgResultQ1:
-			res, err := external.ReadResultQ1(conn)
+			res, err := external.ReadResultQ1(reader)
 			if err != nil {
 				loopErr = fmt.Errorf("failed to read Q1 result: %w", err)
 				return
@@ -217,7 +256,7 @@ func (c *Client) receiveLoop(ctx context.Context, conn net.Conn, ackCh chan<- st
 			}
 
 		case external.MsgResultQ2:
-			res, err := external.ReadResultQ2(conn)
+			res, err := external.ReadResultQ2(reader)
 			if err != nil {
 				loopErr = fmt.Errorf("failed to read Q2 result: %w", err)
 				return
@@ -230,7 +269,7 @@ func (c *Client) receiveLoop(ctx context.Context, conn net.Conn, ackCh chan<- st
 			}
 
 		case external.MsgResultQ3:
-			res, err := external.ReadResultQ3(conn)
+			res, err := external.ReadResultQ3(reader)
 			if err != nil {
 				loopErr = fmt.Errorf("failed to read Q3 result: %w", err)
 				return
@@ -243,7 +282,7 @@ func (c *Client) receiveLoop(ctx context.Context, conn net.Conn, ackCh chan<- st
 			}
 
 		case external.MsgResultQ4:
-			res, err := external.ReadResultQ4(conn)
+			res, err := external.ReadResultQ4(reader)
 			if err != nil {
 				loopErr = fmt.Errorf("failed to read Q4 result: %w", err)
 				return
@@ -256,7 +295,7 @@ func (c *Client) receiveLoop(ctx context.Context, conn net.Conn, ackCh chan<- st
 			}
 
 		case external.MsgResultQ4Top:
-			items, err := external.ReadResultQ4Top(conn)
+			items, err := external.ReadResultQ4Top(reader)
 			if err != nil {
 				loopErr = fmt.Errorf("failed to read Q4Top results: %w", err)
 				return
@@ -269,7 +308,7 @@ func (c *Client) receiveLoop(ctx context.Context, conn net.Conn, ackCh chan<- st
 			}
 
 		case external.MsgResultQ5:
-			res, err := external.ReadResultQ5(conn)
+			res, err := external.ReadResultQ5(reader)
 			if err != nil {
 				loopErr = fmt.Errorf("failed to read Q5 result: %w", err)
 				return
@@ -282,7 +321,7 @@ func (c *Client) receiveLoop(ctx context.Context, conn net.Conn, ackCh chan<- st
 			}
 
 		case external.MsgEndOfQuery:
-			queryID, err := external.ReadEndOfQuery(conn)
+			queryID, err := external.ReadEndOfQuery(reader)
 			if err != nil {
 				loopErr = fmt.Errorf("failed to read EndOfQuery: %w", err)
 				return
