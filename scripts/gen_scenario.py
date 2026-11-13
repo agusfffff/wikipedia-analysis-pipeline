@@ -44,7 +44,16 @@ DEFAULTS = {
     "FILTER_Q5_QUANTITY": 1,
     "CLIENT_QUANTITY": 1,
     "CLIENT_DATA_DIR": "/data/full",
+    "CHAOS_MONKEY_QUANTITY": 0,
+    "CHAOS_INTERVAL": "15s",
+    "CHAOS_INITIAL_DELAY": "10s",
+    "CHAOS_COOLDOWN": "30s",
+    "CHAOS_SIGNAL": "SIGTERM",
+    "CHAOS_TARGETS": "",
+    "CHAOS_EXCLUDE": "rabbitmq,router,client,chaos_monkey",
 }
+
+OPTIONAL_QUANTITIES = {"CHAOS_MONKEY_QUANTITY"}
 
 NETWORK = "distri_net"
 GO_IMAGE = "tp-wikimedia"
@@ -104,8 +113,9 @@ def load_config(path):
                 cfg[key] = int(cfg[key])
             except ValueError:
                 sys.exit(f"{key} debe ser un entero, got {cfg[key]!r}")
-            if cfg[key] < 1:
-                sys.exit(f"{key} debe ser >= 1, got {cfg[key]}")
+            min_val = 0 if key in OPTIONAL_QUANTITIES else 1
+            if cfg[key] < min_val:
+                sys.exit(f"{key} debe ser >= {min_val}, got {cfg[key]}")
     return cfg
 
 
@@ -369,6 +379,30 @@ def build_services(cfg):
         client["volumes"] = ["./datasets:/data:ro", f"./output/client_{i}:/output:rw"]
         client["depends_on"] = {"router": dict(healthy)}
         services[f"client_{i}"] = client
+
+    if cfg["CHAOS_MONKEY_QUANTITY"] >= 1:
+        chaos_env = [
+            "DOCKER_SOCKET=/var/run/docker.sock",
+            f"CHAOS_INTERVAL={cfg['CHAOS_INTERVAL']}",
+            f"CHAOS_INITIAL_DELAY={cfg['CHAOS_INITIAL_DELAY']}",
+            f"CHAOS_COOLDOWN={cfg['CHAOS_COOLDOWN']}",
+            f"CHAOS_SIGNAL={cfg['CHAOS_SIGNAL']}",
+            "CHAOS_CONTROL_PORT=9090",
+            f"CHAOS_EXCLUDE={cfg['CHAOS_EXCLUDE']}",
+        ]
+        if cfg["CHAOS_TARGETS"]:
+            chaos_env.append(f"CHAOS_TARGETS={cfg['CHAOS_TARGETS']}")
+        chaos = node(
+            "chaos_monkey",
+            chaos_env,
+            ports=None,
+            depends_on_rabbit=False,
+            healthcheck=True,
+        )
+        chaos["container_name"] = "chaos_monkey"
+        chaos["volumes"] = ["/var/run/docker.sock:/var/run/docker.sock"]
+        chaos["depends_on"] = {"router": dict(healthy)}
+        services["chaos_monkey"] = chaos
 
     return services
 

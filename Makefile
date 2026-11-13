@@ -1,6 +1,6 @@
 SCENARIO ?= 1
 
-.PHONY: all up down logs build switch gen clean ps
+.PHONY: all up down logs build switch gen clean ps chaos-kill
 
 all: build
 
@@ -30,6 +30,13 @@ switch:
 
 ps:
 	docker compose ps
+
+chaos-kill:
+	@if [ -z "$(TARGET)" ]; then \
+		echo "Usage: make chaos-kill TARGET=<service_or_container>"; \
+		exit 1; \
+	fi
+	docker compose exec chaos_monkey /app/chaos_monkey kill $(TARGET)
 
 clean:
 	docker compose down -v --remove-orphans
