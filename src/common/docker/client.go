@@ -83,9 +83,13 @@ func (c *Client) ListRunningContainers(ctx context.Context) ([]Container, error)
 	return containers, nil
 }
 
-func (c *Client) KillContainer(ctx context.Context, idOrName string) error {
-	escaped := url.PathEscape(idOrName)
-	endpoint := fmt.Sprintf("http://localhost/containers/%s/kill?signal=SIGKILL", escaped)
+func (c *Client) KillContainer(ctx context.Context, idOrName string, signal string) error {
+	if signal == "" {
+		signal = "SIGTERM"
+	}
+	escapedID := url.PathEscape(idOrName)
+	escapedSig := url.QueryEscape(signal)
+	endpoint := fmt.Sprintf("http://localhost/containers/%s/kill?signal=%s", escapedID, escapedSig)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
 	if err != nil {
@@ -94,13 +98,37 @@ func (c *Client) KillContainer(ctx context.Context, idOrName string) error {
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("killing container %s: %w", idOrName, err)
+		return fmt.Errorf("sending %s to container %s: %w", signal, idOrName, err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("unexpected status %d killing container %s: %s", resp.StatusCode, idOrName, strings.TrimSpace(string(body)))
+		return fmt.Errorf("unexpected status %d sending %s to container %s: %s", resp.StatusCode, signal, idOrName, strings.TrimSpace(string(body)))
+	}
+
+	return nil
+}
+
+func (c *Client) StartContainer(ctx context.Context, idOrName string) error {
+	escapedID := url.PathEscape(idOrName)
+	endpoint := fmt.Sprintf("http://localhost/containers/%s/start", escapedID)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
+	if err != nil {
+		return err
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("starting container %s: %w", idOrName, err)
+	}
+	defer resp.Body.Close()
+
+	// 204 No Content = started, 304 Not Modified = already running
+	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotModified && resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("unexpected status %d starting container %s: %s", resp.StatusCode, idOrName, strings.TrimSpace(string(body)))
 	}
 
 	return nil
