@@ -205,3 +205,86 @@ func TestBroadcastsOnDataAfterClosingLocally(t *testing.T) {
 		t.Errorf("broadcast received = %d, want 2", res.Broadcast.Received)
 	}
 }
+
+func TestPersistentTrackerRecoversStateAndFinishedClients(t *testing.T) {
+	dir := t.TempDir()
+
+	// Instance 1 before restart: flushEvery = 3
+	tr1, err := NewPersistent(1, 2, dir, 3)
+	if err != nil {
+		t.Fatalf("NewPersistent(tr1) failed: %v", err)
+	}
+
+	// Client "done_client" finishes completely on tr1
+	tr1.RecordData("done_client")
+	rDone := tr1.RecordUpstreamEOF("done_client", "g1", 1)
+	echo(tr1, "done_client", rDone.Broadcast)
+	resDone := tr1.HandleReport("done_client", Report{ReplicaID: 2, Received: 0, Eofs: 1, Expected: 0})
+	if !resDone.Closed {
+		t.Fatal("done_client should have closed on tr1")
+	}
+	tr1.Finish("done_client")
+
+	// Client "active_client" receives 3 batches (triggers periodic checkpoint at 3),
+	// plus 1 extra batch flushed on clean exit, plus 1 upstream EOF from "g1".
+	tr1.RecordData("active_client")
+	tr1.RecordData("active_client")
+	tr1.RecordData("active_client") // auto-checkpointed at batch 3
+	tr1.RecordData("active_client") // dirty batch #4
+	rActive := tr1.RecordUpstreamEOF("active_client", "g1", 4)
+	echo(tr1, "active_client", rActive.Broadcast)
+	if err := tr1.Flush(); err != nil {
+		t.Fatalf("tr1.Flush() failed: %v", err)
+	}
+
+	// Simulate restart: create tr2 on the same directory
+	tr2, err := NewPersistent(1, 2, dir, 3)
+	if err != nil {
+		t.Fatalf("NewPersistent(tr2) failed: %v", err)
+	}
+
+	if !tr2.IsFinished("done_client") {
+		t.Fatal("expected done_client to remain finished after restart")
+	}
+
+	// Redelivered "g1" EOF on tr2 must be deduplicated because seenEOF was persisted
+	dupEOF := tr2.RecordUpstreamEOF("active_client", "g1", 4)
+	if dupEOF.Broadcast == nil || dupEOF.Broadcast.Eofs != 1 || dupEOF.Broadcast.Received != 4 {
+		t.Fatalf("unexpected broadcast after duplicate g1 EOF on recovered tracker: %+v", dupEOF.Broadcast)
+	}
+
+	// Now replica 2 reports the second upstream EOF ("g2" with 0 batches), which should close "active_client"
+	closeRes := tr2.HandleReport("active_client", Report{ReplicaID: 2, Received: 0, Eofs: 1, Expected: 0})
+	if !closeRes.Closed {
+		t.Fatal("expected active_client to close on tr2 once replica 2 report arrived")
+	}
+}
+
+func TestPersistentTrackerFlushSavesUncommittedDataBatches(t *testing.T) {
+	dir := t.TempDir()
+
+	// flushEvery = 10, but only 2 batches arrive before clean shutdown
+	tr1, err := NewPersistent(1, 1, dir, 10)
+	if err != nil {
+		t.Fatalf("NewPersistent(tr1) failed: %v", err)
+	}
+	tr1.RecordData("c1")
+	tr1.RecordData("c1")
+	if err := tr1.Flush(); err != nil {
+		t.Fatalf("Flush() failed: %v", err)
+	}
+
+	// Restarted instance must have received == 2
+	tr2, err := NewPersistent(1, 1, dir, 10)
+	if err != nil {
+		t.Fatalf("NewPersistent(tr2) failed: %v", err)
+	}
+	res := tr2.RecordUpstreamEOF("c1", "g1", 2)
+	if res.Broadcast == nil || res.Broadcast.Received != 2 {
+		t.Fatalf("recovered tracker broadcast = %+v, want Received=2", res.Broadcast)
+	}
+	closeRes := echo(tr2, "c1", res.Broadcast)
+	if !closeRes.Closed {
+		t.Fatal("expected c1 to close immediately with recovered Received=2")
+	}
+}
