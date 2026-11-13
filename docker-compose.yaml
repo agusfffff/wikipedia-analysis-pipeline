@@ -934,7 +934,7 @@ services:
     environment:
       - ROUTER_HOST=router
       - ROUTER_PORT=8000
-      - DATA_DIR=/data/demo
+      - DATA_DIR=/data/demo1
       - OUTPUT_DIR=/output
       - BATCH_SIZE=500
     networks:
@@ -953,7 +953,7 @@ services:
     environment:
       - ROUTER_HOST=router
       - ROUTER_PORT=8000
-      - DATA_DIR=/data/demo
+      - DATA_DIR=/data/demo2
       - OUTPUT_DIR=/output
       - BATCH_SIZE=500
     networks:
@@ -972,7 +972,7 @@ services:
     environment:
       - ROUTER_HOST=router
       - ROUTER_PORT=8000
-      - DATA_DIR=/data/demo
+      - DATA_DIR=/data/demo3
       - OUTPUT_DIR=/output
       - BATCH_SIZE=500
     networks:

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"log/slog"
-	"os"
 	"strings"
 	"sync"
 
@@ -14,6 +13,7 @@ import (
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/model"
 	"tp-wikimedia/common/shutdown"
+	"tp-wikimedia/common/state"
 )
 
 type WordsSharedConfig struct {
@@ -72,7 +72,7 @@ func NewWordsShared(
 		splitWordsAmount:   splitWordsAmount,
 		inputExchange:      inputExchange,
 		resultsExchange:    resultsExchange,
-		results:            client_record.New(os.TempDir()),
+		results:            client_record.New(state.ResolveDir("words_shared", config.PartitionID)),
 		clientPartials:     make(map[string]*partial),
 		finishedClients:    make(map[string]struct{}),
 	}

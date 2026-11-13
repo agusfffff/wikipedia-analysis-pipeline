@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"log/slog"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,6 +15,7 @@ import (
 	"tp-wikimedia/common/model"
 	"tp-wikimedia/common/shutdown"
 	"tp-wikimedia/common/stagesync"
+	"tp-wikimedia/common/state"
 )
 
 // ControlEOFKey is the key every replica binds its control queue to, so each
@@ -46,7 +46,7 @@ func New(input, output, control middleware.Middleware, replicaID, parserQuantity
 		tracker: stagesync.New(replicaID, parserQuantity),
 		id:      replicaID,
 		total:   resultsQuantity,
-		results: client_record.New(os.TempDir()),
+		results: client_record.New(state.ResolveDir("results_q1", replicaID)),
 	}
 }
 
