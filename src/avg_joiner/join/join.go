@@ -2,9 +2,11 @@ package join
 
 import (
 	"log/slog"
+	"path/filepath"
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/shutdown"
+	"tp-wikimedia/common/state"
 )
 
 type JoinConfig struct {
@@ -17,24 +19,63 @@ type JoinConfig struct {
 }
 
 type partial struct {
-	sum      int64
-	n        int64
-	replicas map[int]struct{}
+	Sum      int64
+	N        int64
+	Replicas map[int]bool
+}
+
+func encodePartial(w *state.Writer, p partial) {
+	w.WriteInt64(p.Sum)
+	w.WriteInt64(p.N)
+	w.WriteMapIntBool(p.Replicas)
+}
+
+func decodePartial(r *state.Reader) (partial, error) {
+	s, err := r.ReadInt64()
+	if err != nil {
+		return partial{}, err
+	}
+	n, err := r.ReadInt64()
+	if err != nil {
+		return partial{}, err
+	}
+	replicas, err := r.ReadMapIntBool()
+	if err != nil {
+		return partial{}, err
+	}
+	return partial{Sum: s, N: n, Replicas: replicas}, nil
 }
 
 type Join struct {
 	inputExchange   middleware.Middleware
 	filtersExchange middleware.Middleware
 	sumQuantity     int
+	partialsStore   *state.ClientStore[partial]
 	clientPartials  map[string]*partial
 }
 
 func NewJoin(config JoinConfig, inputExchange, filtersExchange middleware.Middleware) *Join {
+	dir := state.ResolveDir("avg_joiner", config.Id)
+	partialsStore := state.NewClientStore[partial](filepath.Join(dir, "partials"), encodePartial, decodePartial)
+	clientPartials := make(map[string]*partial)
+	if loaded, err := partialsStore.LoadAll(); err == nil {
+		for cid, snap := range loaded {
+			s := snap
+			if s.Replicas == nil {
+				s.Replicas = make(map[int]bool)
+			}
+			clientPartials[cid] = &s
+		}
+		if len(clientPartials) > 0 {
+			slog.Info("recovered avg_joiner partials from disk", "clients", len(clientPartials))
+		}
+	}
 	return &Join{
 		inputExchange:   inputExchange,
 		filtersExchange: filtersExchange,
 		sumQuantity:     config.SumQuantity,
-		clientPartials:  make(map[string]*partial),
+		partialsStore:   partialsStore,
+		clientPartials:  clientPartials,
 	}
 }
 
@@ -74,32 +115,33 @@ func (join *Join) handleMessage(msg middleware.Message, ack func(), nack func())
 func (join *Join) addPartial(clientId string, replicaId int, sum int64, n int64) {
 	p, ok := join.clientPartials[clientId]
 	if !ok {
-		p = &partial{replicas: make(map[int]struct{})}
+		p = &partial{Replicas: make(map[int]bool)}
 		join.clientPartials[clientId] = p
 	}
 
-	if _, seen := p.replicas[replicaId]; seen {
+	if p.Replicas[replicaId] {
 		return
 	}
-	p.replicas[replicaId] = struct{}{}
-	p.sum += sum
-	p.n += n
+	p.Replicas[replicaId] = true
+	p.Sum += sum
+	p.N += n
+	_ = join.partialsStore.Save(clientId, *p)
 }
 
 // true when every sum replica sent its partial -> each one sends one per client
 func (join *Join) partialsComplete(clientId string) bool {
-	return len(join.clientPartials[clientId].replicas) == join.sumQuantity
+	return len(join.clientPartials[clientId].Replicas) == join.sumQuantity
 }
 
 // a client without articles up to 2020 has average 0
 func (join *Join) sendToFilters(clientId string) error {
 	p := join.clientPartials[clientId]
 	var average float64
-	if p.n > 0 {
-		average = float64(p.sum) / float64(p.n)
+	if p.N > 0 {
+		average = float64(p.Sum) / float64(p.N)
 	}
 
-	slog.Info("client flushed", "client", clientId, "partials", len(p.replicas), "sum", p.sum, "n", p.n, "average", average)
+	slog.Info("client flushed", "client", clientId, "partials", len(p.Replicas), "sum", p.Sum, "n", p.N, "average", average)
 
 	message, err := inner.SerializeAverageBroadcast(clientId, average)
 	if err != nil {
@@ -110,6 +152,7 @@ func (join *Join) sendToFilters(clientId string) error {
 		return err
 	}
 
+	_ = join.partialsStore.Drop(clientId)
 	delete(join.clientPartials, clientId)
 	return nil
 }

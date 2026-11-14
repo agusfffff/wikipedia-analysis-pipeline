@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"strconv"
@@ -99,7 +100,8 @@ func main() {
 	}
 	defer output.Close()
 
-	control, err := middleware.CreateFanoutExchangeMiddleware(cfg.controlExchange, "", connSettings)
+	controlQueue := fmt.Sprintf("%s_%d", cfg.controlExchange, cfg.replicaID)
+	control, err := middleware.CreateFanoutExchangeMiddleware(cfg.controlExchange, controlQueue, connSettings)
 	if err != nil {
 		logFatal("while creating control middleware", err)
 	}

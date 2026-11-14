@@ -10,10 +10,10 @@ import (
 const DefaultFlushEvery uint32 = 10
 
 type Report struct {
-	ReplicaID int    `json:"replica_id"`
-	Received  uint32 `json:"received"`
-	Eofs      uint32 `json:"eofs"`
-	Expected  uint32 `json:"expected"`
+	ReplicaID int
+	Received  uint32
+	Eofs      uint32
+	Expected  uint32
 }
 
 type Result struct {
@@ -32,13 +32,99 @@ type clientState struct {
 }
 
 type persistedClient struct {
-	Received uint32          `json:"received"`
-	Eofs     uint32          `json:"eofs"`
-	Expected uint32          `json:"expected"`
-	Closed   bool            `json:"closed"`
-	Finished bool            `json:"finished"`
-	SeenEOF  map[string]bool `json:"seen_eof,omitempty"`
-	Reports  map[int]Report  `json:"reports,omitempty"`
+	Received uint32
+	Eofs     uint32
+	Expected uint32
+	Closed   bool
+	Finished bool
+	SeenEOF  map[string]bool
+	Reports  map[int]Report
+}
+
+func encodePersistedClient(w *state.Writer, p persistedClient) {
+	w.WriteUint32(p.Received)
+	w.WriteUint32(p.Eofs)
+	w.WriteUint32(p.Expected)
+	w.WriteBool(p.Closed)
+	w.WriteBool(p.Finished)
+	w.WriteMapStringBool(p.SeenEOF)
+	w.WriteUint32(uint32(len(p.Reports)))
+	for k, rep := range p.Reports {
+		w.WriteInt(k)
+		w.WriteInt(rep.ReplicaID)
+		w.WriteUint32(rep.Received)
+		w.WriteUint32(rep.Eofs)
+		w.WriteUint32(rep.Expected)
+	}
+}
+
+func decodePersistedClient(r *state.Reader) (persistedClient, error) {
+	received, err := r.ReadUint32()
+	if err != nil {
+		return persistedClient{}, err
+	}
+	eofs, err := r.ReadUint32()
+	if err != nil {
+		return persistedClient{}, err
+	}
+	expected, err := r.ReadUint32()
+	if err != nil {
+		return persistedClient{}, err
+	}
+	closed, err := r.ReadBool()
+	if err != nil {
+		return persistedClient{}, err
+	}
+	finished, err := r.ReadBool()
+	if err != nil {
+		return persistedClient{}, err
+	}
+	seenEOF, err := r.ReadMapStringBool()
+	if err != nil {
+		return persistedClient{}, err
+	}
+	nReports, err := r.ReadUint32()
+	if err != nil {
+		return persistedClient{}, err
+	}
+	reports := make(map[int]Report, nReports)
+	for range nReports {
+		k, err := r.ReadInt()
+		if err != nil {
+			return persistedClient{}, err
+		}
+		repID, err := r.ReadInt()
+		if err != nil {
+			return persistedClient{}, err
+		}
+		repRec, err := r.ReadUint32()
+		if err != nil {
+			return persistedClient{}, err
+		}
+		repEofs, err := r.ReadUint32()
+		if err != nil {
+			return persistedClient{}, err
+		}
+		repExp, err := r.ReadUint32()
+		if err != nil {
+			return persistedClient{}, err
+		}
+		reports[k] = Report{
+			ReplicaID: repID,
+			Received:  repRec,
+			Eofs:      repEofs,
+			Expected:  repExp,
+		}
+	}
+	return persistedClient{
+		Received: received,
+		Eofs:     eofs,
+		Expected: expected,
+		Closed:   closed,
+		Finished: finished,
+		SeenEOF:  seenEOF,
+		Reports:  reports,
+	}, nil
 }
 
 type Tracker struct {
@@ -82,7 +168,7 @@ func (t *Tracker) EnablePersistence(dir string, flushEvery uint32) error {
 		flushEvery = DefaultFlushEvery
 	}
 	t.flushEvery = flushEvery
-	t.store = state.NewClientStore[persistedClient](dir)
+	t.store = state.NewClientStore[persistedClient](dir, encodePersistedClient, decodePersistedClient)
 
 	all, err := t.store.LoadAll()
 	if err != nil {
@@ -110,6 +196,13 @@ func (t *Tracker) EnablePersistence(dir string, flushEvery uint32) error {
 			seenEOF:  seen,
 			reports:  reports,
 		}
+	}
+	if len(t.clients) > 0 || len(t.finished) > 0 {
+		slog.Info("recovered stagesync state from disk",
+			"dir", dir,
+			"active_clients", len(t.clients),
+			"finished_clients", len(t.finished),
+		)
 	}
 	return nil
 }
@@ -214,12 +307,18 @@ func (t *Tracker) Flush() error {
 		return nil
 	}
 	var firstErr error
+	flushed := 0
 	for clientID, c := range t.clients {
 		if c.dirtyCount > 0 {
 			if err := t.saveClientLocked(clientID, c); err != nil && firstErr == nil {
 				firstErr = err
+			} else {
+				flushed++
 			}
 		}
+	}
+	if flushed > 0 {
+		slog.Info("flushed stagesync state to disk on shutdown", "flushed_clients", flushed)
 	}
 	return firstErr
 }

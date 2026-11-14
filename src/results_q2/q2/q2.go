@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,31 +32,53 @@ const ControlEOFKey = "eof"
 // when every report arrived and the messages it counted match the announced
 // total.
 type ResultsQ2 struct {
-	input   middleware.Middleware
-	output  middleware.Middleware
-	control middleware.Middleware
-	tracker *stagesync.Tracker
-	id      int
-	total   int // replicas of this stage, announced in each query end
-	mu      sync.Mutex
-	results *client_record.ClientRecord
-	seen    map[string]map[string]struct{}
+	input     middleware.Middleware
+	output    middleware.Middleware
+	control   middleware.Middleware
+	tracker   *stagesync.Tracker
+	id        int
+	total     int // replicas of this stage, announced in each query end
+	mu        sync.Mutex
+	results   *client_record.ClientRecord
+	seenStore *state.ClientStore[map[string]bool]
+	seen      map[string]map[string]struct{}
 }
 
 func New(input, output, control middleware.Middleware, replicaID, parserQuantity, resultsQuantity int) *ResultsQ2 {
+	dir := state.ResolveDir("results_q2", replicaID)
+	tracker, err := stagesync.NewPersistent(replicaID, parserQuantity, filepath.Join(dir, "tracker"), stagesync.DefaultFlushEvery)
+	if err != nil {
+		slog.Error("failed to load stagesync state, starting fresh", "err", err)
+		tracker = stagesync.New(replicaID, parserQuantity)
+	}
+	seenStore := state.NewClientStore[map[string]bool](filepath.Join(dir, "seen"), state.EncodeMapStringBool, state.DecodeMapStringBool)
+	seen := make(map[string]map[string]struct{})
+	if loaded, err := seenStore.LoadAll(); err == nil {
+		for cid, urls := range loaded {
+			set := make(map[string]struct{}, len(urls))
+			for u := range urls {
+				set[u] = struct{}{}
+			}
+			seen[cid] = set
+		}
+	}
 	return &ResultsQ2{
-		input:   input,
-		output:  output,
-		control: control,
-		tracker: stagesync.New(replicaID, parserQuantity),
-		id:      replicaID,
-		total:   resultsQuantity,
-		results: client_record.New(state.ResolveDir("results_q2", replicaID)),
-		seen:    make(map[string]map[string]struct{}),
+		input:     input,
+		output:    output,
+		control:   control,
+		tracker:   tracker,
+		id:        replicaID,
+		total:     resultsQuantity,
+		results:   client_record.New(dir),
+		seenStore: seenStore,
+		seen:      seen,
 	}
 }
 
 func (r *ResultsQ2) Run() error {
+	defer func() {
+		r.flushState()
+	}()
 	shutdown.StopConsumingOnSignal(r.input)
 	shutdown.StopConsumingOnSignal(r.control)
 
@@ -250,9 +273,27 @@ func (r *ResultsQ2) flush(clientID string) error {
 	if err := r.results.Drop(clientID); err != nil {
 		slog.Error("while dropping Q2 results", "client", clientID, "err", err)
 	}
+	_ = r.seenStore.Drop(clientID)
 	delete(r.seen, clientID)
 	r.tracker.Finish(clientID)
 	return nil
+}
+
+func (r *ResultsQ2) flushState() {
+	r.mu.Lock()
+	for cid, urls := range r.seen {
+		snap := make(map[string]bool, len(urls))
+		for u := range urls {
+			snap[u] = true
+		}
+		if err := r.seenStore.Save(cid, snap); err != nil {
+			slog.Error("while saving seen state", "client", cid, "err", err)
+		}
+	}
+	r.mu.Unlock()
+	if err := r.tracker.Flush(); err != nil {
+		slog.Error("while flushing tracker state", "err", err)
+	}
 }
 
 // gatewayKey extracts the routing key that identifies the gateway owning the

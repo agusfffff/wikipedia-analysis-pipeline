@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,18 +40,29 @@ type ResultsQ1 struct {
 }
 
 func New(input, output, control middleware.Middleware, replicaID, parserQuantity, resultsQuantity int) *ResultsQ1 {
+	dir := state.ResolveDir("results_q1", replicaID)
+	tracker, err := stagesync.NewPersistent(replicaID, parserQuantity, filepath.Join(dir, "tracker"), stagesync.DefaultFlushEvery)
+	if err != nil {
+		slog.Error("failed to load stagesync state, starting fresh", "err", err)
+		tracker = stagesync.New(replicaID, parserQuantity)
+	}
 	return &ResultsQ1{
 		input:   input,
 		output:  output,
 		control: control,
-		tracker: stagesync.New(replicaID, parserQuantity),
+		tracker: tracker,
 		id:      replicaID,
 		total:   resultsQuantity,
-		results: client_record.New(state.ResolveDir("results_q1", replicaID)),
+		results: client_record.New(dir),
 	}
 }
 
 func (r *ResultsQ1) Run() error {
+	defer func() {
+		if err := r.tracker.Flush(); err != nil {
+			slog.Error("while flushing tracker state", "err", err)
+		}
+	}()
 	shutdown.StopConsumingOnSignal(r.input)
 	shutdown.StopConsumingOnSignal(r.control)
 

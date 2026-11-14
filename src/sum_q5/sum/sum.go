@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"log/slog"
+	"path/filepath"
 	"strconv"
 	"sync"
 
@@ -11,6 +12,7 @@ import (
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/shutdown"
 	"tp-wikimedia/common/stagesync"
+	"tp-wikimedia/common/state"
 )
 
 // ControlEOFKey is the key every replica binds its control queue to, so each report reaches all of them
@@ -29,8 +31,26 @@ type SumConfig struct {
 
 // partial holds the accumulated word statistics of one client on this replica
 type partial struct {
-	sum int64
-	n   int64
+	Sum   int64
+	N     int64
+	dirty uint32
+}
+
+func encodePartial(w *state.Writer, p partial) {
+	w.WriteInt64(p.Sum)
+	w.WriteInt64(p.N)
+}
+
+func decodePartial(r *state.Reader) (partial, error) {
+	s, err := r.ReadInt64()
+	if err != nil {
+		return partial{}, err
+	}
+	n, err := r.ReadInt64()
+	if err != nil {
+		return partial{}, err
+	}
+	return partial{Sum: s, N: n}, nil
 }
 
 type Sum struct {
@@ -43,10 +63,28 @@ type Sum struct {
 	joinsExchange      middleware.Middleware
 	mu                 sync.Mutex
 	tracker            *stagesync.Tracker
+	partialsStore      *state.ClientStore[partial]
 	clientPartials     map[string]*partial
 }
 
 func NewSum(config SumConfig, inputQueue, controlExchange, joinsExchange middleware.Middleware) *Sum {
+	dir := state.ResolveDir("sum_q5", config.Id)
+	tracker, err := stagesync.NewPersistent(config.Id, config.CountWordsQuantity, filepath.Join(dir, "tracker"), stagesync.DefaultFlushEvery)
+	if err != nil {
+		slog.Error("failed to load stagesync state, starting fresh", "err", err)
+		tracker = stagesync.New(config.Id, config.CountWordsQuantity)
+	}
+	partialsStore := state.NewClientStore[partial](filepath.Join(dir, "partials"), encodePartial, decodePartial)
+	clientPartials := make(map[string]*partial)
+	if loaded, err := partialsStore.LoadAll(); err == nil {
+		for cid, snap := range loaded {
+			s := snap
+			clientPartials[cid] = &s
+		}
+		if len(clientPartials) > 0 {
+			slog.Info("recovered sum_q5 partials from disk", "clients", len(clientPartials))
+		}
+	}
 	return &Sum{
 		id:                 config.Id,
 		joinQuantity:       config.JoinQuantity,
@@ -55,13 +93,15 @@ func NewSum(config SumConfig, inputQueue, controlExchange, joinsExchange middlew
 		inputQueue:         inputQueue,
 		controlExchange:    controlExchange,
 		joinsExchange:      joinsExchange,
-		tracker:            stagesync.New(config.Id, config.CountWordsQuantity),
-		clientPartials:     make(map[string]*partial),
+		tracker:            tracker,
+		partialsStore:      partialsStore,
+		clientPartials:     clientPartials,
 	}
 }
 
 func (sum *Sum) Run() error {
 	defer sum.closeAll()
+	defer sum.flushState()
 	shutdown.StopConsumingOnSignal(sum.inputQueue)
 	shutdown.StopConsumingOnSignal(sum.controlExchange)
 
@@ -149,7 +189,7 @@ func (sum *Sum) act(clientId string, res stagesync.Result) error {
 	p := sum.clientPartials[clientId]
 	var total, n int64
 	if p != nil {
-		total, n = p.sum, p.n
+		total, n = p.Sum, p.N
 	}
 	sum.mu.Unlock()
 
@@ -159,6 +199,7 @@ func (sum *Sum) act(clientId string, res stagesync.Result) error {
 	}
 
 	sum.mu.Lock()
+	_ = sum.partialsStore.Drop(clientId)
 	delete(sum.clientPartials, clientId)
 	sum.mu.Unlock()
 	sum.tracker.Finish(clientId)
@@ -179,8 +220,27 @@ func (sum *Sum) accumulate(clientId string, batchSum, n int64) {
 		p = &partial{}
 		sum.clientPartials[clientId] = p
 	}
-	p.sum += batchSum
-	p.n += n
+	p.Sum += batchSum
+	p.N += n
+	p.dirty++
+	if p.dirty >= stagesync.DefaultFlushEvery {
+		_ = sum.partialsStore.Save(clientId, *p)
+		p.dirty = 0
+	}
+}
+
+func (sum *Sum) flushState() {
+	sum.mu.Lock()
+	for cid, p := range sum.clientPartials {
+		if err := sum.partialsStore.Save(cid, *p); err != nil {
+			slog.Error("while saving sum_q5 partial", "client", cid, "err", err)
+		}
+		p.dirty = 0
+	}
+	sum.mu.Unlock()
+	if err := sum.tracker.Flush(); err != nil {
+		slog.Error("while flushing tracker state", "err", err)
+	}
 }
 
 func (sum *Sum) publishReport(clientId string, r *stagesync.Report) error {

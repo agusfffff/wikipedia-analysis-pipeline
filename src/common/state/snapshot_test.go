@@ -8,18 +8,49 @@ import (
 )
 
 type sampleState struct {
-	Received      uint32            `json:"received"`
-	WordsCount    map[string]uint32 `json:"words_count"`
-	SentPartition map[int]uint32    `json:"sent_partition"`
-	SeenMsgIDs    map[string]bool   `json:"seen_msg_ids"`
+	Received      uint32
+	WordsCount    map[string]uint32
+	SentPartition map[int]uint32
+	SeenMsgIDs    map[string]bool
+}
+
+func encodeSampleState(w *Writer, s sampleState) {
+	w.WriteUint32(s.Received)
+	w.WriteMapStringUint32(s.WordsCount)
+	w.WriteMapIntUint32(s.SentPartition)
+	w.WriteMapStringBool(s.SeenMsgIDs)
+}
+
+func decodeSampleState(r *Reader) (sampleState, error) {
+	received, err := r.ReadUint32()
+	if err != nil {
+		return sampleState{}, err
+	}
+	wordsCount, err := r.ReadMapStringUint32()
+	if err != nil {
+		return sampleState{}, err
+	}
+	sentPartition, err := r.ReadMapIntUint32()
+	if err != nil {
+		return sampleState{}, err
+	}
+	seenMsgIDs, err := r.ReadMapStringBool()
+	if err != nil {
+		return sampleState{}, err
+	}
+	return sampleState{
+		Received:      received,
+		WordsCount:    wordsCount,
+		SentPartition: sentPartition,
+		SeenMsgIDs:    seenMsgIDs,
+	}, nil
 }
 
 func TestSaveAtomicAndLoad(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "node_state.json")
+	path := filepath.Join(dir, "node_state.bin")
 
-	var missing sampleState
-	ok, err := Load(path, &missing)
+	_, ok, err := Load(path, decodeSampleState)
 	if err != nil || ok {
 		t.Fatalf("Load on missing file returned (ok=%v, err=%v), want (false, nil)", ok, err)
 	}
@@ -30,7 +61,7 @@ func TestSaveAtomicAndLoad(t *testing.T) {
 		SentPartition: map[int]uint32{0: 1, 1: 2},
 		SeenMsgIDs:    map[string]bool{"1:1": true, "1:2": true},
 	}
-	if err := SaveAtomic(path, first); err != nil {
+	if err := SaveAtomic(path, first, encodeSampleState); err != nil {
 		t.Fatalf("SaveAtomic(first) failed: %v", err)
 	}
 
@@ -41,12 +72,11 @@ func TestSaveAtomicAndLoad(t *testing.T) {
 		SentPartition: map[int]uint32{0: 2, 1: 2},
 		SeenMsgIDs:    map[string]bool{"1:1": true, "1:2": true, "1:3": true},
 	}
-	if err := SaveAtomic(path, second); err != nil {
+	if err := SaveAtomic(path, second, encodeSampleState); err != nil {
 		t.Fatalf("SaveAtomic(second) failed: %v", err)
 	}
 
-	var got sampleState
-	ok, err = Load(path, &got)
+	got, ok, err := Load(path, decodeSampleState)
 	if err != nil || !ok {
 		t.Fatalf("Load returned (ok=%v, err=%v), want (true, nil)", ok, err)
 	}
@@ -57,7 +87,7 @@ func TestSaveAtomicAndLoad(t *testing.T) {
 	if err := Remove(path); err != nil {
 		t.Fatalf("Remove failed: %v", err)
 	}
-	ok, err = Load(path, &got)
+	_, ok, err = Load(path, decodeSampleState)
 	if err != nil || ok {
 		t.Fatalf("Load after Remove returned (ok=%v, err=%v), want (false, nil)", ok, err)
 	}
@@ -65,7 +95,7 @@ func TestSaveAtomicAndLoad(t *testing.T) {
 
 func TestClientStoreSaveLoadAllAndDrop(t *testing.T) {
 	dir := t.TempDir()
-	store := NewClientStore[sampleState](dir)
+	store := NewClientStore[sampleState](dir, encodeSampleState, decodeSampleState)
 
 	c1 := "gateway_1:client_1"
 	c2 := "gateway_2:client_2"
@@ -91,13 +121,13 @@ func TestClientStoreSaveLoadAllAndDrop(t *testing.T) {
 	}
 
 	// Simulate an interrupted write leaving a half-written .tmp-* file in dir
-	orphanTmp := filepath.Join(dir, "state_deadbeef.json.tmp-99999")
-	if err := os.WriteFile(orphanTmp, []byte("{corrupt-json"), 0o644); err != nil {
+	orphanTmp := filepath.Join(dir, "state_deadbeef.bin.tmp-99999")
+	if err := os.WriteFile(orphanTmp, []byte{0x01, 0x02}, 0o644); err != nil {
 		t.Fatalf("writing orphan tmp file: %v", err)
 	}
 
 	// Simulate restart: new ClientStore instance loads all clients from dir
-	recoveredStore := NewClientStore[sampleState](dir)
+	recoveredStore := NewClientStore[sampleState](dir, encodeSampleState, decodeSampleState)
 	all, err := recoveredStore.LoadAll()
 	if err != nil {
 		t.Fatalf("LoadAll failed: %v", err)
@@ -142,4 +172,3 @@ func TestResolveDirUsesEnvWhenSet(t *testing.T) {
 		t.Fatalf("ResolveDir = %q, want %q", got, want)
 	}
 }
-

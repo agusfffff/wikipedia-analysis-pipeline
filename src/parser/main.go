@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"strconv"
@@ -100,7 +101,8 @@ func createMiddlewares(config Config) (middleware.Middleware, [parser.ClassCount
 		queues[i] = queue
 	}
 
-	controlExchange, err := middleware.CreateFanoutExchangeMiddleware(config.ControlExchange, "", connSettings)
+	controlQueue := fmt.Sprintf("%s_%d", config.ControlExchange, config.Id)
+	controlExchange, err := middleware.CreateFanoutExchangeMiddleware(config.ControlExchange, controlQueue, connSettings)
 	if err != nil {
 		inputQueue.Close()
 		for _, q := range queues {

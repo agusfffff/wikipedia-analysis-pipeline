@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -12,6 +13,7 @@ import (
 	"tp-wikimedia/common/model"
 	"tp-wikimedia/common/shutdown"
 	"tp-wikimedia/common/stagesync"
+	"tp-wikimedia/common/state"
 )
 
 // ControlEOFKey is the key every replica binds its control queue to, so each
@@ -50,41 +52,66 @@ func (c articleClass) String() string {
 // classCounts tracks, per client, how many batches this replica published
 // towards each downstream query class.
 type classCounts struct {
-	q1       uint32
-	bio      uint32
-	abstract uint32
+	Q1       uint32
+	Bio      uint32
+	Abstract uint32
+	dirty    uint32
+}
+
+func encodeClassCounts(w *state.Writer, c classCounts) {
+	w.WriteUint32(c.Q1)
+	w.WriteUint32(c.Bio)
+	w.WriteUint32(c.Abstract)
+}
+
+func decodeClassCounts(r *state.Reader) (classCounts, error) {
+	q1, err := r.ReadUint32()
+	if err != nil {
+		return classCounts{}, err
+	}
+	bio, err := r.ReadUint32()
+	if err != nil {
+		return classCounts{}, err
+	}
+	abstract, err := r.ReadUint32()
+	if err != nil {
+		return classCounts{}, err
+	}
+	return classCounts{Q1: q1, Bio: bio, Abstract: abstract}, nil
 }
 
 func (c *classCounts) add(class articleClass) {
 	switch class {
 	case classQ1:
-		c.q1++
+		c.Q1++
 	case classBio:
-		c.bio++
+		c.Bio++
 	case classAbstract:
-		c.abstract++
+		c.Abstract++
 	}
+	c.dirty++
 }
 
 func (c *classCounts) get(class articleClass) uint32 {
 	switch class {
 	case classQ1:
-		return c.q1
+		return c.Q1
 	case classBio:
-		return c.bio
+		return c.Bio
 	case classAbstract:
-		return c.abstract
+		return c.Abstract
 	}
 	return 0
 }
 
 type Parser struct {
-	queues    [ClassCount]middleware.Middleware
-	control   middleware.Middleware
-	tracker   *stagesync.Tracker
-	replicaID int
-	mu        sync.Mutex
-	counts    map[string]*classCounts
+	queues      [ClassCount]middleware.Middleware
+	control     middleware.Middleware
+	tracker     *stagesync.Tracker
+	countsStore *state.ClientStore[classCounts]
+	replicaID   int
+	mu          sync.Mutex
+	counts      map[string]*classCounts
 }
 
 // NewParser creates a Parser that coordinates client closure with its
@@ -94,16 +121,35 @@ type Parser struct {
 // that single EOF and every announced batch, no matter how many gateways
 // serve the system.
 func NewParser(queues [ClassCount]middleware.Middleware, control middleware.Middleware, replicaID int) *Parser {
+	dir := state.ResolveDir("parser", replicaID)
+	tracker, err := stagesync.NewPersistent(replicaID, 1, filepath.Join(dir, "tracker"), stagesync.DefaultFlushEvery)
+	if err != nil {
+		slog.Error("failed to load stagesync state, starting fresh", "err", err)
+		tracker = stagesync.New(replicaID, 1)
+	}
+	countsStore := state.NewClientStore[classCounts](filepath.Join(dir, "counts"), encodeClassCounts, decodeClassCounts)
+	counts := make(map[string]*classCounts)
+	if loaded, err := countsStore.LoadAll(); err == nil {
+		for cid, val := range loaded {
+			v := val
+			counts[cid] = &v
+		}
+		if len(counts) > 0 {
+			slog.Info("recovered parser counts from disk", "clients", len(counts))
+		}
+	}
 	return &Parser{
-		queues:    queues,
-		control:   control,
-		tracker:   stagesync.New(replicaID, 1),
-		replicaID: replicaID,
-		counts:    make(map[string]*classCounts),
+		queues:      queues,
+		control:     control,
+		tracker:     tracker,
+		countsStore: countsStore,
+		replicaID:   replicaID,
+		counts:      counts,
 	}
 }
 
 func (p *Parser) Run(input middleware.Middleware) error {
+	defer p.flushState()
 	shutdown.StopConsumingOnSignal(input)
 	shutdown.StopConsumingOnSignal(p.control)
 
@@ -170,6 +216,10 @@ func (p *Parser) publishGroups(clientID string, articles []model.Article) error 
 		if len(groups[class]) > 0 {
 			c.add(class)
 		}
+	}
+	if c.dirty >= stagesync.DefaultFlushEvery {
+		_ = p.countsStore.Save(clientID, *c)
+		c.dirty = 0
 	}
 	p.mu.Unlock()
 
@@ -248,7 +298,7 @@ func (p *Parser) act(clientID string, res stagesync.Result) error {
 	closures := make([]func() error, 0, ClassCount)
 	for class := range ClassCount {
 		closures = append(closures, func() error {
-			msg, err := inner.SerializeParsedEOF(clientID, p.replicaID, c.q1, c.bio, c.abstract)
+			msg, err := inner.SerializeParsedEOF(clientID, p.replicaID, c.Q1, c.Bio, c.Abstract)
 			if err != nil {
 				return fmt.Errorf("serializing %s closure: %w", class, err)
 			}
@@ -276,8 +326,23 @@ func (p *Parser) act(clientID string, res stagesync.Result) error {
 		return err
 	}
 
+	_ = p.countsStore.Drop(clientID)
 	p.tracker.Finish(clientID)
 	return nil
+}
+
+func (p *Parser) flushState() {
+	p.mu.Lock()
+	for cid, c := range p.counts {
+		if err := p.countsStore.Save(cid, *c); err != nil {
+			slog.Error("while saving parser counts", "client", cid, "err", err)
+		}
+		c.dirty = 0
+	}
+	p.mu.Unlock()
+	if err := p.tracker.Flush(); err != nil {
+		slog.Error("while flushing tracker state", "err", err)
+	}
 }
 
 func (p *Parser) publishReport(clientID string, r *stagesync.Report) error {

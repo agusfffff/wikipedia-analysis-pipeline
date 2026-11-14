@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"log/slog"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/shutdown"
 	"tp-wikimedia/common/stagesync"
+	"tp-wikimedia/common/state"
 )
 
 // ControlEOFKey is the key every replica binds its control queue to, so each report reaches all of them.
@@ -34,6 +36,7 @@ type SplitWordsConfig struct {
 type partial struct {
 	// sentPartition counts batches sent to each partition
 	sentPartition map[int]uint32
+	dirty         uint32
 }
 
 type SplitWords struct {
@@ -46,6 +49,7 @@ type SplitWords struct {
 	splitWordsExchange middleware.Middleware
 	mu                 sync.Mutex
 	tracker            *stagesync.Tracker
+	partialsStore      *state.ClientStore[map[int]uint32]
 	clientPartials     map[string]*partial
 }
 
@@ -63,6 +67,23 @@ func NewSplitWords(config SplitWordsConfig, inputExchange, controlExchange, spli
 		parsers = 1
 	}
 
+	dir := state.ResolveDir("split_words", config.Id)
+	tracker, err := stagesync.NewPersistent(config.Id, parsers, filepath.Join(dir, "tracker"), stagesync.DefaultFlushEvery)
+	if err != nil {
+		slog.Error("failed to load stagesync state, starting fresh", "err", err)
+		tracker = stagesync.New(config.Id, parsers)
+	}
+	partialsStore := state.NewClientStore[map[int]uint32](filepath.Join(dir, "partials"), state.EncodeMapIntUint32, state.DecodeMapIntUint32)
+	clientPartials := make(map[string]*partial)
+	if loaded, err := partialsStore.LoadAll(); err == nil {
+		for cid, sp := range loaded {
+			clientPartials[cid] = &partial{sentPartition: sp}
+		}
+		if len(clientPartials) > 0 {
+			slog.Info("recovered split_words partials from disk", "clients", len(clientPartials))
+		}
+	}
+
 	return &SplitWords{
 		id:                 config.Id,
 		parsers:            parsers,
@@ -71,13 +92,15 @@ func NewSplitWords(config SplitWordsConfig, inputExchange, controlExchange, spli
 		inputExchange:      inputExchange,
 		controlExchange:    controlExchange,
 		splitWordsExchange: splitWordsExchange,
-		tracker:            stagesync.New(config.Id, parsers),
-		clientPartials:     make(map[string]*partial),
+		tracker:            tracker,
+		partialsStore:      partialsStore,
+		clientPartials:     clientPartials,
 	}
 }
 
 func (sw *SplitWords) Run() error {
 	defer sw.closeAll()
+	defer sw.flushState()
 	shutdown.StopConsumingOnSignal(sw.inputExchange)
 	shutdown.StopConsumingOnSignal(sw.controlExchange)
 
@@ -179,6 +202,7 @@ func (sw *SplitWords) act(clientId string, res stagesync.Result) error {
 	if err := sw.sendEOFs(clientId, sentPartition); err != nil {
 		return err
 	}
+	_ = sw.partialsStore.Drop(clientId)
 	sw.tracker.Finish(clientId)
 	return nil
 }
@@ -277,8 +301,27 @@ func (sw *SplitWords) handleDataMessage(clientId string, items []inner.Tokenized
 		}
 		pState.sentPartition[partition]++
 	}
+	pState.dirty++
+	if pState.dirty >= stagesync.DefaultFlushEvery {
+		_ = sw.partialsStore.Save(clientId, pState.sentPartition)
+		pState.dirty = 0
+	}
 
 	return nil
+}
+
+func (sw *SplitWords) flushState() {
+	sw.mu.Lock()
+	for cid, p := range sw.clientPartials {
+		if err := sw.partialsStore.Save(cid, p.sentPartition); err != nil {
+			slog.Error("while saving split_words partial", "client", cid, "err", err)
+		}
+		p.dirty = 0
+	}
+	sw.mu.Unlock()
+	if err := sw.tracker.Flush(); err != nil {
+		slog.Error("while flushing tracker state", "err", err)
+	}
 }
 
 func (sw *SplitWords) getPartition(word string, clientId string) int {
