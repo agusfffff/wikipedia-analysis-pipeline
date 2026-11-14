@@ -64,20 +64,12 @@ func encodeClassCounts(w *state.Writer, c classCounts) {
 	w.WriteUint32(c.Abstract)
 }
 
-func decodeClassCounts(r *state.Reader) (classCounts, error) {
-	q1, err := r.ReadUint32()
-	if err != nil {
-		return classCounts{}, err
+func decodeClassCounts(r *state.Reader) classCounts {
+	return classCounts{
+		Q1:       r.ReadUint32(),
+		Bio:      r.ReadUint32(),
+		Abstract: r.ReadUint32(),
 	}
-	bio, err := r.ReadUint32()
-	if err != nil {
-		return classCounts{}, err
-	}
-	abstract, err := r.ReadUint32()
-	if err != nil {
-		return classCounts{}, err
-	}
-	return classCounts{Q1: q1, Bio: bio, Abstract: abstract}, nil
 }
 
 func (c *classCounts) add(class articleClass) {

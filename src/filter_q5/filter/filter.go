@@ -42,29 +42,13 @@ func encodePersistedClient(w *state.Writer, p persistedClient) {
 	w.WriteUint32(p.Sent)
 }
 
-func decodePersistedClient(r *state.Reader) (persistedClient, error) {
-	avg, err := r.ReadFloat64()
-	if err != nil {
-		return persistedClient{}, err
-	}
-	hasAvg, err := r.ReadBool()
-	if err != nil {
-		return persistedClient{}, err
-	}
-	finished, err := r.ReadBool()
-	if err != nil {
-		return persistedClient{}, err
-	}
-	sent, err := r.ReadUint32()
-	if err != nil {
-		return persistedClient{}, err
-	}
+func decodePersistedClient(r *state.Reader) persistedClient {
 	return persistedClient{
-		Average:  avg,
-		HasAvg:   hasAvg,
-		Finished: finished,
-		Sent:     sent,
-	}, nil
+		Average:  r.ReadFloat64(),
+		HasAvg:   r.ReadBool(),
+		Finished: r.ReadBool(),
+		Sent:     r.ReadUint32(),
+	}
 }
 
 type AvgFilter struct {

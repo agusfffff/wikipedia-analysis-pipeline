@@ -41,16 +41,11 @@ func encodePartial(w *state.Writer, p partial) {
 	w.WriteInt64(p.N)
 }
 
-func decodePartial(r *state.Reader) (partial, error) {
-	s, err := r.ReadInt64()
-	if err != nil {
-		return partial{}, err
+func decodePartial(r *state.Reader) partial {
+	return partial{
+		Sum: r.ReadInt64(),
+		N:   r.ReadInt64(),
 	}
-	n, err := r.ReadInt64()
-	if err != nil {
-		return partial{}, err
-	}
-	return partial{Sum: s, N: n}, nil
 }
 
 type Sum struct {

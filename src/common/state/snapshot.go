@@ -1,22 +1,25 @@
 package state
 
 import (
-	"bytes"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
-	"math"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"tp-wikimedia/common/binio"
 )
 
 const (
 	stateFilePrefix = "state_"
 	stateFileSuffix = ".bin"
 )
+
+// Writer and Reader are re-exported from binio so callers of state do not need
+// a second import for snapshot codec functions.
+type Writer = binio.Writer
+type Reader = binio.Reader
 
 // ResolveDir returns a deterministic directory under STATE_DIR when that environment
 // variable is set (production / container restarts), or an isolated temporary directory
@@ -32,242 +35,12 @@ func ResolveDir(node string, replicaID int) string {
 	return dir
 }
 
-// Writer encodes primitive and collection fields into a binary buffer using
-// big-endian byte order (encoding/binary).
-type Writer struct {
-	buf bytes.Buffer
-}
-
-func NewWriter() *Writer {
-	return &Writer{}
-}
-
-func (w *Writer) Bytes() []byte {
-	return w.buf.Bytes()
-}
-
-func (w *Writer) WriteBool(v bool) {
-	if v {
-		w.buf.WriteByte(1)
-	} else {
-		w.buf.WriteByte(0)
-	}
-}
-
-func (w *Writer) WriteUint32(v uint32) {
-	var b [4]byte
-	binary.BigEndian.PutUint32(b[:], v)
-	w.buf.Write(b[:])
-}
-
-func (w *Writer) WriteUint64(v uint64) {
-	var b [8]byte
-	binary.BigEndian.PutUint64(b[:], v)
-	w.buf.Write(b[:])
-}
-
-func (w *Writer) WriteInt64(v int64) {
-	w.WriteUint64(uint64(v))
-}
-
-func (w *Writer) WriteInt(v int) {
-	w.WriteInt64(int64(v))
-}
-
-func (w *Writer) WriteFloat64(v float64) {
-	w.WriteUint64(math.Float64bits(v))
-}
-
-func (w *Writer) WriteString(v string) {
-	w.WriteUint32(uint32(len(v)))
-	w.buf.WriteString(v)
-}
-
-func (w *Writer) WriteMapStringUint32(m map[string]uint32) {
-	w.WriteUint32(uint32(len(m)))
-	for k, v := range m {
-		w.WriteString(k)
-		w.WriteUint32(v)
-	}
-}
-
-func (w *Writer) WriteMapStringBool(m map[string]bool) {
-	w.WriteUint32(uint32(len(m)))
-	for k, v := range m {
-		w.WriteString(k)
-		w.WriteBool(v)
-	}
-}
-
-func (w *Writer) WriteMapIntUint32(m map[int]uint32) {
-	w.WriteUint32(uint32(len(m)))
-	for k, v := range m {
-		w.WriteInt(k)
-		w.WriteUint32(v)
-	}
-}
-
-func (w *Writer) WriteMapIntBool(m map[int]bool) {
-	w.WriteUint32(uint32(len(m)))
-	for k, v := range m {
-		w.WriteInt(k)
-		w.WriteBool(v)
-	}
-}
-
-// Reader decodes primitive and collection fields from a binary buffer using
-// big-endian byte order (encoding/binary).
-type Reader struct {
-	r *bytes.Reader
-}
-
-func NewReader(data []byte) *Reader {
-	return &Reader{r: bytes.NewReader(data)}
-}
-
-func (r *Reader) ReadBool() (bool, error) {
-	b, err := r.r.ReadByte()
-	if err != nil {
-		return false, err
-	}
-	return b != 0, nil
-}
-
-func (r *Reader) ReadUint32() (uint32, error) {
-	var b [4]byte
-	if _, err := io.ReadFull(r.r, b[:]); err != nil {
-		return 0, err
-	}
-	return binary.BigEndian.Uint32(b[:]), nil
-}
-
-func (r *Reader) ReadUint64() (uint64, error) {
-	var b [8]byte
-	if _, err := io.ReadFull(r.r, b[:]); err != nil {
-		return 0, err
-	}
-	return binary.BigEndian.Uint64(b[:]), nil
-}
-
-func (r *Reader) ReadInt64() (int64, error) {
-	u, err := r.ReadUint64()
-	return int64(u), err
-}
-
-func (r *Reader) ReadInt() (int, error) {
-	i, err := r.ReadInt64()
-	return int(i), err
-}
-
-func (r *Reader) ReadFloat64() (float64, error) {
-	u, err := r.ReadUint64()
-	if err != nil {
-		return 0, err
-	}
-	return math.Float64frombits(u), nil
-}
-
-func (r *Reader) ReadString() (string, error) {
-	n, err := r.ReadUint32()
-	if err != nil {
-		return "", err
-	}
-	if int64(n) > int64(r.r.Len()) {
-		return "", io.ErrUnexpectedEOF
-	}
-	buf := make([]byte, n)
-	if _, err := io.ReadFull(r.r, buf); err != nil {
-		return "", err
-	}
-	return string(buf), nil
-}
-
-func (r *Reader) ReadMapStringUint32() (map[string]uint32, error) {
-	n, err := r.ReadUint32()
-	if err != nil {
-		return nil, err
-	}
-	m := make(map[string]uint32, n)
-	for range n {
-		k, err := r.ReadString()
-		if err != nil {
-			return nil, err
-		}
-		v, err := r.ReadUint32()
-		if err != nil {
-			return nil, err
-		}
-		m[k] = v
-	}
-	return m, nil
-}
-
-func (r *Reader) ReadMapStringBool() (map[string]bool, error) {
-	n, err := r.ReadUint32()
-	if err != nil {
-		return nil, err
-	}
-	m := make(map[string]bool, n)
-	for range n {
-		k, err := r.ReadString()
-		if err != nil {
-			return nil, err
-		}
-		v, err := r.ReadBool()
-		if err != nil {
-			return nil, err
-		}
-		m[k] = v
-	}
-	return m, nil
-}
-
-func (r *Reader) ReadMapIntUint32() (map[int]uint32, error) {
-	n, err := r.ReadUint32()
-	if err != nil {
-		return nil, err
-	}
-	m := make(map[int]uint32, n)
-	for range n {
-		k, err := r.ReadInt()
-		if err != nil {
-			return nil, err
-		}
-		v, err := r.ReadUint32()
-		if err != nil {
-			return nil, err
-		}
-		m[k] = v
-	}
-	return m, nil
-}
-
-func (r *Reader) ReadMapIntBool() (map[int]bool, error) {
-	n, err := r.ReadUint32()
-	if err != nil {
-		return nil, err
-	}
-	m := make(map[int]bool, n)
-	for range n {
-		k, err := r.ReadInt()
-		if err != nil {
-			return nil, err
-		}
-		v, err := r.ReadBool()
-		if err != nil {
-			return nil, err
-		}
-		m[k] = v
-	}
-	return m, nil
-}
-
 // Built-in codecs for map-only stores.
 func EncodeMapStringUint32(w *Writer, m map[string]uint32) {
 	w.WriteMapStringUint32(m)
 }
 
-func DecodeMapStringUint32(r *Reader) (map[string]uint32, error) {
+func DecodeMapStringUint32(r *Reader) map[string]uint32 {
 	return r.ReadMapStringUint32()
 }
 
@@ -275,7 +48,7 @@ func EncodeMapStringBool(w *Writer, m map[string]bool) {
 	w.WriteMapStringBool(m)
 }
 
-func DecodeMapStringBool(r *Reader) (map[string]bool, error) {
+func DecodeMapStringBool(r *Reader) map[string]bool {
 	return r.ReadMapStringBool()
 }
 
@@ -283,7 +56,7 @@ func EncodeMapIntUint32(w *Writer, m map[int]uint32) {
 	w.WriteMapIntUint32(m)
 }
 
-func DecodeMapIntUint32(r *Reader) (map[int]uint32, error) {
+func DecodeMapIntUint32(r *Reader) map[int]uint32 {
 	return r.ReadMapIntUint32()
 }
 
@@ -327,14 +100,14 @@ func WriteAtomic(path string, data []byte) error {
 
 // SaveAtomic encodes v into binary using encode and writes it atomically to path.
 func SaveAtomic[T any](path string, v T, encode func(*Writer, T)) error {
-	w := NewWriter()
+	w := binio.NewWriter()
 	encode(w, v)
 	return WriteAtomic(path, w.Bytes())
 }
 
 // Load reads and decodes a binary snapshot from path using decode.
 // It returns (zero, false, nil) if the snapshot file does not exist.
-func Load[T any](path string, decode func(*Reader) (T, error)) (T, bool, error) {
+func Load[T any](path string, decode func(*Reader) T) (T, bool, error) {
 	var zero T
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -343,8 +116,9 @@ func Load[T any](path string, decode func(*Reader) (T, error)) (T, bool, error) 
 		}
 		return zero, false, fmt.Errorf("reading snapshot file: %w", err)
 	}
-	val, err := decode(NewReader(data))
-	if err != nil {
+	r := binio.NewReader(data)
+	val := decode(r)
+	if err := r.Err(); err != nil {
 		return zero, false, fmt.Errorf("decoding snapshot file: %w", err)
 	}
 	return val, true, nil
@@ -362,10 +136,10 @@ func Remove(path string) error {
 type ClientStore[T any] struct {
 	dir    string
 	encode func(*Writer, T)
-	decode func(*Reader) (T, error)
+	decode func(*Reader) T
 }
 
-func NewClientStore[T any](dir string, encode func(*Writer, T), decode func(*Reader) (T, error)) *ClientStore[T] {
+func NewClientStore[T any](dir string, encode func(*Writer, T), decode func(*Reader) T) *ClientStore[T] {
 	return &ClientStore[T]{
 		dir:    dir,
 		encode: encode,

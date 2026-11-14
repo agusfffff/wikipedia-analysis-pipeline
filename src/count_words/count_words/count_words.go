@@ -40,16 +40,11 @@ func encodePersistedCount(w *state.Writer, p persistedCount) {
 	w.WriteUint32(p.Sent2021)
 }
 
-func decodePersistedCount(r *state.Reader) (persistedCount, error) {
-	s2020, err := r.ReadUint32()
-	if err != nil {
-		return persistedCount{}, err
+func decodePersistedCount(r *state.Reader) persistedCount {
+	return persistedCount{
+		Sent2020: r.ReadUint32(),
+		Sent2021: r.ReadUint32(),
 	}
-	s2021, err := r.ReadUint32()
-	if err != nil {
-		return persistedCount{}, err
-	}
-	return persistedCount{Sent2020: s2020, Sent2021: s2021}, nil
 }
 
 // partial is the state of a client

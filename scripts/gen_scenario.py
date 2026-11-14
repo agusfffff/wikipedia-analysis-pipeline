@@ -44,6 +44,7 @@ DEFAULTS = {
     "FILTER_Q5_QUANTITY": 1,
     "CLIENT_QUANTITY": 1,
     "CLIENT_DATA_DIR": "/data/full",
+    "MOCK_IMAGE_DOWNLOAD": "false",
     "CHAOS_MONKEY_QUANTITY": 0,
     "CHAOS_INTERVAL": "15s",
     "CHAOS_INITIAL_DELAY": "10s",
@@ -57,7 +58,7 @@ OPTIONAL_QUANTITIES = {"CHAOS_MONKEY_QUANTITY"}
 
 NETWORK = "distri_net"
 GO_IMAGE = "tp-wikimedia"
-RABBIT_ENV = ["RABBIT_HOST=rabbitmq", "RABBIT_PORT=5672"]
+RABBIT_ENV = ["RABBIT_HOST=rabbitmq", "RABBIT_PORT=5672", "STATE_DIR=/var/lib/tp-state"]
 
 
 class ComposeDumper(yaml.Dumper):
@@ -243,6 +244,7 @@ def build_services(cfg):
             "IMAGES_DOWNLOADER_PREFIX=images_downloader",
             "LOG_LEVEL=info",
             "USER_AGENT=WikimediaArticleAnalysisBot/1.0 (contact@fiuba.uba.ar)",
+            f"MOCK_IMAGE_DOWNLOAD={cfg['MOCK_IMAGE_DOWNLOAD']}",
         ])
 
     for i in range(1, cfg["RESULTS_Q2_QUANTITY"] + 1):

@@ -30,20 +30,12 @@ func encodePartial(w *state.Writer, p partial) {
 	w.WriteMapIntBool(p.Replicas)
 }
 
-func decodePartial(r *state.Reader) (partial, error) {
-	s, err := r.ReadInt64()
-	if err != nil {
-		return partial{}, err
+func decodePartial(r *state.Reader) partial {
+	return partial{
+		Sum:      r.ReadInt64(),
+		N:        r.ReadInt64(),
+		Replicas: r.ReadMapIntBool(),
 	}
-	n, err := r.ReadInt64()
-	if err != nil {
-		return partial{}, err
-	}
-	replicas, err := r.ReadMapIntBool()
-	if err != nil {
-		return partial{}, err
-	}
-	return partial{Sum: s, N: n, Replicas: replicas}, nil
 }
 
 type Join struct {

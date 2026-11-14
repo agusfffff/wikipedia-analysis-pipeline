@@ -58,73 +58,27 @@ func encodePersistedClient(w *state.Writer, p persistedClient) {
 	}
 }
 
-func decodePersistedClient(r *state.Reader) (persistedClient, error) {
-	received, err := r.ReadUint32()
-	if err != nil {
-		return persistedClient{}, err
+func decodePersistedClient(r *state.Reader) persistedClient {
+	p := persistedClient{
+		Received: r.ReadUint32(),
+		Eofs:     r.ReadUint32(),
+		Expected: r.ReadUint32(),
+		Closed:   r.ReadBool(),
+		Finished: r.ReadBool(),
+		SeenEOF:  r.ReadMapStringBool(),
 	}
-	eofs, err := r.ReadUint32()
-	if err != nil {
-		return persistedClient{}, err
-	}
-	expected, err := r.ReadUint32()
-	if err != nil {
-		return persistedClient{}, err
-	}
-	closed, err := r.ReadBool()
-	if err != nil {
-		return persistedClient{}, err
-	}
-	finished, err := r.ReadBool()
-	if err != nil {
-		return persistedClient{}, err
-	}
-	seenEOF, err := r.ReadMapStringBool()
-	if err != nil {
-		return persistedClient{}, err
-	}
-	nReports, err := r.ReadUint32()
-	if err != nil {
-		return persistedClient{}, err
-	}
-	reports := make(map[int]Report, nReports)
+	nReports := r.ReadCount()
+	p.Reports = make(map[int]Report, nReports)
 	for range nReports {
-		k, err := r.ReadInt()
-		if err != nil {
-			return persistedClient{}, err
-		}
-		repID, err := r.ReadInt()
-		if err != nil {
-			return persistedClient{}, err
-		}
-		repRec, err := r.ReadUint32()
-		if err != nil {
-			return persistedClient{}, err
-		}
-		repEofs, err := r.ReadUint32()
-		if err != nil {
-			return persistedClient{}, err
-		}
-		repExp, err := r.ReadUint32()
-		if err != nil {
-			return persistedClient{}, err
-		}
-		reports[k] = Report{
-			ReplicaID: repID,
-			Received:  repRec,
-			Eofs:      repEofs,
-			Expected:  repExp,
+		k := r.ReadInt()
+		p.Reports[k] = Report{
+			ReplicaID: r.ReadInt(),
+			Received:  r.ReadUint32(),
+			Eofs:      r.ReadUint32(),
+			Expected:  r.ReadUint32(),
 		}
 	}
-	return persistedClient{
-		Received: received,
-		Eofs:     eofs,
-		Expected: expected,
-		Closed:   closed,
-		Finished: finished,
-		SeenEOF:  seenEOF,
-		Reports:  reports,
-	}, nil
+	return p
 }
 
 type Tracker struct {

@@ -59,54 +59,24 @@ func encodePartial(w *state.Writer, p partial) {
 	}
 }
 
-func decodePartial(r *state.Reader) (partial, error) {
-	finished, err := r.ReadBool()
-	if err != nil {
-		return partial{}, err
+func decodePartial(r *state.Reader) partial {
+	p := partial{
+		Finished:      r.ReadBool(),
+		Received:      r.ReadUint32(),
+		TotalExpected: r.ReadUint32(),
+		ReplicasEOF:   r.ReadMapIntUint32(),
 	}
-	received, err := r.ReadUint32()
-	if err != nil {
-		return partial{}, err
-	}
-	totalExpected, err := r.ReadUint32()
-	if err != nil {
-		return partial{}, err
-	}
-	replicasEOF, err := r.ReadMapIntUint32()
-	if err != nil {
-		return partial{}, err
-	}
-	nWords, err := r.ReadUint32()
-	if err != nil {
-		return partial{}, err
-	}
-	words := make(map[string]wordState, nWords)
+	nWords := r.ReadCount()
+	p.Words = make(map[string]wordState, nWords)
 	for range nWords {
-		word, err := r.ReadString()
-		if err != nil {
-			return partial{}, err
+		word := r.ReadString()
+		p.Words[word] = wordState{
+			HasEn:   r.ReadBool(),
+			HasFr:   r.ReadBool(),
+			Emitted: r.ReadBool(),
 		}
-		hasEn, err := r.ReadBool()
-		if err != nil {
-			return partial{}, err
-		}
-		hasFr, err := r.ReadBool()
-		if err != nil {
-			return partial{}, err
-		}
-		emitted, err := r.ReadBool()
-		if err != nil {
-			return partial{}, err
-		}
-		words[word] = wordState{HasEn: hasEn, HasFr: hasFr, Emitted: emitted}
 	}
-	return partial{
-		Words:         words,
-		Received:      received,
-		ReplicasEOF:   replicasEOF,
-		TotalExpected: totalExpected,
-		Finished:      finished,
-	}, nil
+	return p
 }
 
 type WordsShared struct {

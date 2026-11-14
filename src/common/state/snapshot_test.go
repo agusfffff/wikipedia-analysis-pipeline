@@ -21,29 +21,13 @@ func encodeSampleState(w *Writer, s sampleState) {
 	w.WriteMapStringBool(s.SeenMsgIDs)
 }
 
-func decodeSampleState(r *Reader) (sampleState, error) {
-	received, err := r.ReadUint32()
-	if err != nil {
-		return sampleState{}, err
-	}
-	wordsCount, err := r.ReadMapStringUint32()
-	if err != nil {
-		return sampleState{}, err
-	}
-	sentPartition, err := r.ReadMapIntUint32()
-	if err != nil {
-		return sampleState{}, err
-	}
-	seenMsgIDs, err := r.ReadMapStringBool()
-	if err != nil {
-		return sampleState{}, err
-	}
+func decodeSampleState(r *Reader) sampleState {
 	return sampleState{
-		Received:      received,
-		WordsCount:    wordsCount,
-		SentPartition: sentPartition,
-		SeenMsgIDs:    seenMsgIDs,
-	}, nil
+		Received:      r.ReadUint32(),
+		WordsCount:    r.ReadMapStringUint32(),
+		SentPartition: r.ReadMapIntUint32(),
+		SeenMsgIDs:    r.ReadMapStringBool(),
+	}
 }
 
 func TestSaveAtomicAndLoad(t *testing.T) {

@@ -38,32 +38,17 @@ func encodePartial(w *state.Writer, p partial) {
 	}
 }
 
-func decodePartial(r *state.Reader) (partial, error) {
-	finished, err := r.ReadBool()
-	if err != nil {
-		return partial{}, err
+func decodePartial(r *state.Reader) partial {
+	p := partial{
+		Finished:   r.ReadBool(),
+		WordsCount: r.ReadMapStringUint32(),
 	}
-	wordsCount, err := r.ReadMapStringUint32()
-	if err != nil {
-		return partial{}, err
+	nReps := r.ReadCount()
+	p.Replicates = make([]int, nReps)
+	for i := range nReps {
+		p.Replicates[i] = r.ReadInt()
 	}
-	nReps, err := r.ReadUint32()
-	if err != nil {
-		return partial{}, err
-	}
-	replicates := make([]int, 0, nReps)
-	for range nReps {
-		rep, err := r.ReadInt()
-		if err != nil {
-			return partial{}, err
-		}
-		replicates = append(replicates, rep)
-	}
-	return partial{
-		WordsCount: wordsCount,
-		Replicates: replicates,
-		Finished:   finished,
-	}, nil
+	return p
 }
 
 type Join struct {
