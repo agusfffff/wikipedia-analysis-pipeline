@@ -326,6 +326,9 @@ func (p *Parser) act(clientID string, res stagesync.Result) error {
 func (p *Parser) flushState() {
 	p.mu.Lock()
 	for cid, c := range p.counts {
+		if c.dirty == 0 {
+			continue
+		}
 		if err := p.countsStore.Save(cid, *c); err != nil {
 			slog.Error("while saving parser counts", "client", cid, "err", err)
 		}

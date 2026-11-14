@@ -415,7 +415,7 @@ func (avgfilter *AvgFilter) flushState() {
 	avgfilter.mu.Lock()
 	for cid, c := range avgfilter.clients {
 		c.mu.Lock()
-		if !c.finished {
+		if !c.finished && c.dirty > 0 {
 			if err := avgfilter.clientsStore.Save(cid, persistedClient{
 				Average:  c.average,
 				HasAvg:   c.hasAvg,

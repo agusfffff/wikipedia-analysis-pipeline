@@ -313,6 +313,9 @@ func (sw *SplitWords) handleDataMessage(clientId string, items []inner.Tokenized
 func (sw *SplitWords) flushState() {
 	sw.mu.Lock()
 	for cid, p := range sw.clientPartials {
+		if p.dirty == 0 {
+			continue
+		}
 		if err := sw.partialsStore.Save(cid, p.sentPartition); err != nil {
 			slog.Error("while saving split_words partial", "client", cid, "err", err)
 		}

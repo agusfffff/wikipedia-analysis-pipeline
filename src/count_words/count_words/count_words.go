@@ -312,6 +312,9 @@ func (countwords *CountWords) handleDataMessage(clientId string, items []inner.T
 func (countwords *CountWords) flushState() {
 	countwords.mu.Lock()
 	for cid, p := range countwords.clientPartials {
+		if p.dirty == 0 {
+			continue
+		}
 		if err := countwords.partialsStore.Save(cid, persistedCount{Sent2020: p.sent2020, Sent2021: p.sent2021}); err != nil {
 			slog.Error("while saving count_words partial", "client", cid, "err", err)
 		}

@@ -42,6 +42,7 @@ type ResultsQ2 struct {
 	results   *client_record.ClientRecord
 	seenStore *state.ClientStore[map[string]bool]
 	seen      map[string]map[string]struct{}
+	seenDirty map[string]uint32
 }
 
 func New(input, output, control middleware.Middleware, replicaID, parserQuantity, resultsQuantity int) *ResultsQ2 {
@@ -72,6 +73,7 @@ func New(input, output, control middleware.Middleware, replicaID, parserQuantity
 		results:   client_record.New(dir),
 		seenStore: seenStore,
 		seen:      seen,
+		seenDirty: make(map[string]uint32),
 	}
 }
 
@@ -177,6 +179,9 @@ func (r *ResultsQ2) accumulate(clientID, payload string) error {
 			return err
 		}
 	}
+	if r.seenDirty[clientID] >= stagesync.DefaultFlushEvery {
+		r.saveSeenLocked(clientID)
+	}
 	return nil
 }
 
@@ -198,7 +203,21 @@ func (r *ResultsQ2) store(clientID string, result *model.Q2Result) error {
 		return fmt.Errorf("storing Q2 result for client %s: %w", clientID, err)
 	}
 	seen[result.URL] = struct{}{}
+	r.seenDirty[clientID]++
 	return nil
+}
+
+func (r *ResultsQ2) saveSeenLocked(clientID string) {
+	urls := r.seen[clientID]
+	snap := make(map[string]bool, len(urls))
+	for u := range urls {
+		snap[u] = true
+	}
+	if err := r.seenStore.Save(clientID, snap); err != nil {
+		slog.Error("while saving seen state", "client", clientID, "err", err)
+		return
+	}
+	r.seenDirty[clientID] = 0
 }
 
 func (r *ResultsQ2) handleControlMessage(msg middleware.Message, ack func(), nack func()) {
@@ -275,20 +294,18 @@ func (r *ResultsQ2) flush(clientID string) error {
 	}
 	_ = r.seenStore.Drop(clientID)
 	delete(r.seen, clientID)
+	delete(r.seenDirty, clientID)
 	r.tracker.Finish(clientID)
 	return nil
 }
 
 func (r *ResultsQ2) flushState() {
 	r.mu.Lock()
-	for cid, urls := range r.seen {
-		snap := make(map[string]bool, len(urls))
-		for u := range urls {
-			snap[u] = true
+	for cid := range r.seen {
+		if r.seenDirty[cid] == 0 {
+			continue
 		}
-		if err := r.seenStore.Save(cid, snap); err != nil {
-			slog.Error("while saving seen state", "client", cid, "err", err)
-		}
+		r.saveSeenLocked(cid)
 	}
 	r.mu.Unlock()
 	if err := r.tracker.Flush(); err != nil {

@@ -187,6 +187,9 @@ func (reducer *Reducer) handleDataMessage(clientId string, wordPair []inner.Word
 
 func (reducer *Reducer) flushState() {
 	for cid, p := range reducer.clientPartials {
+		if p.dirty == 0 {
+			continue
+		}
 		if err := reducer.partialsStore.Save(cid, p.wordsCount); err != nil {
 			slog.Error("while saving top20_reducer partial", "client", cid, "err", err)
 		}

@@ -227,6 +227,9 @@ func (sum *Sum) accumulate(clientId string, batchSum, n int64) {
 func (sum *Sum) flushState() {
 	sum.mu.Lock()
 	for cid, p := range sum.clientPartials {
+		if p.dirty == 0 {
+			continue
+		}
 		if err := sum.partialsStore.Save(cid, *p); err != nil {
 			slog.Error("while saving sum_q5 partial", "client", cid, "err", err)
 		}

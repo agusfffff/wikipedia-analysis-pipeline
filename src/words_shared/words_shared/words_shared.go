@@ -290,6 +290,9 @@ func (ws *WordsShared) flushState() {
 	ws.mu.Lock()
 	defer ws.mu.Unlock()
 	for cid, p := range ws.clientPartials {
+		if p.dirty == 0 {
+			continue
+		}
 		if err := ws.partialsStore.Save(cid, *p); err != nil {
 			slog.Error("while saving words_shared state", "client", cid, "err", err)
 		}

@@ -65,6 +65,12 @@ func (m *ChaosMonkey) Run() error {
 		}()
 	}
 
+	if m.config.Interval <= 0 {
+		slog.Info("periodic chaos strikes disabled (CHAOS_INTERVAL=0); listening for manual kill requests only")
+		<-ctx.Done()
+		return nil
+	}
+
 	if m.config.InitialDelay > 0 {
 		slog.Info("waiting initial delay before starting chaos", "delay", m.config.InitialDelay)
 		select {

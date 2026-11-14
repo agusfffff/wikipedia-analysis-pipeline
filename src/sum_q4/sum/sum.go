@@ -259,6 +259,9 @@ func (sum *Sum) sendCounts(clientId string, items []inner.TokenizedArticle) erro
 func (sum *Sum) flushState() {
 	sum.mu.Lock()
 	for cid, p := range sum.clientPartials {
+		if p.dirty == 0 {
+			continue
+		}
 		if err := sum.partialsStore.Save(cid, p.sentPartition); err != nil {
 			slog.Error("while saving sum_q4 partial", "client", cid, "err", err)
 		}
