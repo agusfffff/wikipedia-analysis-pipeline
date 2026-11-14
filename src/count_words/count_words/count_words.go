@@ -3,6 +3,7 @@ package count_words
 import (
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"strconv"
 	"sync"
 
@@ -11,6 +12,7 @@ import (
 	"tp-wikimedia/common/model"
 	"tp-wikimedia/common/shutdown"
 	"tp-wikimedia/common/stagesync"
+	"tp-wikimedia/common/state"
 )
 
 // ControlEOFKey is the key every replica binds its control queue to, so each report reaches all of them
@@ -28,11 +30,29 @@ type CountWordsConfig struct {
 	Parsers          int
 }
 
+type persistedCount struct {
+	Sent2020 uint32
+	Sent2021 uint32
+}
+
+func encodePersistedCount(w *state.Writer, p persistedCount) {
+	w.WriteUint32(p.Sent2020)
+	w.WriteUint32(p.Sent2021)
+}
+
+func decodePersistedCount(r *state.Reader) persistedCount {
+	return persistedCount{
+		Sent2020: r.ReadUint32(),
+		Sent2021: r.ReadUint32(),
+	}
+}
+
 // partial is the state of a client
 type partial struct {
 	queue2021 middleware.Middleware
 	sent2020  uint32
 	sent2021  uint32
+	dirty     uint32
 }
 
 type CountWords struct {
@@ -43,6 +63,7 @@ type CountWords struct {
 	queue2020       middleware.Middleware
 	mu              sync.Mutex
 	tracker         *stagesync.Tracker
+	partialsStore   *state.ClientStore[persistedCount]
 	clientPartials  map[string]*partial
 	createQueue2021 QueueFactory
 }
@@ -50,20 +71,41 @@ type CountWords struct {
 type QueueFactory func(clientId string) (middleware.Middleware, error)
 
 func NewCountWords(config CountWordsConfig, createQueue2021 QueueFactory, inputExchange, controlExchange, queue2020 middleware.Middleware) *CountWords {
+	dir := state.ResolveDir("count_words", config.Id)
+	tracker, err := stagesync.NewPersistent(config.Id, config.Parsers, filepath.Join(dir, "tracker"), stagesync.DefaultFlushEvery)
+	if err != nil {
+		slog.Error("failed to load stagesync state, starting fresh", "err", err)
+		tracker = stagesync.New(config.Id, config.Parsers)
+	}
+	partialsStore := state.NewClientStore[persistedCount](filepath.Join(dir, "partials"), encodePersistedCount, decodePersistedCount)
+	clientPartials := make(map[string]*partial)
+	if loaded, err := partialsStore.LoadAll(); err == nil {
+		for cid, snap := range loaded {
+			clientPartials[cid] = &partial{
+				sent2020: snap.Sent2020,
+				sent2021: snap.Sent2021,
+			}
+		}
+		if len(clientPartials) > 0 {
+			slog.Info("recovered count_words partials from disk", "clients", len(clientPartials))
+		}
+	}
 	return &CountWords{
 		id:              config.Id,
 		parsers:         config.Parsers,
 		inputExchange:   inputExchange,
 		controlExchange: controlExchange,
 		queue2020:       queue2020,
-		tracker:         stagesync.New(config.Id, config.Parsers),
-		clientPartials:  make(map[string]*partial),
+		tracker:         tracker,
+		partialsStore:   partialsStore,
+		clientPartials:  clientPartials,
 		createQueue2021: createQueue2021,
 	}
 }
 
 func (countwords *CountWords) Run() error {
 	defer countwords.closeAll()
+	defer countwords.flushState()
 	shutdown.StopConsumingOnSignal(countwords.inputExchange)
 	shutdown.StopConsumingOnSignal(countwords.controlExchange)
 
@@ -169,6 +211,7 @@ func (countwords *CountWords) act(clientId string, res stagesync.Result) error {
 	}
 
 	countwords.mu.Lock()
+	_ = countwords.partialsStore.Drop(clientId)
 	delete(countwords.clientPartials, clientId)
 	countwords.mu.Unlock()
 	countwords.tracker.Finish(clientId)
@@ -257,8 +300,30 @@ func (countwords *CountWords) handleDataMessage(clientId string, items []inner.T
 		}
 		p.sent2021++
 	}
+	p.dirty++
+	if p.dirty >= stagesync.DefaultFlushEvery {
+		_ = countwords.partialsStore.Save(clientId, persistedCount{Sent2020: p.sent2020, Sent2021: p.sent2021})
+		p.dirty = 0
+	}
 
 	return nil
+}
+
+func (countwords *CountWords) flushState() {
+	countwords.mu.Lock()
+	for cid, p := range countwords.clientPartials {
+		if p.dirty == 0 {
+			continue
+		}
+		if err := countwords.partialsStore.Save(cid, persistedCount{Sent2020: p.sent2020, Sent2021: p.sent2021}); err != nil {
+			slog.Error("while saving count_words partial", "client", cid, "err", err)
+		}
+		p.dirty = 0
+	}
+	countwords.mu.Unlock()
+	if err := countwords.tracker.Flush(); err != nil {
+		slog.Error("while flushing tracker state", "err", err)
+	}
 }
 
 // must be called with mu held
@@ -271,6 +336,14 @@ func (countwords *CountWords) getPartial(clientId string) (*partial, error) {
 		}
 		p = &partial{queue2021: queue}
 		countwords.clientPartials[clientId] = p
+		return p, nil
+	}
+	if p.queue2021 == nil {
+		queue, err := countwords.createQueue2021(clientId)
+		if err != nil {
+			return nil, err
+		}
+		p.queue2021 = queue
 	}
 	return p, nil
 }
@@ -278,7 +351,9 @@ func (countwords *CountWords) getPartial(clientId string) (*partial, error) {
 func (countwords *CountWords) closeAll() {
 	middlewares := []middleware.Middleware{countwords.inputExchange, countwords.controlExchange, countwords.queue2020}
 	for _, c := range countwords.clientPartials {
-		middlewares = append(middlewares, c.queue2021)
+		if c.queue2021 != nil {
+			middlewares = append(middlewares, c.queue2021)
+		}
 	}
 
 	for _, m := range middlewares {

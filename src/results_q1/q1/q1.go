@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"log/slog"
-	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,6 +16,7 @@ import (
 	"tp-wikimedia/common/model"
 	"tp-wikimedia/common/shutdown"
 	"tp-wikimedia/common/stagesync"
+	"tp-wikimedia/common/state"
 )
 
 // ControlEOFKey is the key every replica binds its control queue to, so each
@@ -39,18 +40,29 @@ type ResultsQ1 struct {
 }
 
 func New(input, output, control middleware.Middleware, replicaID, parserQuantity, resultsQuantity int) *ResultsQ1 {
+	dir := state.ResolveDir("results_q1", replicaID)
+	tracker, err := stagesync.NewPersistent(replicaID, parserQuantity, filepath.Join(dir, "tracker"), stagesync.DefaultFlushEvery)
+	if err != nil {
+		slog.Error("failed to load stagesync state, starting fresh", "err", err)
+		tracker = stagesync.New(replicaID, parserQuantity)
+	}
 	return &ResultsQ1{
 		input:   input,
 		output:  output,
 		control: control,
-		tracker: stagesync.New(replicaID, parserQuantity),
+		tracker: tracker,
 		id:      replicaID,
 		total:   resultsQuantity,
-		results: client_record.New(os.TempDir()),
+		results: client_record.New(dir),
 	}
 }
 
 func (r *ResultsQ1) Run() error {
+	defer func() {
+		if err := r.tracker.Flush(); err != nil {
+			slog.Error("while flushing tracker state", "err", err)
+		}
+	}()
 	shutdown.StopConsumingOnSignal(r.input)
 	shutdown.StopConsumingOnSignal(r.control)
 

@@ -3,6 +3,7 @@ package join
 import (
 	"bytes"
 	"log/slog"
+	"path/filepath"
 	"slices"
 	"strings"
 	"tp-wikimedia/common/messageprotocol/external"
@@ -10,6 +11,7 @@ import (
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/model"
 	"tp-wikimedia/common/shutdown"
+	"tp-wikimedia/common/state"
 )
 
 type JoinConfig struct {
@@ -22,25 +24,70 @@ type JoinConfig struct {
 }
 
 type partial struct {
-	wordsCount map[string]uint32
-	replicates []int
+	WordsCount map[string]uint32
+	Replicates []int
+	Finished   bool
+}
+
+func encodePartial(w *state.Writer, p partial) {
+	w.WriteBool(p.Finished)
+	w.WriteMapStringUint32(p.WordsCount)
+	w.WriteUint32(uint32(len(p.Replicates)))
+	for _, rep := range p.Replicates {
+		w.WriteInt(rep)
+	}
+}
+
+func decodePartial(r *state.Reader) partial {
+	p := partial{
+		Finished:   r.ReadBool(),
+		WordsCount: r.ReadMapStringUint32(),
+	}
+	nReps := r.ReadCount()
+	p.Replicates = make([]int, nReps)
+	for i := range nReps {
+		p.Replicates[i] = r.ReadInt()
+	}
+	return p
 }
 
 type Join struct {
 	inputExchange   middleware.Middleware
 	resultsExchange middleware.Middleware
 	reducersAmount  int
+	partialsStore   *state.ClientStore[partial]
 	clientPartials  map[string]*partial
 	finishedClients map[string]struct{}
 }
 
 func NewJoin(config JoinConfig, inputExchange, resultsExchange middleware.Middleware) *Join {
+	dir := state.ResolveDir("top20_joiner", config.Id)
+	partialsStore := state.NewClientStore[partial](filepath.Join(dir, "partials"), encodePartial, decodePartial)
+	clientPartials := make(map[string]*partial)
+	finishedClients := make(map[string]struct{})
+	if loaded, err := partialsStore.LoadAll(); err == nil {
+		for cid, snap := range loaded {
+			if snap.Finished {
+				finishedClients[cid] = struct{}{}
+				continue
+			}
+			s := snap
+			if s.WordsCount == nil {
+				s.WordsCount = make(map[string]uint32)
+			}
+			clientPartials[cid] = &s
+		}
+		if len(clientPartials) > 0 || len(finishedClients) > 0 {
+			slog.Info("recovered top20_joiner state from disk", "active_clients", len(clientPartials), "finished_clients", len(finishedClients))
+		}
+	}
 	return &Join{
 		inputExchange:   inputExchange,
 		resultsExchange: resultsExchange,
 		reducersAmount:  config.ReducersAmount,
-		clientPartials:  make(map[string]*partial),
-		finishedClients: make(map[string]struct{}),
+		partialsStore:   partialsStore,
+		clientPartials:  clientPartials,
+		finishedClients: finishedClients,
 	}
 }
 
@@ -85,21 +132,22 @@ func (join *Join) handleMessage(msg middleware.Message, ack func(), nack func())
 func (join *Join) getPartial(clientId string, replicaId int, wordsCount []model.Q4Result) *partial {
 	p, ok := join.clientPartials[clientId]
 	if !ok {
-		p = &partial{wordsCount: make(map[string]uint32)}
+		p = &partial{WordsCount: make(map[string]uint32)}
 		join.clientPartials[clientId] = p
 	}
 
-	if !slices.Contains(p.replicates, replicaId) {
-		p.replicates = append(p.replicates, replicaId)
+	if !slices.Contains(p.Replicates, replicaId) {
+		p.Replicates = append(p.Replicates, replicaId)
 		for _, wc := range wordsCount {
-			p.wordsCount[wc.Word] = wc.Count
+			p.WordsCount[wc.Word] = wc.Count
 		}
+		_ = join.partialsStore.Save(clientId, *p)
 	}
 	return p
 }
 
 func (join *Join) closeIfDone(clientId string, p *partial) error {
-	if len(p.replicates) < join.reducersAmount {
+	if len(p.Replicates) < join.reducersAmount {
 		return nil
 	}
 
@@ -109,12 +157,13 @@ func (join *Join) closeIfDone(clientId string, p *partial) error {
 	slog.Info("client flushed", "client", clientId)
 	delete(join.clientPartials, clientId)
 	join.finishedClients[clientId] = struct{}{}
+	_ = join.partialsStore.Save(clientId, partial{Finished: true})
 	return nil
 }
 
 func (join *Join) sendTop20(clientId string, p *partial) error {
 	const topSize = 20
-	words := p.wordsCount
+	words := p.WordsCount
 	top := make([]model.Q4Result, 0, topSize+1)
 	for word, count := range words {
 		if len(top) == topSize && isSmaller(top[topSize-1], word, count) {

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"log/slog"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"tp-wikimedia/common/messageprotocol/inner"
@@ -11,6 +12,7 @@ import (
 	"tp-wikimedia/common/model"
 	"tp-wikimedia/common/shutdown"
 	"tp-wikimedia/common/stagesync"
+	"tp-wikimedia/common/state"
 )
 
 type ReducerConfig struct {
@@ -25,32 +27,52 @@ type ReducerConfig struct {
 
 type partial struct {
 	wordsCount map[string]uint32
+	dirty      uint32
 }
 
 type Reducer struct {
-	id              int
-	tracker         *stagesync.Tracker
-	inputExchange   middleware.Middleware
-	joinExchange    middleware.Middleware
-	joinPrefix      string
-	joinAmount      int
-	clientPartials  map[string]*partial
+	id             int
+	tracker        *stagesync.Tracker
+	partialsStore  *state.ClientStore[map[string]uint32]
+	inputExchange  middleware.Middleware
+	joinExchange   middleware.Middleware
+	joinPrefix     string
+	joinAmount     int
+	clientPartials map[string]*partial
 }
 
 func NewReducer(config ReducerConfig, inputExchange, joinExchange middleware.Middleware) *Reducer {
+	dir := state.ResolveDir("top20_reducer", config.Id)
+	tracker, err := stagesync.NewPersistent(config.Id, config.SumAmount, filepath.Join(dir, "tracker"), stagesync.DefaultFlushEvery)
+	if err != nil {
+		slog.Error("failed to load stagesync state, starting fresh", "err", err)
+		tracker = stagesync.New(config.Id, config.SumAmount)
+	}
+	partialsStore := state.NewClientStore[map[string]uint32](filepath.Join(dir, "partials"), state.EncodeMapStringUint32, state.DecodeMapStringUint32)
+	clientPartials := make(map[string]*partial)
+	if loaded, err := partialsStore.LoadAll(); err == nil {
+		for cid, wc := range loaded {
+			clientPartials[cid] = &partial{wordsCount: wc}
+		}
+		if len(clientPartials) > 0 {
+			slog.Info("recovered top20_reducer partials from disk", "clients", len(clientPartials))
+		}
+	}
 	return &Reducer{
-		id:              config.Id,
-		tracker:         stagesync.New(config.Id, config.SumAmount),
-		inputExchange:   inputExchange,
-		joinExchange:    joinExchange,
-		joinPrefix:      config.JoinPrefix,
-		joinAmount:      config.JoinAmount,
-		clientPartials:  make(map[string]*partial),
+		id:             config.Id,
+		tracker:        tracker,
+		partialsStore:  partialsStore,
+		inputExchange:  inputExchange,
+		joinExchange:   joinExchange,
+		joinPrefix:     config.JoinPrefix,
+		joinAmount:     config.JoinAmount,
+		clientPartials: clientPartials,
 	}
 }
 
 func (reducer *Reducer) Run() error {
 	defer reducer.closeAll()
+	defer reducer.flushState()
 	shutdown.StopConsumingOnSignal(reducer.inputExchange)
 	return reducer.inputExchange.StartConsuming(func(msg middleware.Message, ack, nack func()) {
 		reducer.handleMessage(msg, ack, nack)
@@ -96,6 +118,7 @@ func (reducer *Reducer) closeIfDone(clientId string, res stagesync.Result) error
 		return err
 	}
 	slog.Info("client flushed", "client", clientId)
+	_ = reducer.partialsStore.Drop(clientId)
 	delete(reducer.clientPartials, clientId)
 	reducer.tracker.Finish(clientId)
 	return nil
@@ -154,7 +177,27 @@ func (reducer *Reducer) handleDataMessage(clientId string, wordPair []inner.Word
 	for _, pair := range wordPair {
 		p.wordsCount[pair.Word] += pair.Count
 	}
+	p.dirty++
+	if p.dirty >= stagesync.DefaultFlushEvery {
+		_ = reducer.partialsStore.Save(clientId, p.wordsCount)
+		p.dirty = 0
+	}
 	return reducer.closeIfDone(clientId, reducer.tracker.RecordData(clientId))
+}
+
+func (reducer *Reducer) flushState() {
+	for cid, p := range reducer.clientPartials {
+		if p.dirty == 0 {
+			continue
+		}
+		if err := reducer.partialsStore.Save(cid, p.wordsCount); err != nil {
+			slog.Error("while saving top20_reducer partial", "client", cid, "err", err)
+		}
+		p.dirty = 0
+	}
+	if err := reducer.tracker.Flush(); err != nil {
+		slog.Error("while flushing tracker state", "err", err)
+	}
 }
 
 func (reducer *Reducer) getPartial(clientId string) *partial {

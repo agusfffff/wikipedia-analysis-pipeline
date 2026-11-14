@@ -4,12 +4,14 @@ import (
 	"fmt"
 	"hash/fnv"
 	"log/slog"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/shutdown"
 	"tp-wikimedia/common/stagesync"
+	"tp-wikimedia/common/state"
 )
 
 // ControlEOFKey is the key every replica binds its control queue to, so each report reaches all of them
@@ -31,11 +33,13 @@ type SumConfig struct {
 type partial struct {
 	// batches sent to each top20 partition, counted on every successful send
 	sentPartition map[int]uint32
+	dirty         uint32
 }
 
 type Sum struct {
 	id              int
 	tracker         *stagesync.Tracker
+	partialsStore   *state.ClientStore[map[int]uint32]
 	inputExchange   middleware.Middleware
 	controlExchange middleware.Middleware
 	top20Exchange   middleware.Middleware
@@ -46,20 +50,38 @@ type Sum struct {
 }
 
 func NewSum(config SumConfig, inputExchange, controlExchange, top20Exchange middleware.Middleware) *Sum {
+	dir := state.ResolveDir("sum_q4", config.Id)
+	tracker, err := stagesync.NewPersistent(config.Id, config.Parsers, filepath.Join(dir, "tracker"), stagesync.DefaultFlushEvery)
+	if err != nil {
+		slog.Error("failed to load stagesync state, starting fresh", "err", err)
+		tracker = stagesync.New(config.Id, config.Parsers)
+	}
+	partialsStore := state.NewClientStore[map[int]uint32](filepath.Join(dir, "partials"), state.EncodeMapIntUint32, state.DecodeMapIntUint32)
+	clientPartials := make(map[string]*partial)
+	if loaded, err := partialsStore.LoadAll(); err == nil {
+		for cid, sp := range loaded {
+			clientPartials[cid] = &partial{sentPartition: sp}
+		}
+		if len(clientPartials) > 0 {
+			slog.Info("recovered sum_q4 partials from disk", "clients", len(clientPartials))
+		}
+	}
 	return &Sum{
 		id:              config.Id,
-		tracker:         stagesync.New(config.Id, config.Parsers),
+		tracker:         tracker,
+		partialsStore:   partialsStore,
 		inputExchange:   inputExchange,
 		controlExchange: controlExchange,
 		top20Exchange:   top20Exchange,
 		top20Amount:     config.Top20Amount,
 		top20Prefix:     config.Top20Prefix,
-		clientPartials:  make(map[string]*partial),
+		clientPartials:  clientPartials,
 	}
 }
 
 func (sum *Sum) Run() error {
 	defer sum.closeAll()
+	defer sum.flushState()
 	shutdown.StopConsumingOnSignal(sum.inputExchange)
 	shutdown.StopConsumingOnSignal(sum.controlExchange)
 
@@ -149,6 +171,7 @@ func (sum *Sum) act(clientId string, res stagesync.Result) error {
 	if err := sum.sendEOFs(clientId, p); err != nil {
 		return err
 	}
+	_ = sum.partialsStore.Drop(clientId)
 	delete(sum.clientPartials, clientId)
 	sum.tracker.Finish(clientId)
 	return nil
@@ -225,7 +248,29 @@ func (sum *Sum) sendCounts(clientId string, items []inner.TokenizedArticle) erro
 		}
 		p.sentPartition[partition]++
 	}
+	p.dirty++
+	if p.dirty >= stagesync.DefaultFlushEvery {
+		_ = sum.partialsStore.Save(clientId, p.sentPartition)
+		p.dirty = 0
+	}
 	return nil
+}
+
+func (sum *Sum) flushState() {
+	sum.mu.Lock()
+	for cid, p := range sum.clientPartials {
+		if p.dirty == 0 {
+			continue
+		}
+		if err := sum.partialsStore.Save(cid, p.sentPartition); err != nil {
+			slog.Error("while saving sum_q4 partial", "client", cid, "err", err)
+		}
+		p.dirty = 0
+	}
+	sum.mu.Unlock()
+	if err := sum.tracker.Flush(); err != nil {
+		slog.Error("while flushing tracker state", "err", err)
+	}
 }
 
 func (sum *Sum) getPartition(word string, clientId string) int {

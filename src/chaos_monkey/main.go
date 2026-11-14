@@ -54,8 +54,8 @@ func loadConfig() (AppConfig, error) {
 
 	intervalStr := getEnvOrDefault("CHAOS_INTERVAL", "15s")
 	interval, err := time.ParseDuration(intervalStr)
-	if err != nil || interval <= 0 {
-		return AppConfig{}, fmt.Errorf("CHAOS_INTERVAL must be a positive duration (e.g. 15s), got %q", intervalStr)
+	if err != nil || interval < 0 {
+		return AppConfig{}, fmt.Errorf("CHAOS_INTERVAL must be a non-negative duration (e.g. 15s or 0s for manual-only), got %q", intervalStr)
 	}
 
 	delayStr := getEnvOrDefault("CHAOS_INITIAL_DELAY", "10s")
@@ -74,7 +74,7 @@ func loadConfig() (AppConfig, error) {
 	controlPort := getEnvOrDefault("CHAOS_CONTROL_PORT", "9090")
 
 	targets := splitCSV(os.Getenv("CHAOS_TARGETS"))
-	excludes := splitCSV(getEnvOrDefault("CHAOS_EXCLUDE", "rabbitmq,router,client,chaos_monkey"))
+	excludes := splitCSV(getEnvOrDefault("CHAOS_EXCLUDE", "rabbitmq,client,chaos_monkey"))
 
 	return AppConfig{
 		DockerSocket:    socketPath,

@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"log/slog"
-	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,6 +16,7 @@ import (
 	"tp-wikimedia/common/model"
 	"tp-wikimedia/common/shutdown"
 	"tp-wikimedia/common/stagesync"
+	"tp-wikimedia/common/state"
 )
 
 // ControlEOFKey is the key every replica binds its control queue to, so each
@@ -31,31 +32,55 @@ const ControlEOFKey = "eof"
 // when every report arrived and the messages it counted match the announced
 // total.
 type ResultsQ2 struct {
-	input   middleware.Middleware
-	output  middleware.Middleware
-	control middleware.Middleware
-	tracker *stagesync.Tracker
-	id      int
-	total   int // replicas of this stage, announced in each query end
-	mu      sync.Mutex
-	results *client_record.ClientRecord
-	seen    map[string]map[string]struct{}
+	input     middleware.Middleware
+	output    middleware.Middleware
+	control   middleware.Middleware
+	tracker   *stagesync.Tracker
+	id        int
+	total     int // replicas of this stage, announced in each query end
+	mu        sync.Mutex
+	results   *client_record.ClientRecord
+	seenStore *state.ClientStore[map[string]bool]
+	seen      map[string]map[string]struct{}
+	seenDirty map[string]uint32
 }
 
 func New(input, output, control middleware.Middleware, replicaID, parserQuantity, resultsQuantity int) *ResultsQ2 {
+	dir := state.ResolveDir("results_q2", replicaID)
+	tracker, err := stagesync.NewPersistent(replicaID, parserQuantity, filepath.Join(dir, "tracker"), stagesync.DefaultFlushEvery)
+	if err != nil {
+		slog.Error("failed to load stagesync state, starting fresh", "err", err)
+		tracker = stagesync.New(replicaID, parserQuantity)
+	}
+	seenStore := state.NewClientStore[map[string]bool](filepath.Join(dir, "seen"), state.EncodeMapStringBool, state.DecodeMapStringBool)
+	seen := make(map[string]map[string]struct{})
+	if loaded, err := seenStore.LoadAll(); err == nil {
+		for cid, urls := range loaded {
+			set := make(map[string]struct{}, len(urls))
+			for u := range urls {
+				set[u] = struct{}{}
+			}
+			seen[cid] = set
+		}
+	}
 	return &ResultsQ2{
-		input:   input,
-		output:  output,
-		control: control,
-		tracker: stagesync.New(replicaID, parserQuantity),
-		id:      replicaID,
-		total:   resultsQuantity,
-		results: client_record.New(os.TempDir()),
-		seen:    make(map[string]map[string]struct{}),
+		input:     input,
+		output:    output,
+		control:   control,
+		tracker:   tracker,
+		id:        replicaID,
+		total:     resultsQuantity,
+		results:   client_record.New(dir),
+		seenStore: seenStore,
+		seen:      seen,
+		seenDirty: make(map[string]uint32),
 	}
 }
 
 func (r *ResultsQ2) Run() error {
+	defer func() {
+		r.flushState()
+	}()
 	shutdown.StopConsumingOnSignal(r.input)
 	shutdown.StopConsumingOnSignal(r.control)
 
@@ -154,6 +179,9 @@ func (r *ResultsQ2) accumulate(clientID, payload string) error {
 			return err
 		}
 	}
+	if r.seenDirty[clientID] >= stagesync.DefaultFlushEvery {
+		r.saveSeenLocked(clientID)
+	}
 	return nil
 }
 
@@ -175,7 +203,21 @@ func (r *ResultsQ2) store(clientID string, result *model.Q2Result) error {
 		return fmt.Errorf("storing Q2 result for client %s: %w", clientID, err)
 	}
 	seen[result.URL] = struct{}{}
+	r.seenDirty[clientID]++
 	return nil
+}
+
+func (r *ResultsQ2) saveSeenLocked(clientID string) {
+	urls := r.seen[clientID]
+	snap := make(map[string]bool, len(urls))
+	for u := range urls {
+		snap[u] = true
+	}
+	if err := r.seenStore.Save(clientID, snap); err != nil {
+		slog.Error("while saving seen state", "client", clientID, "err", err)
+		return
+	}
+	r.seenDirty[clientID] = 0
 }
 
 func (r *ResultsQ2) handleControlMessage(msg middleware.Message, ack func(), nack func()) {
@@ -250,9 +292,25 @@ func (r *ResultsQ2) flush(clientID string) error {
 	if err := r.results.Drop(clientID); err != nil {
 		slog.Error("while dropping Q2 results", "client", clientID, "err", err)
 	}
+	_ = r.seenStore.Drop(clientID)
 	delete(r.seen, clientID)
+	delete(r.seenDirty, clientID)
 	r.tracker.Finish(clientID)
 	return nil
+}
+
+func (r *ResultsQ2) flushState() {
+	r.mu.Lock()
+	for cid := range r.seen {
+		if r.seenDirty[cid] == 0 {
+			continue
+		}
+		r.saveSeenLocked(cid)
+	}
+	r.mu.Unlock()
+	if err := r.tracker.Flush(); err != nil {
+		slog.Error("while flushing tracker state", "err", err)
+	}
 }
 
 // gatewayKey extracts the routing key that identifies the gateway owning the

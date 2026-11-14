@@ -3,6 +3,7 @@ package filter
 import (
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"strconv"
 	"sync"
 
@@ -10,6 +11,7 @@ import (
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/shutdown"
 	"tp-wikimedia/common/stagesync"
+	"tp-wikimedia/common/state"
 )
 
 const ControlEOFKey = "eof"
@@ -26,6 +28,29 @@ type FilterConfig struct {
 	ResultsQueue     string
 }
 
+type persistedClient struct {
+	Average  float64
+	HasAvg   bool
+	Finished bool
+	Sent     uint32
+}
+
+func encodePersistedClient(w *state.Writer, p persistedClient) {
+	w.WriteFloat64(p.Average)
+	w.WriteBool(p.HasAvg)
+	w.WriteBool(p.Finished)
+	w.WriteUint32(p.Sent)
+}
+
+func decodePersistedClient(r *state.Reader) persistedClient {
+	return persistedClient{
+		Average:  r.ReadFloat64(),
+		HasAvg:   r.ReadBool(),
+		Finished: r.ReadBool(),
+		Sent:     r.ReadUint32(),
+	}
+}
+
 type AvgFilter struct {
 	id               int
 	countWordsAmount int
@@ -35,6 +60,7 @@ type AvgFilter struct {
 	queueFactory     QueueFactory
 	mu               sync.Mutex
 	tracker          *stagesync.Tracker
+	clientsStore     *state.ClientStore[persistedClient]
 	clients          map[string]*client
 	clientsWg        sync.WaitGroup
 }
@@ -46,12 +72,34 @@ type client struct {
 	hasAvg     bool
 	finished   bool
 	// batches sent to results_q5, announced in the EOF
-	sent uint32
+	sent  uint32
+	dirty uint32
 }
 
 type QueueFactory func(clientId string) (middleware.Middleware, error)
 
 func NewFilter(config FilterConfig, queueFactory QueueFactory, promedioExchange middleware.Middleware, controlExchange middleware.Middleware, resultsQueue middleware.Middleware) *AvgFilter {
+	dir := state.ResolveDir("filter_q5", config.Id)
+	tracker, err := stagesync.NewPersistent(config.Id, config.CountWordsAmount, filepath.Join(dir, "tracker"), stagesync.DefaultFlushEvery)
+	if err != nil {
+		slog.Error("failed to load stagesync state, starting fresh", "err", err)
+		tracker = stagesync.New(config.Id, config.CountWordsAmount)
+	}
+	clientsStore := state.NewClientStore[persistedClient](filepath.Join(dir, "clients"), encodePersistedClient, decodePersistedClient)
+	clients := make(map[string]*client)
+	if loaded, err := clientsStore.LoadAll(); err == nil {
+		for cid, snap := range loaded {
+			clients[cid] = &client{
+				average:  snap.Average,
+				hasAvg:   snap.HasAvg,
+				finished: snap.Finished,
+				sent:     snap.Sent,
+			}
+		}
+		if len(clients) > 0 {
+			slog.Info("recovered filter_q5 clients from disk", "clients", len(clients))
+		}
+	}
 	return &AvgFilter{
 		id:               config.Id,
 		countWordsAmount: config.CountWordsAmount,
@@ -59,15 +107,19 @@ func NewFilter(config FilterConfig, queueFactory QueueFactory, promedioExchange 
 		controlExchange:  controlExchange,
 		resultsQueue:     resultsQueue,
 		queueFactory:     queueFactory,
-		tracker:          stagesync.New(config.Id, config.CountWordsAmount),
-		clients:          make(map[string]*client),
+		tracker:          tracker,
+		clientsStore:     clientsStore,
+		clients:          clients,
 	}
 }
 
 func (avgfilter *AvgFilter) Run() error {
 	defer avgfilter.closeAll()
+	defer avgfilter.flushState()
 	shutdown.StopConsumingOnSignal(avgfilter.controlExchange)
 	shutdown.StopConsumingOnSignal(avgfilter.promedioExchange)
+
+	avgfilter.resumeRecoveredClients()
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -182,6 +234,12 @@ func (avgfilter *AvgFilter) act(clientId string, res stagesync.Result) error {
 	}
 	slog.Info("client finished", "client", clientId, "sent", c.sent)
 	c.finish(clientId)
+	_ = avgfilter.clientsStore.Save(clientId, persistedClient{
+		Average:  c.average,
+		HasAvg:   c.hasAvg,
+		Finished: true,
+		Sent:     c.sent,
+	})
 	avgfilter.tracker.Finish(clientId)
 
 	return nil
@@ -217,6 +275,16 @@ func (avgfilter *AvgFilter) filterMessage(c *client, clientId string, items []in
 		return err
 	}
 	c.sent++
+	c.dirty++
+	if c.dirty >= stagesync.DefaultFlushEvery {
+		_ = avgfilter.clientsStore.Save(clientId, persistedClient{
+			Average:  c.average,
+			HasAvg:   c.hasAvg,
+			Finished: c.finished,
+			Sent:     c.sent,
+		})
+		c.dirty = 0
+	}
 	return nil
 }
 
@@ -293,8 +361,20 @@ func (avgfilter *AvgFilter) handleAvgMessage(msg middleware.Message, ack func(),
 	c.inputqueue = queue
 	c.average = average
 	c.hasAvg = true
+	_ = avgfilter.clientsStore.Save(clientId, persistedClient{
+		Average:  c.average,
+		HasAvg:   true,
+		Finished: false,
+		Sent:     c.sent,
+	})
 	c.mu.Unlock()
 
+	avgfilter.startQueueConsumer(clientId, c, queue)
+
+	ack()
+}
+
+func (avgfilter *AvgFilter) startQueueConsumer(clientId string, c *client, queue middleware.Middleware) {
 	avgfilter.clientsWg.Add(1)
 	go func() {
 		defer avgfilter.clientsWg.Done()
@@ -309,8 +389,49 @@ func (avgfilter *AvgFilter) handleAvgMessage(msg middleware.Message, ack func(),
 			slog.Error("While consuming queue 2021", "client", clientId, "err", err)
 		}
 	}()
+}
 
-	ack()
+func (avgfilter *AvgFilter) resumeRecoveredClients() {
+	avgfilter.mu.Lock()
+	defer avgfilter.mu.Unlock()
+	for clientId, c := range avgfilter.clients {
+		c.mu.Lock()
+		if c.hasAvg && !c.finished && c.inputqueue == nil {
+			queue, err := avgfilter.queueFactory(clientId)
+			if err != nil {
+				slog.Error("While resuming queue 2021 after restart", "client", clientId, "err", err)
+				c.mu.Unlock()
+				continue
+			}
+			c.inputqueue = queue
+			slog.Info("resuming queue 2021 consumer after restart", "client", clientId, "average", c.average, "sent", c.sent)
+			avgfilter.startQueueConsumer(clientId, c, queue)
+		}
+		c.mu.Unlock()
+	}
+}
+
+func (avgfilter *AvgFilter) flushState() {
+	avgfilter.mu.Lock()
+	for cid, c := range avgfilter.clients {
+		c.mu.Lock()
+		if !c.finished && c.dirty > 0 {
+			if err := avgfilter.clientsStore.Save(cid, persistedClient{
+				Average:  c.average,
+				HasAvg:   c.hasAvg,
+				Finished: c.finished,
+				Sent:     c.sent,
+			}); err != nil {
+				slog.Error("while saving filter_q5 client state", "client", cid, "err", err)
+			}
+			c.dirty = 0
+		}
+		c.mu.Unlock()
+	}
+	avgfilter.mu.Unlock()
+	if err := avgfilter.tracker.Flush(); err != nil {
+		slog.Error("while flushing tracker state", "err", err)
+	}
 }
 
 func (avgfilter *AvgFilter) getClient(clientId string) *client {
