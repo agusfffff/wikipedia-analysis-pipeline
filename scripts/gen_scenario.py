@@ -207,6 +207,7 @@ def build_services(cfg):
             f"GATEWAY_ID={name}",
             "ARTICLES_QUEUE=Articles",
             "RESULTS_EXCHANGE=results",
+            "CONTROL_EXCHANGE=gateway_control",
         ])
     services["router"] = router(gateway_addrs)
 

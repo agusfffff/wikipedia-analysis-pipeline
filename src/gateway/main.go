@@ -270,25 +270,22 @@ func (s *Server) handleClient(conn net.Conn) {
 
 	log.Printf("[Gateway %s] Client session registered: %s (remote: %s)", s.config.GatewayID, clientID, conn.RemoteAddr())
 
-	// If the client had not already finished ingestion before reconnecting, stream remaining batches
-	if !session.IsIngestionDone() {
-		// If there was an already-read first batch, process it now
-		if firstBatchIsPending {
-			if err := s.ingestionHandler.ProcessBatch(session, pendingRawBatch); err != nil {
-				log.Printf("[Gateway %s] Error processing initial batch for %s: %v", s.config.GatewayID, clientID, err)
-				s.sessionManager.Remove(clientID)
-				return
-			}
-		}
-
-		// Stream rest of ingestion batches until MsgEndOfRecords
-		if err := s.ingestionHandler.HandleClientIngestion(session, int(session.SentBatches())); err != nil {
-			if !errors.Is(err, io.EOF) {
-				log.Printf("[Gateway %s] Ingestion error for client %s: %v", s.config.GatewayID, clientID, err)
-			}
+	// If there was an already-read first batch, process it now
+	if firstBatchIsPending {
+		if err := s.ingestionHandler.ProcessBatch(session, pendingRawBatch); err != nil {
+			log.Printf("[Gateway %s] Error processing initial batch for %s: %v", s.config.GatewayID, clientID, err)
 			s.sessionManager.Remove(clientID)
 			return
 		}
+	}
+
+	// Stream rest of ingestion batches until MsgEndOfRecords
+	if err := s.ingestionHandler.HandleClientIngestion(session, int(session.SentBatches())); err != nil {
+		if !errors.Is(err, io.EOF) {
+			log.Printf("[Gateway %s] Ingestion error for client %s: %v", s.config.GatewayID, clientID, err)
+		}
+		s.sessionManager.Remove(clientID)
+		return
 	}
 
 	log.Printf("[Gateway %s] Ingestion completed for client %s. Awaiting query results...", s.config.GatewayID, clientID)
