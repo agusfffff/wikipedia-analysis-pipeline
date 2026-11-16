@@ -3,18 +3,21 @@ package main
 import (
 	"os"
 	"strconv"
+	"time"
 )
 
 // Config holds the configuration parameters for the Client service.
 type Config struct {
-	RouterHost  string
-	RouterPort  int
-	GatewayHost string
-	GatewayPort int
-	ClientID    string
-	DataDir     string
-	OutputDir   string
-	BatchSize   int
+	RouterHost       string
+	RouterPort       int
+	RouterMaxRetries int
+	RouterRetryDelay time.Duration
+	GatewayHost      string
+	GatewayPort      int
+	ClientID         string
+	DataDir          string
+	OutputDir        string
+	BatchSize        int
 }
 
 func getEnvOrDefault(key, fallback string) string {

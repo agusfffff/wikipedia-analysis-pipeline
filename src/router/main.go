@@ -7,12 +7,14 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
 
 	"tp-wikimedia/common/messageprotocol/external"
 	"tp-wikimedia/common/ready"
+	"tp-wikimedia/common/state"
 )
 
 func getEnvOrDefault(key, fallback string) string {
@@ -75,6 +77,22 @@ func main() {
 	if err != nil {
 		log.Fatalf("[Router] Fatal load balancer initialization: %v", err)
 	}
+	if err := lb.EnablePersistence(state.ResolveDir("router", 1)); err != nil {
+		log.Printf("[Router] Warning: failed to initialize state persistence: %v", err)
+	}
+	defer func() {
+		if err := lb.Flush(); err != nil {
+			log.Printf("[Router] Warning: failed to flush state on shutdown: %v", err)
+		}
+	}()
+	lb.SetHealthCheck(func(ep GatewayEndpoint) bool {
+		conn, err := net.DialTimeout("tcp", net.JoinHostPort(ep.Host, strconv.FormatUint(uint64(ep.Port), 10)), 500*time.Millisecond)
+		if err != nil {
+			return false
+		}
+		_ = conn.Close()
+		return true
+	})
 
 	addr := ":" + port
 	listener, err := net.Listen("tcp", addr)

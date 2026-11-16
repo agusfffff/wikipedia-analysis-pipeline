@@ -43,7 +43,7 @@ func (c *Client) Run(ctx context.Context) error {
 // and awaits completion of all queries (MsgEndOfClient) or context cancellation.
 func (c *Client) SendDataset(ctx context.Context) error {
 	// 1. Discover assigned Gateway
-	gwInfo, err := DiscoverGateway(c.cfg)
+	gwInfo, err := DiscoverGatewayWithContext(ctx, c.cfg)
 	if err != nil {
 		return fmt.Errorf("gateway discovery failed: %w", err)
 	}
