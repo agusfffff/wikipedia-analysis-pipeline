@@ -1,9 +1,12 @@
 package main
 
 import (
+	"context"
 	"net"
 	"strconv"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"tp-wikimedia/common/messageprotocol/external"
 )
@@ -86,6 +89,57 @@ func TestDiscoverGateway_ConnectionError(t *testing.T) {
 	_, err := DiscoverGateway(cfg)
 	if err == nil {
 		t.Fatal("Expected error connecting to closed port, got nil")
+	}
+}
+
+func TestDiscoverGatewayWithContext_RetriesUntilRouterRecovers(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Failed to start mock router: %v", err)
+	}
+	defer listener.Close()
+
+	_, portStr, _ := net.SplitHostPort(listener.Addr().String())
+	routerPort, _ := strconv.Atoi(portStr)
+
+	var attempts int32
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			n := atomic.AddInt32(&attempts, 1)
+			if n < 3 {
+				// Simulate router crashing mid-handshake on the first 2 attempts
+				_ = conn.Close()
+				continue
+			}
+			_, _ = external.ReadMsgType(conn)
+			reqClientID, _ := external.ReadRouterRequestGateway(conn)
+			_ = external.WriteRouterResponseGateway(conn, "gateway_2", 8002, "gw2:"+reqClientID)
+			_ = conn.Close()
+			return
+		}
+	}()
+
+	cfg := Config{
+		RouterHost:       "127.0.0.1",
+		RouterPort:       routerPort,
+		RouterMaxRetries: 5,
+		RouterRetryDelay: 15 * time.Millisecond,
+		ClientID:         "retry-client",
+	}
+
+	info, err := DiscoverGatewayWithContext(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("DiscoverGatewayWithContext failed after retries: %v", err)
+	}
+	if info.Host != "gateway_2" || info.Port != 8002 || info.ClientID != "gw2:retry-client" {
+		t.Fatalf("Unexpected GatewayInfo after retry: %+v", info)
+	}
+	if atomic.LoadInt32(&attempts) < 3 {
+		t.Fatalf("Expected at least 3 attempts, got %d", attempts)
 	}
 }
 

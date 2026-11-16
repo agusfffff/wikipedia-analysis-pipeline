@@ -201,15 +201,15 @@ func TestJoinRetriesTheTopWhenTheSendFails(t *testing.T) {
 	}
 }
 
-func TestJoinSendsTheTopAndThenTheEndToTheGatewayOfTheClient(t *testing.T) {
+func TestJoinSendsTheTopAndThenTheEndByClientID(t *testing.T) {
 	input, results := createJoin(t, 1)
 
 	input.Deliver(localTop(t, "gw1:c1", 1, word("x", 2)))
 
 	sent := middlewaretest.WaitForSent(t, results, 2)
 	for i, s := range sent {
-		if s.Key != "gw1" {
-			t.Errorf("message %d: expected key gw1, got %q", i, s.Key)
+		if s.Key != "gw1:c1" {
+			t.Errorf("message %d: expected key gw1:c1, got %q", i, s.Key)
 		}
 	}
 	if got := tops(t, sent); len(got) != 1 || got[0].items[0] != word("x", 2) {

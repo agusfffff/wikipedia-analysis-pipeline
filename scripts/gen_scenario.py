@@ -51,7 +51,7 @@ DEFAULTS = {
     "CHAOS_COOLDOWN": "30s",
     "CHAOS_SIGNAL": "SIGTERM",
     "CHAOS_TARGETS": "",
-    "CHAOS_EXCLUDE": "rabbitmq,router,client,chaos_monkey",
+    "CHAOS_EXCLUDE": "rabbitmq,client,chaos_monkey",
 }
 
 OPTIONAL_QUANTITIES = {"CHAOS_MONKEY_QUANTITY"}
@@ -184,6 +184,7 @@ def router(gateway_addrs):
         "environment": [
             "ROUTER_PORT=8000",
             f"GATEWAY_HOSTS={','.join(gateway_addrs)}",
+            "STATE_DIR=/var/lib/tp-state",
         ],
         "depends_on": [addr.split(":")[0] for addr in gateway_addrs],
         "healthcheck": ready_healthcheck(),
@@ -206,6 +207,7 @@ def build_services(cfg):
             f"GATEWAY_ID={name}",
             "ARTICLES_QUEUE=Articles",
             "RESULTS_EXCHANGE=results",
+            "CONTROL_EXCHANGE=gateway_control",
         ])
     services["router"] = router(gateway_addrs)
 
