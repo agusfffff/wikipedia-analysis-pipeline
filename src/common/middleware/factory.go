@@ -175,6 +175,26 @@ func CreateExchangeMiddleware(exchange string, keys []string, connectionSettings
 		return nil, ErrCreateMiddlewareDeclare
 	}
 
+	if len(keys) > 0 {
+		queueName := exchange + "." + strings.Join(keys, ".")
+		q, err := ch.QueueDeclare(
+			queueName,
+			false,
+			false,
+			false,
+			false,
+			nil,
+		)
+		if err == nil {
+			err = bindKeys(ch, q.Name, exchange, keys)
+		}
+		if err != nil {
+			_ = ch.Close()
+			_ = conn.Close()
+			return nil, ErrCreateMiddlewareDeclare
+		}
+	}
+
 	return &exchangeMiddleware{conn: conn, channel: ch, exchange: exchange, keys: keys}, nil
 }
 

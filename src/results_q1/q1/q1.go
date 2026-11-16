@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
 
 	"tp-wikimedia/common/client_record"
@@ -195,15 +194,13 @@ const resultBatchSize = 500
 
 // flush publishes every accumulated result of clientID to the results
 // exchange in batches followed by the end-of-query marker, then drops the
-// client's state. Results are routed to the gateway that owns the client,
-// identified by the client ID prefix (see the gateway handshake). On publish
-// error the state is kept and the error is returned so the caller requeues the
-// triggering message.
+// client's state. Results are routed by clientID so any gateway currently
+// serving the client can consume its queue. On publish error the state is
+// kept and the error is returned so the caller requeues the triggering message.
 func (r *ResultsQ1) flush(clientID string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	key := gatewayKey(clientID)
 	var batch bytes.Buffer
 	pending := 0
 	send := func() error {
@@ -211,7 +208,7 @@ func (r *ResultsQ1) flush(clientID string) error {
 		if err != nil {
 			return fmt.Errorf("serializing Q1 result message: %w", err)
 		}
-		if err := r.output.SendWithKey(*msg, key); err != nil {
+		if err := r.output.SendWithKey(*msg, clientID); err != nil {
 			return fmt.Errorf("publishing Q1 batch for client %s: %w", clientID, err)
 		}
 		batch.Reset()
@@ -237,7 +234,7 @@ func (r *ResultsQ1) flush(clientID string) error {
 	if err != nil {
 		return fmt.Errorf("serializing end of Query1 for client %s: %w", clientID, err)
 	}
-	if err := r.output.SendWithKey(*endMsg, key); err != nil {
+	if err := r.output.SendWithKey(*endMsg, clientID); err != nil {
 		return fmt.Errorf("publishing end of Query1 for client %s: %w", clientID, err)
 	}
 
@@ -246,16 +243,6 @@ func (r *ResultsQ1) flush(clientID string) error {
 	}
 	r.tracker.Finish(clientID)
 	return nil
-}
-
-// gatewayKey extracts the routing key that identifies the gateway owning the
-// client: the prefix of the client ID up to the first ":". Clients without a
-// prefix (e.g. in unit tests) route by their whole ID.
-func gatewayKey(clientID string) string {
-	if before, _, ok := strings.Cut(clientID, ":"); ok {
-		return before
-	}
-	return clientID
 }
 
 func (r *ResultsQ1) publishReport(clientID string, rep *stagesync.Report) error {

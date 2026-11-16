@@ -3,6 +3,8 @@ package main
 import (
 	"testing"
 
+	"tp-wikimedia/common/messageprotocol/inner"
+	"tp-wikimedia/common/middleware/middlewaretest"
 	"tp-wikimedia/common/model"
 )
 
@@ -35,5 +37,41 @@ func TestAllDoneAfterTheFiveQueries(t *testing.T) {
 	}
 	if !allDone {
 		t.Fatal("allDone = false after the 5 queries completed")
+	}
+}
+
+func TestResultHandlerRequeuesWhenClientNotConnected(t *testing.T) {
+	sm := NewSessionManager()
+	rh := NewResultHandler(sm)
+
+	msg, err := inner.SerializeQueryResult("gw1:client_1", model.Query1, false, "payload")
+	if err != nil {
+		t.Fatalf("SerializeQueryResult failed: %v", err)
+	}
+
+	if err := rh.ProcessResultMessage(*msg); err == nil {
+		t.Fatal("expected error (nack/requeue) when client session is not connected, got nil")
+	}
+}
+
+func TestSessionClosePreservesQueueWhileDeleteRemovesIt(t *testing.T) {
+	fakeConsumer := middlewaretest.New()
+	s := NewClientSession("gw1:client_1", nil)
+	s.SetResultsConsumer(fakeConsumer)
+
+	// Normal Close (e.g., on gateway shutdown/disconnect) must not delete the queue
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if fakeConsumer.IsDeleted() {
+		t.Fatal("Close() deleted the per-client results queue, want preserved for failover")
+	}
+
+	fakeConsumer2 := middlewaretest.New()
+	s2 := NewClientSession("gw1:client_2", nil)
+	s2.SetResultsConsumer(fakeConsumer2)
+	s2.DeleteResultsQueue()
+	if !fakeConsumer2.IsDeleted() {
+		t.Fatal("DeleteResultsQueue() did not delete the per-client results queue")
 	}
 }

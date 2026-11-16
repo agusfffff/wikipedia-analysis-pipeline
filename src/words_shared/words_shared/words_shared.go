@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
-	"strings"
 	"sync"
 
 	"tp-wikimedia/common/client_record"
@@ -256,13 +255,12 @@ func (ws *WordsShared) checkLocalFinish(clientId string, p *partial) error {
 }
 
 func (ws *WordsShared) finishClient(clientId string) error {
-	gatewayId, _, _ := strings.Cut(clientId, ":")
 	err := ws.results.ForEach(clientId, func(payload []byte) error {
 		msg, err := inner.SerializeQueryResult(clientId, model.Query3, false, string(payload))
 		if err != nil {
 			return err
 		}
-		return ws.resultsExchange.SendWithKey(*msg, gatewayId)
+		return ws.resultsExchange.SendWithKey(*msg, clientId)
 	})
 	if err != nil {
 		return err
@@ -272,7 +270,7 @@ func (ws *WordsShared) finishClient(clientId string) error {
 	if err != nil {
 		return err
 	}
-	if err := ws.resultsExchange.SendWithKey(*msg, gatewayId); err != nil {
+	if err := ws.resultsExchange.SendWithKey(*msg, clientId); err != nil {
 		return err
 	}
 	slog.Info("query 3 completed and EOF sent to results", "client", clientId, "partition", ws.partitionID)

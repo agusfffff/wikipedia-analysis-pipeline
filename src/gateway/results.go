@@ -30,8 +30,7 @@ func (h *ResultHandler) ProcessResultMessage(msg middleware.Message) error {
 
 	session, exists := h.sessionManager.Get(clientID)
 	if !exists {
-		// Client is no longer connected; safely drop without error
-		return nil
+		return fmt.Errorf("client session %s is not active; requeueing result", clientID)
 	}
 
 	if isEnd {
@@ -75,11 +74,17 @@ func (h *ResultHandler) handleQueryEnd(session *ClientSession, queryID model.Que
 		return err
 	}
 
-	// If all 5 queries are done, notify client and clean up session
+	// If all 5 queries are done, notify client and clean up session and its results queue
 	if allDone {
 		log.Printf("[Gateway] All 5 queries completed for client %s. Sending EndOfClient...", session.ID)
-		_ = session.WriteSafe(external.WriteEndOfClient)
-		h.sessionManager.Remove(session.ID)
+		if err := session.WriteSafe(external.WriteEndOfClient); err != nil {
+			h.sessionManager.Remove(session.ID)
+			return err
+		}
+		go func(s *ClientSession) {
+			s.DeleteResultsQueue()
+			h.sessionManager.Remove(s.ID)
+		}(session)
 	}
 
 	return nil

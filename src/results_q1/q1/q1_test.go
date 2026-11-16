@@ -249,7 +249,7 @@ func TestFlushReturnsErrorWhenPublishFails(t *testing.T) {
 	}
 }
 
-func TestFlushRoutesResultsToTheOwningGateway(t *testing.T) {
+func TestFlushRoutesResultsByClientID(t *testing.T) {
 	input := middlewaretest.New()
 	output := middlewaretest.New()
 	control := middlewaretest.New()
@@ -260,8 +260,8 @@ func TestFlushRoutesResultsToTheOwningGateway(t *testing.T) {
 
 	sent := middlewaretest.WaitForSent(t, output, 2)
 	for i, s := range sent {
-		if s.Key != "gateway_9" {
-			t.Errorf("result[%d] published with key %q, want the owning gateway gateway_9", i, s.Key)
+		if s.Key != "gateway_9:c7" {
+			t.Errorf("result[%d] published with key %q, want clientID gateway_9:c7", i, s.Key)
 		}
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -53,19 +54,23 @@ func loadConfig() Config {
 	}
 }
 
+// ResultsConsumerFactory creates a RabbitMQ consumer bound to a specific clientID's
+// routing key on the results exchange.
+type ResultsConsumerFactory func(clientID string) (middleware.Middleware, error)
+
 // Server manages the Gateway network listeners, active client sessions, and RabbitMQ middleware.
 type Server struct {
-	config           Config
-	sessionManager   *SessionManager
-	articlesProducer middleware.Middleware
-	resultsConsumer  middleware.Middleware
-	ingestionHandler *IngestionHandler
-	resultHandler    *ResultHandler
-	listener         net.Listener
-	wg               sync.WaitGroup
-	shutdownOnce     sync.Once
-	isShuttingDown   bool
-	mu               sync.Mutex
+	config                 Config
+	sessionManager         *SessionManager
+	articlesProducer       middleware.Middleware
+	resultsConsumerFactory ResultsConsumerFactory
+	ingestionHandler       *IngestionHandler
+	resultHandler          *ResultHandler
+	listener               net.Listener
+	wg                     sync.WaitGroup
+	shutdownOnce           sync.Once
+	isShuttingDown         bool
+	mu                     sync.Mutex
 }
 
 // NewServer creates a new Gateway Server connected to RabbitMQ.
@@ -81,33 +86,38 @@ func NewServer(cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("failed to create articles queue middleware: %w", err)
 	}
 
-	// 2. Results Exchange Consumer (Direct Exchange bound to this GatewayID)
-	resultsConsumer, err := middleware.CreateExchangeMiddleware(cfg.ResultsExchange, []string{cfg.GatewayID}, connSettings)
-	if err != nil {
-		_ = articlesProducer.Close()
-		return nil, fmt.Errorf("failed to create results exchange middleware: %w", err)
+	// 2. Per-client Results Exchange Consumer Factory (Direct Exchange bound to clientID)
+	factory := func(clientID string) (middleware.Middleware, error) {
+		return middleware.CreateExchangeMiddleware(cfg.ResultsExchange, []string{clientID}, connSettings)
 	}
 
-	return NewServerWithMiddleware(cfg, articlesProducer, resultsConsumer), nil
+	return NewServerWithFactory(cfg, articlesProducer, factory), nil
 }
 
 // NewServerWithMiddleware constructs a Server using existing middleware instances (useful for testing and injection).
 func NewServerWithMiddleware(cfg Config, articlesProducer middleware.Middleware, resultsConsumer middleware.Middleware) *Server {
+	return NewServerWithFactory(cfg, articlesProducer, func(_ string) (middleware.Middleware, error) {
+		return resultsConsumer, nil
+	})
+}
+
+// NewServerWithFactory constructs a Server using an articles producer and a per-client results consumer factory.
+func NewServerWithFactory(cfg Config, articlesProducer middleware.Middleware, resultsConsumerFactory ResultsConsumerFactory) *Server {
 	sessionManager := NewSessionManager()
 	ingestionHandler := NewIngestionHandler(articlesProducer, cfg.GatewayID)
 	resultHandler := NewResultHandler(sessionManager)
 
 	return &Server{
-		config:           cfg,
-		sessionManager:   sessionManager,
-		articlesProducer: articlesProducer,
-		resultsConsumer:  resultsConsumer,
-		ingestionHandler: ingestionHandler,
-		resultHandler:    resultHandler,
+		config:                 cfg,
+		sessionManager:         sessionManager,
+		articlesProducer:       articlesProducer,
+		resultsConsumerFactory: resultsConsumerFactory,
+		ingestionHandler:       ingestionHandler,
+		resultHandler:          resultHandler,
 	}
 }
 
-// Start begins listening for TCP client connections and starts the results consumer.
+// Start begins listening for TCP client connections.
 func (s *Server) Start() error {
 	addr := ":" + s.config.Port
 	listener, err := net.Listen("tcp", addr)
@@ -116,17 +126,6 @@ func (s *Server) Start() error {
 	}
 	s.listener = listener
 	log.Printf("[Gateway %s] Listening on TCP %s", s.config.GatewayID, addr)
-
-	// Start consuming results from RabbitMQ in background
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
-		log.Printf("[Gateway %s] Starting results consumer on exchange %q (routing key %q)...",
-			s.config.GatewayID, s.config.ResultsExchange, s.config.GatewayID)
-		if err := s.resultHandler.StartConsumingResults(s.resultsConsumer); err != nil {
-			log.Printf("[Gateway %s] Results consumer stopped: %v", s.config.GatewayID, err)
-		}
-	}()
 
 	// Accept loop for incoming client connections
 	for {
@@ -179,17 +178,11 @@ func (s *Server) handleClient(conn net.Conn) {
 			_ = conn.Close()
 			return
 		}
-		// prefix the client ID with this gateway's ID: downstream results are
-		// routed to the gateway that owns the client via this prefix
-		clientID = fmt.Sprintf("%s:%s", s.config.GatewayID, id)
-		_ = conn.SetDeadline(time.Time{})
-
-		// Acknowledge handshake so the client can proceed to stream article batches
-		if err := external.WriteAck(conn); err != nil {
-			log.Printf("[Gateway %s] Failed to send handshake ACK to %s: %v", s.config.GatewayID, clientID, err)
-			_ = conn.Close()
-			return
+		clientID = strings.TrimSpace(id)
+		if clientID == "" {
+			clientID = fmt.Sprintf("%s:client-%d", s.config.GatewayID, time.Now().UnixNano())
 		}
+		_ = conn.SetDeadline(time.Time{})
 
 	case external.MsgArticleBatch:
 		// Client directly streamed first batch without handshake; generate client ID
@@ -211,6 +204,33 @@ func (s *Server) handleClient(conn net.Conn) {
 	}
 
 	session := s.sessionManager.Register(clientID, conn, br)
+
+	if s.resultsConsumerFactory != nil {
+		resultsConsumer, err := s.resultsConsumerFactory(clientID)
+		if err != nil {
+			log.Printf("[Gateway %s] Failed to create results consumer for %s: %v", s.config.GatewayID, clientID, err)
+			s.sessionManager.Remove(clientID)
+			return
+		}
+		session.SetResultsConsumer(resultsConsumer)
+		s.wg.Add(1)
+		go func(cid string, rc middleware.Middleware) {
+			defer s.wg.Done()
+			if err := s.resultHandler.StartConsumingResults(rc); err != nil {
+				log.Printf("[Gateway %s] Results consumer stopped for %s: %v", s.config.GatewayID, cid, err)
+			}
+		}(clientID, resultsConsumer)
+	}
+
+	if msgType == external.MsgClientHandshake {
+		// Acknowledge handshake only after the client's results queue is declared and bound
+		if err := external.WriteAck(conn); err != nil {
+			log.Printf("[Gateway %s] Failed to send handshake ACK to %s: %v", s.config.GatewayID, clientID, err)
+			s.sessionManager.Remove(clientID)
+			return
+		}
+	}
+
 	log.Printf("[Gateway %s] Client session registered: %s (remote: %s)", s.config.GatewayID, clientID, conn.RemoteAddr())
 
 	// If there was an already-read first batch, process it now
@@ -273,18 +293,12 @@ func (s *Server) Shutdown() {
 			_ = s.listener.Close()
 		}
 
-		// 2. Stop consuming query results
-		if s.resultsConsumer != nil {
-			_ = s.resultsConsumer.StopConsuming()
-			_ = s.resultsConsumer.Close()
-		}
-
-		// 3. Close all active client sessions
+		// 2. Close all active client sessions (stops their per-client results consumers without deleting their queues)
 		if s.sessionManager != nil {
 			s.sessionManager.CloseAll()
 		}
 
-		// 4. Close articles producer
+		// 3. Close articles producer
 		if s.articlesProducer != nil {
 			_ = s.articlesProducer.Close()
 		}

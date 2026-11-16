@@ -5,7 +5,6 @@ import (
 	"log/slog"
 	"path/filepath"
 	"slices"
-	"strings"
 	"tp-wikimedia/common/messageprotocol/external"
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
@@ -197,20 +196,10 @@ func (join *Join) sendTop20(clientId string, p *partial) error {
 		return err
 	}
 
-	key := gatewayKey(clientId)
-	if err := join.resultsExchange.SendWithKey(*msg, key); err != nil {
+	if err := join.resultsExchange.SendWithKey(*msg, clientId); err != nil {
 		return err
 	}
-	return join.resultsExchange.SendWithKey(*endMsg, key)
-}
-
-// gatewayKey routes the result to the gateway that owns the client: the
-// prefix of the client ID up to the first ":"
-func gatewayKey(clientId string) string {
-	if before, _, ok := strings.Cut(clientId, ":"); ok {
-		return before
-	}
-	return clientId
+	return join.resultsExchange.SendWithKey(*endMsg, clientId)
 }
 
 func isSmaller(a model.Q4Result, bWord string, bCount uint32) bool {
