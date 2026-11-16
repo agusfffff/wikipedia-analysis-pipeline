@@ -49,14 +49,21 @@ func (h *IngestionHandler) HandleClientIngestion(session *ClientSession, already
 	}
 
 	for {
+		if session.IsDraining() {
+			if h.sessionManager != nil {
+				h.sessionManager.SyncSession(session)
+			}
+			return io.EOF
+		}
+
 		msgType, err := external.ReadMsgType(reader)
 		if err != nil {
-			if errors.Is(err, io.EOF) {
-				log.Printf("[Gateway] Client %s closed connection before EndOfRecords (sentBatches=%d)", session.ID, session.SentBatches())
+			if errors.Is(err, io.EOF) || session.IsDraining() {
+				log.Printf("[Gateway] Client %s closed/drained before EndOfRecords (sentBatches=%d)", session.ID, session.SentBatches())
 				if h.sessionManager != nil {
 					h.sessionManager.SyncSession(session)
 				}
-				return err
+				return io.EOF
 			}
 			if h.sessionManager != nil {
 				h.sessionManager.SyncSession(session)
@@ -64,13 +71,23 @@ func (h *IngestionHandler) HandleClientIngestion(session *ClientSession, already
 			return fmt.Errorf("error reading message type from client %s: %w", session.ID, err)
 		}
 
+		if !session.BeginBatch() {
+			if h.sessionManager != nil {
+				h.sessionManager.SyncSession(session)
+			}
+			return io.EOF
+		}
+
 		switch msgType {
 		case external.MsgArticleBatch:
 			rawArticles, err := external.ReadArticleBatch(reader)
 			if err != nil {
+				session.EndBatch()
 				return fmt.Errorf("error reading article batch from client %s: %w", session.ID, err)
 			}
-			if err := h.ProcessBatch(session, rawArticles); err != nil {
+			err = h.ProcessBatch(session, rawArticles)
+			session.EndBatch()
+			if err != nil {
 				return err
 			}
 
@@ -83,10 +100,12 @@ func (h *IngestionHandler) HandleClientIngestion(session *ClientSession, already
 				eofSource := "gateway:" + session.ID
 				eofMsg, err := inner.SerializeArticlesEOF(session.ID, eofSource, totalSent)
 				if err != nil {
+					session.EndBatch()
 					return fmt.Errorf("error serializing EOF message for client %s: %w", session.ID, err)
 				}
 
 				if err := h.publisher.Send(*eofMsg); err != nil {
+					session.EndBatch()
 					return fmt.Errorf("error publishing EOF batch for client %s: %w", session.ID, err)
 				}
 				session.MarkIngestionDone()
@@ -96,13 +115,16 @@ func (h *IngestionHandler) HandleClientIngestion(session *ClientSession, already
 			}
 
 			// Send ACK for EndOfRecords to confirm pipeline handoff
-			if err := session.WriteSafe(external.WriteAck); err != nil {
+			err := session.WriteSafe(external.WriteAck)
+			session.EndBatch()
+			if err != nil {
 				return fmt.Errorf("error sending ACK for EndOfRecords to client %s: %w", session.ID, err)
 			}
 
 			return nil
 
 		default:
+			session.EndBatch()
 			return fmt.Errorf("unexpected message type %v during ingestion for client %s", msgType, session.ID)
 		}
 	}

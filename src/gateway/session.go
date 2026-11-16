@@ -7,6 +7,7 @@ import (
 	"net"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"tp-wikimedia/common/binio"
 	"tp-wikimedia/common/middleware"
@@ -98,6 +99,8 @@ type ClientSession struct {
 	completedQueries map[model.QueryID]bool
 	endedReplicas    map[model.QueryID]map[int]bool
 	done             chan struct{}
+	draining         bool
+	inBatch          bool
 	closed           bool
 }
 
@@ -160,6 +163,60 @@ func (s *ClientSession) IsIngestionDone() bool {
 	s.queriesMu.Lock()
 	defer s.queriesMu.Unlock()
 	return s.ingestionDone
+}
+
+// BeginBatch marks that an ingestion message is actively being read/processed so
+// a graceful shutdown waits for its ACK before interrupting the connection.
+func (s *ClientSession) BeginBatch() bool {
+	s.queriesMu.Lock()
+	defer s.queriesMu.Unlock()
+	if s.draining || s.closed {
+		return false
+	}
+	s.inBatch = true
+	return true
+}
+
+// EndBatch marks the completion of the current ingestion message and, if a graceful
+// drain was requested while the batch was in flight, unblocks the next read.
+func (s *ClientSession) EndBatch() {
+	s.queriesMu.Lock()
+	s.inBatch = false
+	draining := s.draining
+	conn := s.Conn
+	s.queriesMu.Unlock()
+
+	if draining && conn != nil {
+		_ = conn.SetReadDeadline(time.Now())
+	}
+}
+
+// IsDraining reports whether graceful shutdown has been initiated for this session.
+func (s *ClientSession) IsDraining() bool {
+	s.queriesMu.Lock()
+	defer s.queriesMu.Unlock()
+	return s.draining
+}
+
+// StartDrain initiates a clean exit at the next batch boundary: if no batch is
+// currently in flight, it immediately unblocks any pending socket read and stops
+// the results consumer without deleting the client's results queue.
+func (s *ClientSession) StartDrain() {
+	s.queriesMu.Lock()
+	s.draining = true
+	inBatch := s.inBatch
+	conn := s.Conn
+	s.queriesMu.Unlock()
+
+	if !inBatch && conn != nil {
+		_ = conn.SetReadDeadline(time.Now())
+	}
+	s.writeMu.Lock()
+	c := s.resultsConsumer
+	s.writeMu.Unlock()
+	if c != nil {
+		_ = c.StopConsuming()
+	}
 }
 
 // CheckReplicaEnd evaluates the effect of replicaID ending for qid without mutating
@@ -514,6 +571,20 @@ func (m *SessionManager) Count() int {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return len(m.sessions)
+}
+
+// DrainAll signals all active sessions to finish their current in-flight batch and stop.
+func (m *SessionManager) DrainAll() {
+	m.mu.RLock()
+	sessions := make([]*ClientSession, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		sessions = append(sessions, s)
+	}
+	m.mu.RUnlock()
+
+	for _, s := range sessions {
+		s.StartDrain()
+	}
 }
 
 // CloseAll closes and cleans up all active client sessions.

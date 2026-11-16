@@ -326,19 +326,35 @@ func (s *Server) Shutdown() {
 			_ = s.listener.Close()
 		}
 
-		// 2. Flush and close all active client sessions (stops their per-client results consumers without deleting their queues)
+		// 2. Stop control consumer loop and signal active sessions to finish their in-flight batch
+		if s.controlMiddleware != nil {
+			_ = s.controlMiddleware.StopConsuming()
+		}
+		if s.sessionManager != nil {
+			s.sessionManager.DrainAll()
+		}
+
+		// 3. Wait briefly for active client handlers to complete their current batch ACK
+		waitDone := make(chan struct{})
+		go func() {
+			s.wg.Wait()
+			close(waitDone)
+		}()
+		select {
+		case <-waitDone:
+		case <-time.After(3 * time.Second):
+		}
+
+		// 4. Flush final session states to disk & peer gateways, then close remaining sockets
 		if s.sessionManager != nil {
 			s.sessionManager.Flush()
 			s.sessionManager.CloseAll()
 		}
 
-		// 3. Stop control consumer
+		// 5. Close RabbitMQ middlewares
 		if s.controlMiddleware != nil {
-			_ = s.controlMiddleware.StopConsuming()
 			_ = s.controlMiddleware.Close()
 		}
-
-		// 4. Close articles producer
 		if s.articlesProducer != nil {
 			_ = s.articlesProducer.Close()
 		}
