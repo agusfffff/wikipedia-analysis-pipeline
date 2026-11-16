@@ -51,7 +51,7 @@ DEFAULTS = {
     "CHAOS_COOLDOWN": "30s",
     "CHAOS_SIGNAL": "SIGTERM",
     "CHAOS_TARGETS": "",
-    "CHAOS_EXCLUDE": "rabbitmq,router,client,chaos_monkey",
+    "CHAOS_EXCLUDE": "rabbitmq,client,chaos_monkey",
 }
 
 OPTIONAL_QUANTITIES = {"CHAOS_MONKEY_QUANTITY"}
