@@ -19,6 +19,7 @@ import (
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/model"
 	"tp-wikimedia/common/ready"
+	"tp-wikimedia/common/state"
 )
 
 // Config holds the configuration parameters for the Gateway service.
@@ -29,6 +30,7 @@ type Config struct {
 	RabbitPort      int
 	ArticlesQueue   string
 	ResultsExchange string
+	ControlExchange string
 }
 
 func getEnvOrDefault(key, fallback string) string {
@@ -51,6 +53,7 @@ func loadConfig() Config {
 		RabbitPort:      rabbitPort,
 		ArticlesQueue:   getEnvOrDefault("ARTICLES_QUEUE", "articles"),
 		ResultsExchange: getEnvOrDefault("RESULTS_EXCHANGE", "results"),
+		ControlExchange: getEnvOrDefault("CONTROL_EXCHANGE", "gateway_control"),
 	}
 }
 
@@ -63,6 +66,7 @@ type Server struct {
 	config                 Config
 	sessionManager         *SessionManager
 	articlesProducer       middleware.Middleware
+	controlMiddleware      middleware.Middleware
 	resultsConsumerFactory ResultsConsumerFactory
 	ingestionHandler       *IngestionHandler
 	resultHandler          *ResultHandler
@@ -86,12 +90,25 @@ func NewServer(cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("failed to create articles queue middleware: %w", err)
 	}
 
-	// 2. Per-client Results Exchange Consumer Factory (Direct Exchange bound to clientID)
+	// 2. Gateway Control Fanout Exchange (replicates session progress across gateways)
+	controlQueue := cfg.ControlExchange + "_" + cfg.GatewayID
+	controlMiddleware, err := middleware.CreateFanoutExchangeMiddleware(cfg.ControlExchange, controlQueue, connSettings)
+	if err != nil {
+		_ = articlesProducer.Close()
+		return nil, fmt.Errorf("failed to create gateway control middleware: %w", err)
+	}
+
+	// 3. Per-client Results Exchange Consumer Factory (Direct Exchange bound to clientID)
 	factory := func(clientID string) (middleware.Middleware, error) {
 		return middleware.CreateExchangeMiddleware(cfg.ResultsExchange, []string{clientID}, connSettings)
 	}
 
-	return NewServerWithFactory(cfg, articlesProducer, factory), nil
+	srv := NewServerWithFactory(cfg, articlesProducer, factory)
+	srv.controlMiddleware = controlMiddleware
+	if err := srv.sessionManager.EnablePersistence(state.ResolveDir(cfg.GatewayID, 0), controlMiddleware); err != nil {
+		log.Printf("[Gateway %s] Warning: failed to initialize session persistence: %v", cfg.GatewayID, err)
+	}
+	return srv, nil
 }
 
 // NewServerWithMiddleware constructs a Server using existing middleware instances (useful for testing and injection).
@@ -104,7 +121,7 @@ func NewServerWithMiddleware(cfg Config, articlesProducer middleware.Middleware,
 // NewServerWithFactory constructs a Server using an articles producer and a per-client results consumer factory.
 func NewServerWithFactory(cfg Config, articlesProducer middleware.Middleware, resultsConsumerFactory ResultsConsumerFactory) *Server {
 	sessionManager := NewSessionManager()
-	ingestionHandler := NewIngestionHandler(articlesProducer, cfg.GatewayID)
+	ingestionHandler := NewIngestionHandler(articlesProducer, cfg.GatewayID, sessionManager)
 	resultHandler := NewResultHandler(sessionManager)
 
 	return &Server{
@@ -117,7 +134,7 @@ func NewServerWithFactory(cfg Config, articlesProducer middleware.Middleware, re
 	}
 }
 
-// Start begins listening for TCP client connections.
+// Start begins listening for TCP client connections and consuming cross-gateway control syncs.
 func (s *Server) Start() error {
 	addr := ":" + s.config.Port
 	listener, err := net.Listen("tcp", addr)
@@ -126,6 +143,26 @@ func (s *Server) Start() error {
 	}
 	s.listener = listener
 	log.Printf("[Gateway %s] Listening on TCP %s", s.config.GatewayID, addr)
+
+	if s.controlMiddleware != nil {
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			err := s.controlMiddleware.StartConsuming(func(msg middleware.Message, ack, nack func()) {
+				snap, err := DeserializeSessionSync(msg)
+				if err != nil {
+					log.Printf("[Gateway %s] Invalid session sync message: %v", s.config.GatewayID, err)
+					ack()
+					return
+				}
+				s.sessionManager.ApplyRemoteSync(snap)
+				ack()
+			})
+			if err != nil {
+				log.Printf("[Gateway %s] Control consumer stopped: %v", s.config.GatewayID, err)
+			}
+		}()
+	}
 
 	// Accept loop for incoming client connections
 	for {
@@ -233,26 +270,25 @@ func (s *Server) handleClient(conn net.Conn) {
 
 	log.Printf("[Gateway %s] Client session registered: %s (remote: %s)", s.config.GatewayID, clientID, conn.RemoteAddr())
 
-	// If there was an already-read first batch, process it now
-	if firstBatchIsPending {
-		if err := s.ingestionHandler.ProcessBatch(session, pendingRawBatch); err != nil {
-			log.Printf("[Gateway %s] Error processing initial batch for %s: %v", s.config.GatewayID, clientID, err)
+	// If the client had not already finished ingestion before reconnecting, stream remaining batches
+	if !session.IsIngestionDone() {
+		// If there was an already-read first batch, process it now
+		if firstBatchIsPending {
+			if err := s.ingestionHandler.ProcessBatch(session, pendingRawBatch); err != nil {
+				log.Printf("[Gateway %s] Error processing initial batch for %s: %v", s.config.GatewayID, clientID, err)
+				s.sessionManager.Remove(clientID)
+				return
+			}
+		}
+
+		// Stream rest of ingestion batches until MsgEndOfRecords
+		if err := s.ingestionHandler.HandleClientIngestion(session, int(session.SentBatches())); err != nil {
+			if !errors.Is(err, io.EOF) {
+				log.Printf("[Gateway %s] Ingestion error for client %s: %v", s.config.GatewayID, clientID, err)
+			}
 			s.sessionManager.Remove(clientID)
 			return
 		}
-	}
-
-	// Stream rest of ingestion batches until MsgEndOfRecords
-	alreadySent := 0
-	if firstBatchIsPending {
-		alreadySent = 1
-	}
-	if err := s.ingestionHandler.HandleClientIngestion(session, alreadySent); err != nil {
-		if !errors.Is(err, io.EOF) {
-			log.Printf("[Gateway %s] Ingestion error for client %s: %v", s.config.GatewayID, clientID, err)
-		}
-		s.sessionManager.Remove(clientID)
-		return
 	}
 
 	log.Printf("[Gateway %s] Ingestion completed for client %s. Awaiting query results...", s.config.GatewayID, clientID)
@@ -293,12 +329,19 @@ func (s *Server) Shutdown() {
 			_ = s.listener.Close()
 		}
 
-		// 2. Close all active client sessions (stops their per-client results consumers without deleting their queues)
+		// 2. Flush and close all active client sessions (stops their per-client results consumers without deleting their queues)
 		if s.sessionManager != nil {
+			s.sessionManager.Flush()
 			s.sessionManager.CloseAll()
 		}
 
-		// 3. Close articles producer
+		// 3. Stop control consumer
+		if s.controlMiddleware != nil {
+			_ = s.controlMiddleware.StopConsuming()
+			_ = s.controlMiddleware.Close()
+		}
+
+		// 4. Close articles producer
 		if s.articlesProducer != nil {
 			_ = s.articlesProducer.Close()
 		}

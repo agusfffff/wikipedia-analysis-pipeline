@@ -75,3 +75,59 @@ func TestSessionClosePreservesQueueWhileDeleteRemovesIt(t *testing.T) {
 		t.Fatal("DeleteResultsQueue() did not delete the per-client results queue")
 	}
 }
+
+func TestSessionManagerPersistenceAndCrossGatewaySync(t *testing.T) {
+	dir1 := t.TempDir()
+	dir2 := t.TempDir()
+	controlBus := middlewaretest.New()
+
+	// Gateway 1 records 15 batches and replica 1 of 2 for Query1, then syncs
+	sm1 := NewSessionManager()
+	if err := sm1.EnablePersistence(dir1, controlBus); err != nil {
+		t.Fatalf("EnablePersistence(sm1) failed: %v", err)
+	}
+	s1 := sm1.Register("gw1:c1", nil)
+	for range 15 {
+		s1.RecordBatchSent()
+	}
+	s1.MarkReplicaEnded(model.Query1, 1, 2)
+	sm1.SyncSession(s1)
+
+	// Verify Gateway 1 can recover from its own disk after restart
+	sm1Recovered := NewSessionManager()
+	if err := sm1Recovered.EnablePersistence(dir1, nil); err != nil {
+		t.Fatalf("EnablePersistence(sm1Recovered) failed: %v", err)
+	}
+	s1Rec := sm1Recovered.Register("gw1:c1", nil)
+	if s1Rec.SentBatches() != 15 {
+		t.Fatalf("recovered SentBatches = %d, want 15", s1Rec.SentBatches())
+	}
+
+	// Verify Gateway 2 receives the broadcast over gateway_control and seamlessly
+	// continues counting from replica 2 of 2 when the client fails over to Gateway 2
+	sent := controlBus.GetSent()
+	if len(sent) != 1 {
+		t.Fatalf("expected 1 control broadcast, got %d", len(sent))
+	}
+	snap, err := DeserializeSessionSync(sent[0].Msg)
+	if err != nil {
+		t.Fatalf("DeserializeSessionSync failed: %v", err)
+	}
+
+	sm2 := NewSessionManager()
+	if err := sm2.EnablePersistence(dir2, nil); err != nil {
+		t.Fatalf("EnablePersistence(sm2) failed: %v", err)
+	}
+	sm2.ApplyRemoteSync(snap)
+
+	// Client connects to Gateway 2 with same clientID "gw1:c1"
+	s2 := sm2.Register("gw1:c1", nil)
+	if s2.SentBatches() != 15 {
+		t.Fatalf("failover session SentBatches = %d, want 15", s2.SentBatches())
+	}
+	// Now replica 2 of 2 for Query1 arrives at Gateway 2 -> Query1 must complete!
+	queryDone, _ := s2.MarkReplicaEnded(model.Query1, 2, 2)
+	if !queryDone {
+		t.Fatal("expected Query1 to complete on Gateway 2 after receiving replica 2 of 2")
+	}
+}

@@ -60,27 +60,37 @@ func (h *ResultHandler) ProcessResultMessage(msg middleware.Message) error {
 }
 
 func (h *ResultHandler) handleQueryEnd(session *ClientSession, queryID model.QueryID, replicaID, total int) error {
-	queryDone, allDone := session.MarkReplicaEnded(queryID, replicaID, total)
-	if !queryDone {
+	alreadyCompleted, queryDone, allDone := session.CheckReplicaEnd(queryID, replicaID, total)
+	if alreadyCompleted {
 		return nil
 	}
 
-	// Notify client of this query's completion
-	err := session.WriteSafe(func(w io.Writer) error {
-		return external.WriteEndOfQuery(w, uint32(queryID))
-	})
-	if err != nil {
-		h.sessionManager.Remove(session.ID)
-		return err
-	}
-
-	// If all 5 queries are done, notify client and clean up session and its results queue
-	if allDone {
-		log.Printf("[Gateway] All 5 queries completed for client %s. Sending EndOfClient...", session.ID)
-		if err := session.WriteSafe(external.WriteEndOfClient); err != nil {
+	if queryDone {
+		// Deliver EndOfQuery (and EndOfClient if all 5 completed) to the client socket
+		// BEFORE committing state and acking the RabbitMQ message, so a broken socket
+		// requeues the triggering QueryEnd for the reconnected gateway.
+		err := session.WriteSafe(func(w io.Writer) error {
+			if err := external.WriteEndOfQuery(w, uint32(queryID)); err != nil {
+				return err
+			}
+			if allDone {
+				log.Printf("[Gateway] All 5 queries completed for client %s. Sending EndOfClient...", session.ID)
+				return external.WriteEndOfClient(w)
+			}
+			return nil
+		})
+		if err != nil {
 			h.sessionManager.Remove(session.ID)
 			return err
 		}
+	}
+
+	session.MarkReplicaEnded(queryID, replicaID, total)
+	if h.sessionManager != nil {
+		h.sessionManager.SyncSession(session)
+	}
+
+	if allDone {
 		go func(s *ClientSession) {
 			s.DeleteResultsQueue()
 			h.sessionManager.Remove(s.ID)
