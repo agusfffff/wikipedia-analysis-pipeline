@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"sync"
 
-	"tp-wikimedia/common/client_record"
+	"tp-wikimedia/common/appendlog"
 	"tp-wikimedia/common/messageprotocol/external"
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
@@ -84,7 +84,7 @@ type WordsShared struct {
 	splitWordsAmount int
 	inputExchange    middleware.Middleware
 	resultsExchange  middleware.Middleware
-	results          *client_record.ClientRecord
+	results          *appendlog.Log
 	partialsStore    *state.ClientStore[partial]
 	mu               sync.Mutex
 	clientPartials   map[string]*partial
@@ -134,7 +134,7 @@ func NewWordsShared(
 		splitWordsAmount: splitWordsAmount,
 		inputExchange:    inputExchange,
 		resultsExchange:  resultsExchange,
-		results:          client_record.New(dir),
+		results:          appendlog.New(dir),
 		partialsStore:    partialsStore,
 		clientPartials:   clientPartials,
 		finishedClients:  finishedClients,

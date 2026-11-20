@@ -1,4 +1,4 @@
-package client_record
+package appendlog
 
 import (
 	"encoding/binary"
@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-func collectRecords(t *testing.T, cr *ClientRecord, clientID string) [][]byte {
+func collectRecords(t *testing.T, cr *Log, clientID string) [][]byte {
 	t.Helper()
 	var got [][]byte
 	err := cr.ForEach(clientID, func(record []byte) error {

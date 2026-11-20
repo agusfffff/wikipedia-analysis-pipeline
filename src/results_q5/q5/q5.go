@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"sync"
 
-	"tp-wikimedia/common/client_record"
+	"tp-wikimedia/common/appendlog"
 	"tp-wikimedia/common/messageprotocol/external"
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
@@ -30,7 +30,7 @@ type ResultsQ5 struct {
 	id      int
 	total   int // replicas of this stage, announced in each query end
 	mu      sync.Mutex
-	results *client_record.ClientRecord
+	results *appendlog.Log
 }
 
 func New(input, output, control middleware.Middleware, replicaID, filtersQuantity, resultsQuantity int) *ResultsQ5 {
@@ -47,7 +47,7 @@ func New(input, output, control middleware.Middleware, replicaID, filtersQuantit
 		tracker: tracker,
 		id:      replicaID,
 		total:   resultsQuantity,
-		results: client_record.New(dir),
+		results: appendlog.New(dir),
 	}
 }
 

@@ -1,4 +1,4 @@
-package client_record
+package appendlog
 
 import (
 	"bufio"
@@ -12,7 +12,7 @@ import (
 	"sync"
 )
 
-// ClientRecord keeps each client's binary records in a deterministic file on disk
+// log keeps each client's binary records in a file on disk
 // so records survive process restarts and trailing partial writes from abrupt crashes
 // are safely repaired before new records are appended or read.
 
@@ -21,20 +21,20 @@ type file struct {
 	w *bufio.Writer
 }
 
-type ClientRecord struct {
+type Log struct {
 	mu    sync.Mutex
 	dir   string
 	files map[string]*file
 }
 
-func New(dir string) *ClientRecord {
-	return &ClientRecord{
+func New(dir string) *Log {
+	return &Log{
 		dir:   dir,
 		files: make(map[string]*file),
 	}
 }
 
-func (s *ClientRecord) filePath(clientID string) string {
+func (s *Log) filePath(clientID string) string {
 	encoded := hex.EncodeToString([]byte(clientID))
 	return filepath.Join(s.dir, "client_record_"+encoded+".bin")
 }
@@ -85,7 +85,7 @@ func repairFile(f *os.File) error {
 	return err
 }
 
-func (s *ClientRecord) openForAppendLocked(clientID string) (*file, error) {
+func (s *Log) openForAppendLocked(clientID string) (*file, error) {
 	if sf, ok := s.files[clientID]; ok {
 		return sf, nil
 	}
@@ -107,7 +107,7 @@ func (s *ClientRecord) openForAppendLocked(clientID string) (*file, error) {
 }
 
 // Append adds a record at the end of clientID's file and flushes it to the OS.
-func (s *ClientRecord) Append(clientID string, record []byte) error {
+func (s *Log) Append(clientID string, record []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -127,7 +127,7 @@ func (s *ClientRecord) Append(clientID string, record []byte) error {
 // ForEach calls fn with every complete record of clientID, reopening the deterministic
 // file from disk if needed (e.g., after a process restart). If the last record was
 // truncated due to an abrupt crash, it is ignored.
-func (s *ClientRecord) ForEach(clientID string, fn func(record []byte) error) error {
+func (s *Log) ForEach(clientID string, fn func(record []byte) error) error {
 	s.mu.Lock()
 	if sf, ok := s.files[clientID]; ok {
 		if err := sf.w.Flush(); err != nil {
@@ -170,7 +170,7 @@ func (s *ClientRecord) ForEach(clientID string, fn func(record []byte) error) er
 }
 
 // Drop closes and deletes clientID's record file from disk.
-func (s *ClientRecord) Drop(clientID string) error {
+func (s *Log) Drop(clientID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
