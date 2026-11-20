@@ -75,6 +75,7 @@ type Server struct {
 	shutdownOnce           sync.Once
 	isShuttingDown         bool
 	mu                     sync.Mutex
+	probeMu                sync.Mutex
 }
 
 // NewServer creates a new Gateway Server connected to RabbitMQ.
@@ -206,6 +207,7 @@ func (s *Server) handleClient(conn net.Conn) {
 	var clientID string
 	var firstBatchIsPending bool
 	var pendingRawBatch []model.RawArticle
+	var pendingBatchDiskBytes uint64
 
 	switch msgType {
 	case external.MsgClientHandshake:
@@ -223,7 +225,7 @@ func (s *Server) handleClient(conn net.Conn) {
 
 	case external.MsgArticleBatch:
 		// Client directly streamed first batch without handshake; generate client ID
-		rawBatch, err := external.ReadArticleBatch(br)
+		rawBatch, diskBytes, err := external.ReadArticleBatchWithProgress(br)
 		if err != nil {
 			log.Printf("[Gateway %s] Error reading first batch from %s: %v", s.config.GatewayID, conn.RemoteAddr(), err)
 			_ = conn.Close()
@@ -232,7 +234,12 @@ func (s *Server) handleClient(conn net.Conn) {
 		clientID = fmt.Sprintf("%s:client-%d", s.config.GatewayID, time.Now().UnixNano())
 		firstBatchIsPending = true
 		pendingRawBatch = rawBatch
+		pendingBatchDiskBytes = diskBytes
 		_ = conn.SetDeadline(time.Time{})
+
+	case external.MsgRouterStatusProbe:
+		s.handleRouterProbe(conn, br)
+		return
 
 	default:
 		log.Printf("[Gateway %s] Unexpected initial message type %v from %s", s.config.GatewayID, msgType, conn.RemoteAddr())
@@ -272,7 +279,7 @@ func (s *Server) handleClient(conn net.Conn) {
 
 	// If there was an already-read first batch, process it now
 	if firstBatchIsPending {
-		if err := s.ingestionHandler.ProcessBatch(session, pendingRawBatch); err != nil {
+		if err := s.ingestionHandler.ProcessBatch(session, pendingRawBatch, pendingBatchDiskBytes); err != nil {
 			log.Printf("[Gateway %s] Error processing initial batch for %s: %v", s.config.GatewayID, clientID, err)
 			s.sessionManager.Remove(clientID)
 			return
@@ -310,6 +317,37 @@ func (s *Server) handleClient(conn net.Conn) {
 	}
 
 	log.Printf("[Gateway %s] Session completed for client %s", s.config.GatewayID, clientID)
+}
+
+// handleRouterProbe serves a transactional load balancing query from a Router:
+// it serializes concurrent router probes via probeMu, reports this Gateway's current
+// remaining bytes and active clients, and awaits the Router's commit/release decision
+// (bounded by a 500ms socket deadline so a crashed Router never blocks the Gateway).
+func (s *Server) handleRouterProbe(conn net.Conn, br *bufio.Reader) {
+	defer conn.Close()
+
+	s.probeMu.Lock()
+	defer s.probeMu.Unlock()
+
+	_ = conn.SetDeadline(time.Now().Add(500 * time.Millisecond))
+
+	remainingBytes, activeClients := s.sessionManager.RemainingLoad()
+	if err := external.WriteRouterStatusResponse(conn, remainingBytes, activeClients); err != nil {
+		return
+	}
+
+	msgType, err := external.ReadMsgType(br)
+	if err != nil || msgType != external.MsgRouterProbeDecision {
+		return
+	}
+	commit, clientID, estimatedBytes, err := external.ReadRouterProbeDecision(br)
+	if err != nil {
+		return
+	}
+	if commit {
+		s.sessionManager.ReserveClient(clientID, estimatedBytes)
+		_ = external.WriteAck(conn)
+	}
 }
 
 // Shutdown initiates graceful termination of the Gateway server and its connections.

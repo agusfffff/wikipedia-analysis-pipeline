@@ -1,6 +1,7 @@
 package main
 
 import (
+	"sync"
 	"testing"
 )
 
@@ -119,5 +120,85 @@ func TestLoadBalancer_PersistenceRecoversCounter(t *testing.T) {
 	gwNext, _, err := lb2.AssignGateway("c2")
 	if err != nil || gwNext.ID != "gw2" {
 		t.Fatalf("Expected recovered router to pick gw2 next, got %s (%v)", gwNext.ID, err)
+	}
+}
+
+func TestLoadBalancer_TransactionalLeastWorkRemainingAcrossConcurrentRouters(t *testing.T) {
+	gateways := []GatewayEndpoint{
+		{ID: "gw1", Host: "10.0.0.1", Port: 8001},
+		{ID: "gw2", Host: "10.0.0.2", Port: 8002},
+	}
+
+	// Simulate two Gateways with per-gateway transactional probe locks and reserved bytes
+	type simGateway struct {
+		mu             sync.Mutex
+		remainingBytes uint64
+		activeClients  uint32
+	}
+	simGWs := map[string]*simGateway{
+		"gw1": {},
+		"gw2": {},
+	}
+
+	probeFn := func(ep GatewayEndpoint) (*ProbeSession, error) {
+		g := simGWs[ep.ID]
+		// Acquire gateway's transactional probe lock!
+		g.mu.Lock()
+		var once sync.Once
+		return &ProbeSession{
+			Endpoint:       ep,
+			RemainingBytes: g.remainingBytes,
+			ActiveClients:  g.activeClients,
+			Commit: func(_ string, estimatedBytes uint64) error {
+				once.Do(func() {
+					g.remainingBytes += estimatedBytes
+					g.activeClients++
+					g.mu.Unlock()
+				})
+				return nil
+			},
+			Release: func() {
+				once.Do(func() {
+					g.mu.Unlock()
+				})
+			},
+		}, nil
+	}
+
+	// Two independent Router instances (replica 1 and replica 2)
+	router1, _ := NewLoadBalancer(gateways)
+	router1.SetReplicaID(1)
+	router1.SetLoadProbe(probeFn)
+
+	router2, _ := NewLoadBalancer(gateways)
+	router2.SetReplicaID(2)
+	router2.SetLoadProbe(probeFn)
+
+	// Client A (heavy: 500 MB) and Client B (light: 50 MB) arrive simultaneously at Router 1 & Router 2
+	var wg sync.WaitGroup
+	var gwA, gwB GatewayEndpoint
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		gwA, _, _ = router1.AssignGatewayWithLoad("clientA", 500*1024*1024)
+	}()
+	go func() {
+		defer wg.Done()
+		gwB, _, _ = router2.AssignGatewayWithLoad("clientB", 50*1024*1024)
+	}()
+	wg.Wait()
+
+	if gwA.ID == gwB.ID {
+		t.Fatalf("expected concurrent routers to assign different gateways, both picked %s", gwA.ID)
+	}
+
+	// Now Client C (100 MB) arrives: one gateway has 500 MB remaining and the other has 50 MB remaining.
+	// Both Router 1 and Router 2 must pick the gateway with only 50 MB remaining!
+	gwC, _, err := router1.AssignGatewayWithLoad("clientC", 100*1024*1024)
+	if err != nil {
+		t.Fatalf("AssignGatewayWithLoad(clientC) failed: %v", err)
+	}
+	if gwC.ID != gwB.ID {
+		t.Fatalf("expected clientC to be assigned to lighter gateway %s (50 MB), got %s (500 MB)", gwB.ID, gwC.ID)
 	}
 }

@@ -24,8 +24,13 @@ type DatasetReader interface {
 
 // ParquetReader reads raw articles from a Parquet source using parquet-go.
 type ParquetReader struct {
-	file   *os.File
-	reader *parquet.GenericReader[model.RawArticle]
+	file           *os.File
+	reader         *parquet.GenericReader[model.RawArticle]
+	size           uint64
+	totalRows      uint64
+	rowsRead       uint64
+	bytesAccounted uint64
+	lastBatchBytes uint64
 }
 
 // NewParquetReader creates a ParquetReader from an io.ReaderAt and size.
@@ -35,7 +40,14 @@ func NewParquetReader(r io.ReaderAt, size int64) (*ParquetReader, error) {
 		return nil, fmt.Errorf("failed to open parquet file view: %w", err)
 	}
 	gr := parquet.NewGenericReader[model.RawArticle](pfile)
-	return &ParquetReader{reader: gr}, nil
+	var sz, rows uint64
+	if size > 0 {
+		sz = uint64(size)
+	}
+	if nr := pfile.NumRows(); nr > 0 {
+		rows = uint64(nr)
+	}
+	return &ParquetReader{reader: gr, size: sz, totalRows: rows}, nil
 }
 
 // NewParquetFileReader creates a ParquetReader for a specific file on disk.
@@ -57,10 +69,29 @@ func NewParquetFileReader(filePath string) (*ParquetReader, error) {
 	}
 
 	gr := parquet.NewGenericReader[model.RawArticle](pfile)
+	var sz, rows uint64
+	if info.Size() > 0 {
+		sz = uint64(info.Size())
+	}
+	if nr := pfile.NumRows(); nr > 0 {
+		rows = uint64(nr)
+	}
 	return &ParquetReader{
-		file:   f,
-		reader: gr,
+		file:      f,
+		reader:    gr,
+		size:      sz,
+		totalRows: rows,
 	}, nil
+}
+
+// EstimatedBytes returns the file size in bytes of this Parquet dataset.
+func (r *ParquetReader) EstimatedBytes() uint64 {
+	return r.size
+}
+
+// LastBatchDiskBytes returns the disk bytes accounted for by the most recent ReadBatch call.
+func (r *ParquetReader) LastBatchDiskBytes() uint64 {
+	return r.lastBatchBytes
 }
 
 // ReadBatch reads up to batchSize raw articles from the Parquet source.
@@ -68,10 +99,27 @@ func (r *ParquetReader) ReadBatch(batchSize int) ([]model.RawArticle, error) {
 	batch := make([]model.RawArticle, batchSize)
 	n, err := r.reader.Read(batch)
 	if err != nil && !errors.Is(err, io.EOF) {
+		r.lastBatchBytes = 0
 		return nil, fmt.Errorf("error reading parquet batch: %w", err)
 	}
 	if n == 0 && errors.Is(err, io.EOF) {
+		r.lastBatchBytes = 0
 		return nil, io.EOF
+	}
+	r.rowsRead += uint64(n)
+	if r.size > 0 && r.totalRows > 0 {
+		var newAccounted uint64
+		if r.rowsRead >= r.totalRows || errors.Is(err, io.EOF) {
+			newAccounted = r.size
+		} else {
+			newAccounted = (r.size * r.rowsRead) / r.totalRows
+		}
+		if newAccounted >= r.bytesAccounted {
+			r.lastBatchBytes = newAccounted - r.bytesAccounted
+			r.bytesAccounted = newAccounted
+		} else {
+			r.lastBatchBytes = 0
+		}
 	}
 	return batch[:n], nil
 }
@@ -94,21 +142,42 @@ func (r *ParquetReader) Close() error {
 	return firstErr
 }
 
+type countingReader struct {
+	r         io.Reader
+	bytesRead uint64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if n > 0 {
+		c.bytesRead += uint64(n)
+	}
+	return n, err
+}
+
 // CSVReader reads raw articles from a CSV source.
 type CSVReader struct {
-	reader     *csv.Reader
-	closer     io.Closer
-	headerMap  map[string]int
-	headerRead bool
-	eofReached bool
+	reader         *csv.Reader
+	counter        *countingReader
+	closer         io.Closer
+	headerMap      map[string]int
+	headerRead     bool
+	eofReached     bool
+	size           uint64
+	lastBatchBytes uint64
 }
 
 // NewCSVReader creates a new CSVReader from an io.Reader.
 func NewCSVReader(r io.Reader) *CSVReader {
-	cr := csv.NewReader(r)
+	var sz uint64
+	if lr, ok := r.(interface{ Len() int }); ok && lr.Len() > 0 {
+		sz = uint64(lr.Len())
+	}
+	counter := &countingReader{r: r}
+	cr := csv.NewReader(counter)
 	cr.LazyQuotes = true
 	cr.FieldsPerRecord = -1
-	return &CSVReader{reader: cr}
+	return &CSVReader{reader: cr, counter: counter, size: sz}
 }
 
 // NewCSVFileReader creates a CSVReader for a specific file on disk.
@@ -119,20 +188,46 @@ func NewCSVFileReader(filePath string) (*CSVReader, error) {
 	}
 	r := NewCSVReader(f)
 	r.closer = f
+	if info, err := f.Stat(); err == nil && info.Size() > 0 {
+		r.size = uint64(info.Size())
+	}
 	return r, nil
+}
+
+// EstimatedBytes returns the size in bytes of this CSV dataset.
+func (r *CSVReader) EstimatedBytes() uint64 {
+	return r.size
+}
+
+// LastBatchDiskBytes returns the exact raw bytes read from the CSV stream in the last ReadBatch call.
+func (r *CSVReader) LastBatchDiskBytes() uint64 {
+	return r.lastBatchBytes
 }
 
 // lazyMultiReader chains several dataset files by path, opening each file
 // lazily on demand when reached, and closing it as soon as io.EOF is reached.
 // This prevents opening hundreds of files upfront at startup, drastically reducing memory usage.
 type lazyMultiReader struct {
-	paths   []string
-	open    func(string) (DatasetReader, error)
-	idx     int
-	current DatasetReader
+	paths            []string
+	fileSizes        []uint64
+	open             func(string) (DatasetReader, error)
+	idx              int
+	current          DatasetReader
+	currentAccounted uint64
+	lastBatchBytes   uint64
+	totalBytes       uint64
+}
+
+func (m *lazyMultiReader) EstimatedBytes() uint64 {
+	return m.totalBytes
+}
+
+func (m *lazyMultiReader) LastBatchDiskBytes() uint64 {
+	return m.lastBatchBytes
 }
 
 func (m *lazyMultiReader) ReadBatch(batchSize int) ([]model.RawArticle, error) {
+	m.lastBatchBytes = 0
 	for m.idx < len(m.paths) {
 		if m.current == nil {
 			r, err := m.open(m.paths[m.idx])
@@ -140,20 +235,36 @@ func (m *lazyMultiReader) ReadBatch(batchSize int) ([]model.RawArticle, error) {
 				return nil, fmt.Errorf("failed to open dataset file %s: %w", m.paths[m.idx], err)
 			}
 			m.current = r
+			m.currentAccounted = 0
 		}
 
 		batch, err := m.current.ReadBatch(batchSize)
+		var delta uint64
+		if pr, ok := m.current.(interface{ LastBatchDiskBytes() uint64 }); ok {
+			delta = pr.LastBatchDiskBytes()
+		}
+		m.currentAccounted += delta
+
 		if len(batch) > 0 {
 			if errors.Is(err, io.EOF) {
+				if m.idx < len(m.fileSizes) && m.fileSizes[m.idx] > m.currentAccounted {
+					delta += m.fileSizes[m.idx] - m.currentAccounted
+				}
 				_ = m.current.Close()
 				m.current = nil
+				m.currentAccounted = 0
 				m.idx++
 			}
+			m.lastBatchBytes = delta
 			return batch, nil
 		}
 		if errors.Is(err, io.EOF) {
+			if m.idx < len(m.fileSizes) && m.fileSizes[m.idx] > m.currentAccounted {
+				delta += m.fileSizes[m.idx] - m.currentAccounted
+			}
 			_ = m.current.Close()
 			m.current = nil
+			m.currentAccounted = 0
 			m.idx++
 			continue
 		}
@@ -212,18 +323,29 @@ func NewDatasetReader(path string) (DatasetReader, error) {
 // a deterministic sequence. Returns nil when no file matches.
 func openDirEntries(entries []os.DirEntry, dir, suffix string, open func(string) (DatasetReader, error)) DatasetReader {
 	var paths []string
+	var fileSizes []uint64
+	var totalBytes uint64
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), suffix) {
 			continue
 		}
-		paths = append(paths, filepath.Join(dir, entry.Name()))
+		fullPath := filepath.Join(dir, entry.Name())
+		paths = append(paths, fullPath)
+		var fSize uint64
+		if info, err := entry.Info(); err == nil && info.Size() > 0 {
+			fSize = uint64(info.Size())
+			totalBytes += fSize
+		}
+		fileSizes = append(fileSizes, fSize)
 	}
 	if len(paths) == 0 {
 		return nil
 	}
 	return &lazyMultiReader{
-		paths: paths,
-		open:  open,
+		paths:      paths,
+		fileSizes:  fileSizes,
+		open:       open,
+		totalBytes: totalBytes,
 	}
 }
 
@@ -237,9 +359,19 @@ func (r *CSVReader) Close() error {
 
 // ReadBatch reads up to batchSize raw articles. Returns io.EOF when no more articles remain.
 func (r *CSVReader) ReadBatch(batchSize int) ([]model.RawArticle, error) {
+	r.lastBatchBytes = 0
 	if r.eofReached {
 		return nil, io.EOF
 	}
+	var before uint64
+	if r.counter != nil {
+		before = r.counter.bytesRead
+	}
+	defer func() {
+		if r.counter != nil && r.counter.bytesRead >= before {
+			r.lastBatchBytes = r.counter.bytesRead - before
+		}
+	}()
 
 	if !r.headerRead {
 		header, err := r.reader.Read()

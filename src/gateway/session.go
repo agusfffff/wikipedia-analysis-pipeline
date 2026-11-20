@@ -21,6 +21,8 @@ import (
 type PersistedSession struct {
 	ClientID         string
 	SentBatches      uint32
+	EstimatedBytes   uint64
+	ProcessedBytes   uint64
 	IngestionDone    bool
 	Finished         bool
 	CompletedQueries map[model.QueryID]bool
@@ -30,6 +32,8 @@ type PersistedSession struct {
 func encodePersistedSession(w *state.Writer, p PersistedSession) {
 	w.WriteString(p.ClientID)
 	w.WriteUint32(p.SentBatches)
+	w.WriteUint64(p.EstimatedBytes)
+	w.WriteUint64(p.ProcessedBytes)
 	w.WriteBool(p.IngestionDone)
 	w.WriteBool(p.Finished)
 
@@ -50,6 +54,8 @@ func decodePersistedSession(r *state.Reader) PersistedSession {
 	p := PersistedSession{
 		ClientID:         r.ReadString(),
 		SentBatches:      r.ReadUint32(),
+		EstimatedBytes:   r.ReadUint64(),
+		ProcessedBytes:   r.ReadUint64(),
 		IngestionDone:    r.ReadBool(),
 		Finished:         r.ReadBool(),
 		CompletedQueries: make(map[model.QueryID]bool),
@@ -94,6 +100,8 @@ type ClientSession struct {
 	queriesMu        sync.Mutex
 	sentBatches      uint32
 	dirtyBatches     uint32
+	estimatedBytes   uint64
+	processedBytes   uint64
 	ingestionDone    bool
 	finished         bool
 	completedQueries map[model.QueryID]bool
@@ -136,18 +144,37 @@ func (s *ClientSession) SentBatches() uint32 {
 	return s.sentBatches
 }
 
-// RecordBatchSent increments the count of published article batches and reports
-// whether a periodic state sync should be flushed.
-func (s *ClientSession) RecordBatchSent() (total uint32, shouldSync bool) {
+// RecordBatchSent increments the count of published article batches, adds batchBytes
+// to processedBytes, and reports whether a periodic state sync should be flushed.
+func (s *ClientSession) RecordBatchSent(batchBytes ...uint64) (total uint32, shouldSync bool) {
 	s.queriesMu.Lock()
 	defer s.queriesMu.Unlock()
 	s.sentBatches++
+	if len(batchBytes) > 0 {
+		s.processedBytes += batchBytes[0]
+	}
 	s.dirtyBatches++
 	if s.dirtyBatches >= stagesync.DefaultFlushEvery {
 		s.dirtyBatches = 0
 		return s.sentBatches, true
 	}
 	return s.sentBatches, false
+}
+
+// RemainingBytes returns the estimated remaining ingestion volume in bytes for this session.
+func (s *ClientSession) RemainingBytes() uint64 {
+	s.queriesMu.Lock()
+	defer s.queriesMu.Unlock()
+	if s.ingestionDone || s.finished {
+		return 0
+	}
+	if s.estimatedBytes > s.processedBytes {
+		return s.estimatedBytes - s.processedBytes
+	}
+	if s.estimatedBytes > 0 {
+		return 1
+	}
+	return 0
 }
 
 // MarkIngestionDone marks that all article batches and the pipeline EOF were sent.
@@ -284,6 +311,8 @@ func (s *ClientSession) Snapshot() PersistedSession {
 	return PersistedSession{
 		ClientID:         s.ID,
 		SentBatches:      s.sentBatches,
+		EstimatedBytes:   s.estimatedBytes,
+		ProcessedBytes:   s.processedBytes,
 		IngestionDone:    s.ingestionDone,
 		Finished:         s.finished,
 		CompletedQueries: completed,
@@ -295,6 +324,12 @@ func (s *ClientSession) Snapshot() PersistedSession {
 func (s *ClientSession) applyPersistedLocked(snap PersistedSession) {
 	if snap.SentBatches > s.sentBatches {
 		s.sentBatches = snap.SentBatches
+	}
+	if snap.EstimatedBytes > s.estimatedBytes {
+		s.estimatedBytes = snap.EstimatedBytes
+	}
+	if snap.ProcessedBytes > s.processedBytes {
+		s.processedBytes = snap.ProcessedBytes
 	}
 	if snap.IngestionDone {
 		s.ingestionDone = true
@@ -378,21 +413,30 @@ func (s *ClientSession) Done() <-chan struct{} {
 	return s.done
 }
 
-// SessionManager manages active client sessions, local disk snapshots, and cross-gateway
-// state replication via the gateway control exchange.
+const reservationTTL = 30 * time.Second
+
+type clientReservation struct {
+	estimatedBytes uint64
+	expiresAt      time.Time
+}
+
+// SessionManager manages active client sessions, local disk snapshots, pending
+// router load reservations, and cross-gateway state replication via gateway_control.
 type SessionManager struct {
-	mu          sync.RWMutex
-	sessions    map[string]*ClientSession
-	history     map[string]PersistedSession
-	store       *state.ClientStore[PersistedSession]
-	controlSync middleware.Middleware
+	mu           sync.RWMutex
+	sessions     map[string]*ClientSession
+	reservations map[string]clientReservation
+	history      map[string]PersistedSession
+	store        *state.ClientStore[PersistedSession]
+	controlSync  middleware.Middleware
 }
 
 // NewSessionManager creates a new SessionManager instance.
 func NewSessionManager() *SessionManager {
 	return &SessionManager{
-		sessions: make(map[string]*ClientSession),
-		history:  make(map[string]PersistedSession),
+		sessions:     make(map[string]*ClientSession),
+		reservations: make(map[string]clientReservation),
+		history:      make(map[string]PersistedSession),
 	}
 }
 
@@ -416,8 +460,66 @@ func (m *SessionManager) EnablePersistence(dir string, controlSync middleware.Mi
 	return nil
 }
 
+// ReserveClient records a committed load reservation from a Router before the client
+// opens its TCP session to this Gateway, preventing concurrent Routers from seeing stale load.
+func (m *SessionManager) ReserveClient(clientID string, estimatedBytes uint64) {
+	if clientID == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.reservations[clientID] = clientReservation{
+		estimatedBytes: estimatedBytes,
+		expiresAt:      time.Now().Add(reservationTTL),
+	}
+	if active, ok := m.sessions[clientID]; ok {
+		active.queriesMu.Lock()
+		if estimatedBytes > active.estimatedBytes {
+			active.estimatedBytes = estimatedBytes
+		}
+		active.queriesMu.Unlock()
+	}
+	prior := m.history[clientID]
+	prior.ClientID = clientID
+	if estimatedBytes > prior.EstimatedBytes {
+		prior.EstimatedBytes = estimatedBytes
+	}
+	m.history[clientID] = prior
+}
+
+// RemainingLoad computes the total remaining bytes to ingest across all active sessions
+// and non-expired router reservations, plus the number of active/reserved clients.
+func (m *SessionManager) RemainingLoad() (remainingBytes uint64, activeClients uint32) {
+	now := time.Now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for cid, s := range m.sessions {
+		delete(m.reservations, cid)
+		rem := s.RemainingBytes()
+		remainingBytes += rem
+		activeClients++
+	}
+	for cid, res := range m.reservations {
+		if now.After(res.expiresAt) {
+			delete(m.reservations, cid)
+			continue
+		}
+		if prior, ok := m.history[cid]; ok && prior.ProcessedBytes > 0 {
+			if res.estimatedBytes > prior.ProcessedBytes {
+				remainingBytes += res.estimatedBytes - prior.ProcessedBytes
+			}
+		} else {
+			remainingBytes += res.estimatedBytes
+		}
+		activeClients++
+	}
+	return remainingBytes, activeClients
+}
+
 // Register adds a new client session to the manager, restoring any prior progress
-// recorded on disk or replicated from another gateway.
+// recorded on disk, reserved by a Router, or replicated from another gateway.
 func (m *SessionManager) Register(clientID string, conn net.Conn, r ...*bufio.Reader) *ClientSession {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -427,6 +529,10 @@ func (m *SessionManager) Register(clientID string, conn net.Conn, r ...*bufio.Re
 	}
 
 	session := NewClientSession(clientID, conn, r...)
+	if res, ok := m.reservations[clientID]; ok {
+		session.estimatedBytes = res.estimatedBytes
+		delete(m.reservations, clientID)
+	}
 	if prior, ok := m.history[clientID]; ok {
 		session.queriesMu.Lock()
 		session.applyPersistedLocked(prior)
@@ -501,6 +607,8 @@ func mergePersistedSessions(a, b PersistedSession) PersistedSession {
 	out := PersistedSession{
 		ClientID:         b.ClientID,
 		SentBatches:      a.SentBatches,
+		EstimatedBytes:   a.EstimatedBytes,
+		ProcessedBytes:   a.ProcessedBytes,
 		IngestionDone:    a.IngestionDone || b.IngestionDone,
 		Finished:         a.Finished || b.Finished,
 		CompletedQueries: make(map[model.QueryID]bool),
@@ -511,6 +619,12 @@ func mergePersistedSessions(a, b PersistedSession) PersistedSession {
 	}
 	if b.SentBatches > out.SentBatches {
 		out.SentBatches = b.SentBatches
+	}
+	if b.EstimatedBytes > out.EstimatedBytes {
+		out.EstimatedBytes = b.EstimatedBytes
+	}
+	if b.ProcessedBytes > out.ProcessedBytes {
+		out.ProcessedBytes = b.ProcessedBytes
 	}
 	for qid, done := range a.CompletedQueries {
 		if done {

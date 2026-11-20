@@ -17,6 +17,7 @@ type Config struct {
 	GatewayHost         string
 	GatewayPort         int
 	ClientID            string
+	EstimatedBytes      uint64
 	DataDir             string
 	OutputDir           string
 	BatchSize           int
@@ -47,7 +48,7 @@ func loadConfig() Config {
 	}
 
 	return Config{
-		RouterHost:  getEnvOrDefault("ROUTER_HOST", ""),
+		RouterHost:  getEnvOrDefault("ROUTER_HOST", getEnvOrDefault("ROUTER_HOSTS", "")),
 		RouterPort:  routerPort,
 		GatewayHost: getEnvOrDefault("GATEWAY_HOST", getEnvOrDefault("GATEWAY_HOSTS", "gateway")),
 		GatewayPort: gatewayPort,

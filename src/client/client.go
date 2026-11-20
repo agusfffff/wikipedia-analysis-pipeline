@@ -75,6 +75,12 @@ func (c *Client) Run(ctx context.Context) error {
 // initiates a background reader loop for ACKs and query results, streams dataset batches,
 // and awaits completion of all queries (MsgEndOfClient) or context cancellation.
 func (c *Client) SendDataset(ctx context.Context) error {
+	if c.cfg.EstimatedBytes == 0 && c.reader != nil {
+		if sr, ok := c.reader.(interface{ EstimatedBytes() uint64 }); ok {
+			c.cfg.EstimatedBytes = sr.EstimatedBytes()
+		}
+	}
+
 	// 1. Discover initial Gateway
 	gwInfo, err := DiscoverGatewayWithContext(ctx, c.cfg)
 	if err != nil {
@@ -260,8 +266,9 @@ func (c *Client) waitAck(ctx context.Context, ackCh <-chan struct{}, errCh <-cha
 }
 
 type rawBatchResult struct {
-	batch []model.RawArticle
-	err   error
+	batch     []model.RawArticle
+	diskBytes uint64
+	err       error
 }
 
 func (c *Client) streamDataset(ctx context.Context, gwInfo *GatewayInfo, gw *gatewayConn) (*gatewayConn, error) {
@@ -294,8 +301,12 @@ func (c *Client) streamDataset(ctx context.Context, gwInfo *GatewayInfo, gw *gat
 			}
 
 			if len(batch) > 0 {
+				var diskBytes uint64
+				if pr, ok := c.reader.(interface{ LastBatchDiskBytes() uint64 }); ok {
+					diskBytes = pr.LastBatchDiskBytes()
+				}
 				select {
-				case prefetchCh <- rawBatchResult{batch: batch}:
+				case prefetchCh <- rawBatchResult{batch: batch, diskBytes: diskBytes}:
 				case <-ctx.Done():
 					return
 				}
@@ -316,7 +327,7 @@ func (c *Client) streamDataset(ctx context.Context, gwInfo *GatewayInfo, gw *gat
 		totalArticles += len(batch)
 
 		for {
-			err := external.WriteArticleBatch(gw.conn, batch)
+			err := external.WriteArticleBatch(gw.conn, batch, item.diskBytes)
 			if err == nil {
 				err = c.waitAck(ctx, gw.ackCh, gw.errCh)
 			}

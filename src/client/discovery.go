@@ -65,11 +65,31 @@ func DiscoverGateway(cfg Config) (*GatewayInfo, error) {
 	return DiscoverGatewayWithContext(context.Background(), cfg)
 }
 
-// DiscoverGatewayWithContext contacts the Router service with retries and backoff
-// so the client survives temporary Router outages or restarts. If RouterHost is not
-// configured, it falls back to the direct GatewayHost/GatewayPort configuration.
+// routerAddrs expands a comma-separated RouterHost list ("router_1:8000,router_2:8000" or
+// "router_1,router_2" with RouterPort) into dial addresses so multiple Router replicas
+// can be queried without a Single Point of Failure.
+func routerAddrs(cfg Config) []string {
+	parts := strings.Split(cfg.RouterHost, ",")
+	addrs := make([]string, 0, len(parts))
+	for _, p := range parts {
+		host := strings.TrimSpace(p)
+		if host == "" {
+			continue
+		}
+		if strings.Contains(host, ":") {
+			addrs = append(addrs, host)
+		} else {
+			addrs = append(addrs, fmt.Sprintf("%s:%d", host, cfg.RouterPort))
+		}
+	}
+	return addrs
+}
+
+// DiscoverGatewayWithContext contacts the Router service(s) with retries and backoff
+// so the client survives temporary Router outages or fails over across Router replicas.
+// If RouterHost is not configured, it falls back to direct GatewayHost/GatewayPort.
 func DiscoverGatewayWithContext(ctx context.Context, cfg Config) (*GatewayInfo, error) {
-	if cfg.RouterHost == "" {
+	if strings.TrimSpace(cfg.RouterHost) == "" {
 		clientID := cfg.ClientID
 		if clientID == "" {
 			clientID = fmt.Sprintf("client-%d", time.Now().UnixNano())
@@ -90,14 +110,16 @@ func DiscoverGatewayWithContext(ctx context.Context, cfg Config) (*GatewayInfo, 
 		retryDelay = defaultRouterRetryDelay
 	}
 
-	routerAddr := fmt.Sprintf("%s:%d", cfg.RouterHost, cfg.RouterPort)
+	addrs := routerAddrs(cfg)
 	var lastErr error
 	for attempt := 1; attempt <= maxRetries; attempt++ {
-		info, err := discoverGatewayOnce(ctx, routerAddr, cfg.ClientID)
-		if err == nil {
-			return info, nil
+		for _, routerAddr := range addrs {
+			info, err := discoverGatewayOnce(ctx, routerAddr, cfg.ClientID, cfg.EstimatedBytes)
+			if err == nil {
+				return info, nil
+			}
+			lastErr = err
 		}
-		lastErr = err
 		if attempt >= maxRetries {
 			break
 		}
@@ -110,7 +132,7 @@ func DiscoverGatewayWithContext(ctx context.Context, cfg Config) (*GatewayInfo, 
 	return nil, lastErr
 }
 
-func discoverGatewayOnce(ctx context.Context, routerAddr string, requestedClientID string) (*GatewayInfo, error) {
+func discoverGatewayOnce(ctx context.Context, routerAddr string, requestedClientID string, estimatedBytes uint64) (*GatewayInfo, error) {
 	dialer := net.Dialer{Timeout: 5 * time.Second}
 	conn, err := dialer.DialContext(ctx, "tcp", routerAddr)
 	if err != nil {
@@ -120,8 +142,8 @@ func discoverGatewayOnce(ctx context.Context, routerAddr string, requestedClient
 
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 
-	// 1. Send gateway assignment request
-	if err := external.WriteRouterRequestGateway(conn, requestedClientID); err != nil {
+	// 1. Send gateway assignment request with estimated dataset bytes
+	if err := external.WriteRouterRequestGateway(conn, requestedClientID, estimatedBytes); err != nil {
 		return nil, fmt.Errorf("failed to send gateway request to router: %w", err)
 	}
 
