@@ -1,4 +1,4 @@
-package stagesync
+package clientstate
 
 import (
 	"slices"
