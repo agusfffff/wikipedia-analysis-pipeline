@@ -302,7 +302,7 @@ func (s *Server) handleClient(conn net.Conn) {
 	go func() {
 		buf := make([]byte, 32)
 		for {
-			_, readErr := conn.Read(buf)
+			_, readErr := br.Read(buf)
 			if readErr != nil {
 				s.sessionManager.Remove(clientID)
 				close(disconnectCh)
@@ -328,6 +328,13 @@ func (s *Server) handleRouterProbe(conn net.Conn, br *bufio.Reader) {
 
 	s.probeMu.Lock()
 	defer s.probeMu.Unlock()
+
+	s.mu.Lock()
+	shuttingDown := s.isShuttingDown
+	s.mu.Unlock()
+	if shuttingDown {
+		return
+	}
 
 	_ = conn.SetDeadline(time.Now().Add(500 * time.Millisecond))
 

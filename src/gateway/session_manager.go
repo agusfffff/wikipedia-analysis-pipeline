@@ -1,0 +1,258 @@
+package main
+
+import (
+	"bufio"
+	"log"
+	"net"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"tp-wikimedia/common/middleware"
+	"tp-wikimedia/common/state"
+)
+
+const reservationTTL = 30 * time.Second
+
+type clientReservation struct {
+	estimatedBytes uint64
+	expiresAt      time.Time
+}
+
+// SessionManager manages active client sessions, local disk snapshots, pending
+// router load reservations, and cross-gateway state replication via gateway_control.
+type SessionManager struct {
+	mu           sync.RWMutex
+	sessions     map[string]*ClientSession
+	reservations map[string]clientReservation
+	history      map[string]PersistedSession
+	store        *state.ClientStore[PersistedSession]
+	controlSync  middleware.Middleware
+}
+
+// NewSessionManager creates a new SessionManager instance.
+func NewSessionManager() *SessionManager {
+	return &SessionManager{
+		sessions:     make(map[string]*ClientSession),
+		reservations: make(map[string]clientReservation),
+		history:      make(map[string]PersistedSession),
+	}
+}
+
+// EnablePersistence attaches disk persistence at dir and optional control broadcast middleware.
+func (m *SessionManager) EnablePersistence(dir string, controlSync middleware.Middleware) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.controlSync = controlSync
+	m.store = state.NewClientStore[PersistedSession](filepath.Join(dir, "sessions"), encodePersistedSession, decodePersistedSession)
+	loaded, err := m.store.LoadAll()
+	if err != nil {
+		return err
+	}
+	for cid, snap := range loaded {
+		m.history[cid] = snap
+	}
+	if len(loaded) > 0 {
+		log.Printf("[Gateway] Recovered %d client session states from disk", len(loaded))
+	}
+	return nil
+}
+
+// ReserveClient records a committed load reservation from a Router before the client
+// opens its TCP session to this Gateway, preventing concurrent Routers from seeing stale load.
+func (m *SessionManager) ReserveClient(clientID string, estimatedBytes uint64) {
+	if clientID == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.reservations[clientID] = clientReservation{
+		estimatedBytes: estimatedBytes,
+		expiresAt:      time.Now().Add(reservationTTL),
+	}
+	if active, ok := m.sessions[clientID]; ok {
+		active.queriesMu.Lock()
+		if estimatedBytes > active.state.EstimatedBytes {
+			active.state.EstimatedBytes = estimatedBytes
+		}
+		active.queriesMu.Unlock()
+	}
+	prior, ok := m.history[clientID]
+	if !ok {
+		prior = newPersistedSession(clientID)
+	}
+	if estimatedBytes > prior.EstimatedBytes {
+		prior.EstimatedBytes = estimatedBytes
+	}
+	m.history[clientID] = prior
+}
+
+// RemainingLoad computes the total remaining bytes to ingest across all active sessions
+// and non-expired router reservations, plus the number of active/reserved clients.
+func (m *SessionManager) RemainingLoad() (remainingBytes uint64, activeClients uint32) {
+	now := time.Now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for cid, s := range m.sessions {
+		delete(m.reservations, cid)
+		remainingBytes += s.RemainingBytes()
+		activeClients++
+	}
+	for cid, res := range m.reservations {
+		if now.After(res.expiresAt) {
+			delete(m.reservations, cid)
+			continue
+		}
+		if prior, ok := m.history[cid]; ok && prior.IngestionDone {
+			// Client already completed ingestion before failing over for results
+			activeClients++
+			continue
+		}
+		remainingBytes += res.estimatedBytes
+		activeClients++
+	}
+	return remainingBytes, activeClients
+}
+
+// Register adds a new client session to the manager, restoring any prior progress
+// recorded on disk, reserved by a Router, or replicated from another gateway.
+func (m *SessionManager) Register(clientID string, conn net.Conn, r ...*bufio.Reader) *ClientSession {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if prev, exists := m.sessions[clientID]; exists {
+		_ = prev.Close()
+	}
+
+	session := NewClientSession(clientID, conn, r...)
+	if res, ok := m.reservations[clientID]; ok {
+		session.state.EstimatedBytes = res.estimatedBytes
+		delete(m.reservations, clientID)
+	}
+	if prior, ok := m.history[clientID]; ok {
+		session.queriesMu.Lock()
+		session.state.Merge(prior)
+		session.queriesMu.Unlock()
+	}
+	m.sessions[clientID] = session
+	return session
+}
+
+// SyncSession persists the current state of session to disk and broadcasts it to peer gateways.
+func (m *SessionManager) SyncSession(session *ClientSession) {
+	snap := session.Snapshot()
+	m.persistAndBroadcast(snap, true)
+}
+
+// ApplyRemoteSync merges a session state update received from a peer gateway via gateway_control.
+func (m *SessionManager) ApplyRemoteSync(snap PersistedSession) {
+	if snap.ClientID == "" {
+		return
+	}
+	m.persistAndBroadcast(snap, false)
+}
+
+func (m *SessionManager) persistAndBroadcast(snap PersistedSession, broadcast bool) {
+	m.mu.Lock()
+	merged := m.history[snap.ClientID].Clone()
+	merged.Merge(snap)
+	m.history[snap.ClientID] = merged
+	if merged.Finished {
+		delete(m.reservations, snap.ClientID)
+	}
+	if active, ok := m.sessions[snap.ClientID]; ok && !broadcast {
+		active.queriesMu.Lock()
+		active.state.Merge(merged)
+		active.queriesMu.Unlock()
+	}
+	store := m.store
+	ctrl := m.controlSync
+	m.mu.Unlock()
+
+	if store != nil {
+		if merged.Finished {
+			_ = store.Drop(snap.ClientID)
+		} else {
+			_ = store.Save(snap.ClientID, merged)
+		}
+	}
+	if broadcast && ctrl != nil {
+		_ = ctrl.Send(SerializeSessionSync(merged))
+	}
+}
+
+// Flush persists all active sessions to disk on clean shutdown.
+func (m *SessionManager) Flush() {
+	m.mu.RLock()
+	active := make([]*ClientSession, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		active = append(active, s)
+	}
+	m.mu.RUnlock()
+
+	for _, s := range active {
+		m.SyncSession(s)
+	}
+}
+
+// Get retrieves an active client session by clientID.
+func (m *SessionManager) Get(clientID string) (*ClientSession, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	session, exists := m.sessions[clientID]
+	return session, exists
+}
+
+// Remove closes and unregisters a client session.
+func (m *SessionManager) Remove(clientID string) {
+	m.mu.Lock()
+	session, exists := m.sessions[clientID]
+	if exists {
+		delete(m.sessions, clientID)
+	}
+	m.mu.Unlock()
+
+	if exists {
+		_ = session.Close()
+	}
+}
+
+// Count returns the number of currently active sessions.
+func (m *SessionManager) Count() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.sessions)
+}
+
+// DrainAll signals all active sessions to finish their current in-flight batch and stop.
+func (m *SessionManager) DrainAll() {
+	m.mu.RLock()
+	sessions := make([]*ClientSession, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		sessions = append(sessions, s)
+	}
+	m.mu.RUnlock()
+
+	for _, s := range sessions {
+		s.StartDrain()
+	}
+}
+
+// CloseAll closes and cleans up all active client sessions.
+func (m *SessionManager) CloseAll() {
+	m.mu.Lock()
+	sessions := make([]*ClientSession, 0, len(m.sessions))
+	for id, session := range m.sessions {
+		sessions = append(sessions, session)
+		delete(m.sessions, id)
+	}
+	m.mu.Unlock()
+
+	for _, session := range sessions {
+		_ = session.Close()
+	}
+}

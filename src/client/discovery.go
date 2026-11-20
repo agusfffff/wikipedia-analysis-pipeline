@@ -66,8 +66,8 @@ func DiscoverGateway(cfg Config) (*GatewayInfo, error) {
 }
 
 // routerAddrs expands a comma-separated RouterHost list ("router_1:8000,router_2:8000" or
-// "router_1,router_2" with RouterPort) into dial addresses so multiple Router replicas
-// can be queried without a Single Point of Failure.
+// "router_1,router_2" with RouterPort) into dial addresses in random order so clients
+// spread requests across all Router replicas and fail over without a Single Point of Failure.
 func routerAddrs(cfg Config) []string {
 	parts := strings.Split(cfg.RouterHost, ",")
 	addrs := make([]string, 0, len(parts))
@@ -81,6 +81,9 @@ func routerAddrs(cfg Config) []string {
 		} else {
 			addrs = append(addrs, fmt.Sprintf("%s:%d", host, cfg.RouterPort))
 		}
+	}
+	if len(addrs) > 1 {
+		rand.Shuffle(len(addrs), func(i, j int) { addrs[i], addrs[j] = addrs[j], addrs[i] })
 	}
 	return addrs
 }

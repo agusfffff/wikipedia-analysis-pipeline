@@ -337,22 +337,9 @@ func (b *LoadBalancer) assignViaTransactionalProbe(
 		return GatewayEndpoint{}, "", false
 	}
 
-	candidates := probes
-	if hasPrefix && len(probes) > 1 {
-		filtered := make([]*ProbeSession, 0, len(probes))
-		for _, p := range probes {
-			if p.Endpoint.ID != prevGatewayID {
-				filtered = append(filtered, p)
-			}
-		}
-		if len(filtered) > 0 {
-			candidates = filtered
-		}
-	}
-
-	best := candidates[0]
-	for _, cand := range candidates[1:] {
-		if isBetterProbeCandidate(cand, best, startIdx, n) {
+	best := probes[0]
+	for _, cand := range probes[1:] {
+		if isBetterProbeCandidate(cand, best, prevGatewayID, hasPrefix, startIdx, n) {
 			best = cand
 		}
 	}
@@ -373,12 +360,19 @@ func (b *LoadBalancer) assignViaTransactionalProbe(
 	return best.Endpoint, assignedClientID, true
 }
 
-func isBetterProbeCandidate(cand, best *ProbeSession, startIdx, n uint64) bool {
+func isBetterProbeCandidate(cand, best *ProbeSession, prevGatewayID string, hasPrefix bool, startIdx, n uint64) bool {
 	if cand.RemainingBytes != best.RemainingBytes {
 		return cand.RemainingBytes < best.RemainingBytes
 	}
 	if cand.ActiveClients != best.ActiveClients {
 		return cand.ActiveClients < best.ActiveClients
+	}
+	if hasPrefix {
+		candIsPrev := cand.Endpoint.ID == prevGatewayID
+		bestIsPrev := best.Endpoint.ID == prevGatewayID
+		if candIsPrev != bestIsPrev {
+			return !candIsPrev
+		}
 	}
 	candDist := (cand.GatewayIndex + n - (startIdx % n)) % n
 	bestDist := (best.GatewayIndex + n - (startIdx % n)) % n

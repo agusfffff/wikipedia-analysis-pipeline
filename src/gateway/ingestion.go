@@ -35,13 +35,7 @@ func NewIngestionHandler(publisher middleware.Middleware, sourceID string, sm ..
 // It terminates when MsgEndOfRecords is received and forwarded as an EOF message
 // announcing the total amount of batches published.
 func (h *IngestionHandler) HandleClientIngestion(session *ClientSession, alreadySent int) error {
-	if uint32(alreadySent) > session.SentBatches() {
-		session.queriesMu.Lock()
-		if uint32(alreadySent) > session.sentBatches {
-			session.sentBatches = uint32(alreadySent)
-		}
-		session.queriesMu.Unlock()
-	}
+	session.EnsureSentBatchesAtLeast(uint32(alreadySent))
 
 	reader := io.Reader(session.Conn)
 	if session.Reader != nil {
