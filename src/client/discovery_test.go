@@ -143,3 +143,43 @@ func TestDiscoverGatewayWithContext_RetriesUntilRouterRecovers(t *testing.T) {
 	}
 }
 
+func TestDiscoverGatewayWithContext_MultiRouterFailoverAndEstimatedBytes(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Failed to start mock router 2: %v", err)
+	}
+	defer listener.Close()
+
+	var receivedEstBytes uint64
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = external.ReadMsgType(conn)
+		reqID, est, _ := external.ReadRouterRequestGatewayWithLoad(conn)
+		atomic.StoreUint64(&receivedEstBytes, est)
+		_ = external.WriteRouterResponseGateway(conn, "gateway_1", 8001, "gw1:"+reqID)
+	}()
+
+	// Router 1 (127.0.0.1:1) is dead, Router 2 (listener.Addr()) is alive
+	cfg := Config{
+		RouterHost:       "127.0.0.1:1," + listener.Addr().String(),
+		RouterMaxRetries: 1,
+		ClientID:         "multi-router-client",
+		EstimatedBytes:   42000,
+	}
+
+	info, err := DiscoverGatewayWithContext(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("DiscoverGatewayWithContext across multiple routers failed: %v", err)
+	}
+	if info.ClientID != "gw1:multi-router-client" {
+		t.Fatalf("unexpected ClientID %q", info.ClientID)
+	}
+	if got := atomic.LoadUint64(&receivedEstBytes); got != 42000 {
+		t.Fatalf("router received EstimatedBytes=%d, want 42000", got)
+	}
+}
+

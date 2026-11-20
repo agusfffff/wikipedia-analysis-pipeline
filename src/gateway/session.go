@@ -3,9 +3,7 @@ package main
 import (
 	"bufio"
 	"io"
-	"log"
 	"net"
-	"path/filepath"
 	"sync"
 	"time"
 
@@ -21,15 +19,77 @@ import (
 type PersistedSession struct {
 	ClientID         string
 	SentBatches      uint32
+	EstimatedBytes   uint64
+	ProcessedBytes   uint64
 	IngestionDone    bool
 	Finished         bool
 	CompletedQueries map[model.QueryID]bool
 	EndedReplicas    map[model.QueryID]map[int]bool
 }
 
+func newPersistedSession(clientID string) PersistedSession {
+	return PersistedSession{
+		ClientID:         clientID,
+		CompletedQueries: make(map[model.QueryID]bool),
+		EndedReplicas:    make(map[model.QueryID]map[int]bool),
+	}
+}
+
+// Clone returns a deep copy of p.
+func (p PersistedSession) Clone() PersistedSession {
+	out := newPersistedSession(p.ClientID)
+	out.Merge(p)
+	return out
+}
+
+// Merge monotonically merges other into p.
+func (p *PersistedSession) Merge(other PersistedSession) {
+	if other.ClientID != "" {
+		p.ClientID = other.ClientID
+	}
+	if other.SentBatches > p.SentBatches {
+		p.SentBatches = other.SentBatches
+	}
+	if other.EstimatedBytes > p.EstimatedBytes {
+		p.EstimatedBytes = other.EstimatedBytes
+	}
+	if other.ProcessedBytes > p.ProcessedBytes {
+		p.ProcessedBytes = other.ProcessedBytes
+	}
+	if other.IngestionDone {
+		p.IngestionDone = true
+	}
+	if other.Finished {
+		p.Finished = true
+	}
+	if p.CompletedQueries == nil {
+		p.CompletedQueries = make(map[model.QueryID]bool, len(other.CompletedQueries))
+	}
+	for qid, done := range other.CompletedQueries {
+		if done {
+			p.CompletedQueries[qid] = true
+		}
+	}
+	if p.EndedReplicas == nil {
+		p.EndedReplicas = make(map[model.QueryID]map[int]bool, len(other.EndedReplicas))
+	}
+	for qid, reps := range other.EndedReplicas {
+		if p.EndedReplicas[qid] == nil {
+			p.EndedReplicas[qid] = make(map[int]bool, len(reps))
+		}
+		for r, v := range reps {
+			if v {
+				p.EndedReplicas[qid][r] = true
+			}
+		}
+	}
+}
+
 func encodePersistedSession(w *state.Writer, p PersistedSession) {
 	w.WriteString(p.ClientID)
 	w.WriteUint32(p.SentBatches)
+	w.WriteUint64(p.EstimatedBytes)
+	w.WriteUint64(p.ProcessedBytes)
 	w.WriteBool(p.IngestionDone)
 	w.WriteBool(p.Finished)
 
@@ -47,23 +107,18 @@ func encodePersistedSession(w *state.Writer, p PersistedSession) {
 }
 
 func decodePersistedSession(r *state.Reader) PersistedSession {
-	p := PersistedSession{
-		ClientID:         r.ReadString(),
-		SentBatches:      r.ReadUint32(),
-		IngestionDone:    r.ReadBool(),
-		Finished:         r.ReadBool(),
-		CompletedQueries: make(map[model.QueryID]bool),
-		EndedReplicas:    make(map[model.QueryID]map[int]bool),
-	}
+	p := newPersistedSession(r.ReadString())
+	p.SentBatches = r.ReadUint32()
+	p.EstimatedBytes = r.ReadUint64()
+	p.ProcessedBytes = r.ReadUint64()
+	p.IngestionDone = r.ReadBool()
+	p.Finished = r.ReadBool()
 
-	nCompleted := r.ReadCount()
-	for range nCompleted {
+	for range r.ReadCount() {
 		qid := model.QueryID(r.ReadUint32())
 		p.CompletedQueries[qid] = r.ReadBool()
 	}
-
-	nEnded := r.ReadCount()
-	for range nEnded {
+	for range r.ReadCount() {
 		qid := model.QueryID(r.ReadUint32())
 		p.EndedReplicas[qid] = r.ReadMapIntBool()
 	}
@@ -86,22 +141,18 @@ func DeserializeSessionSync(msg middleware.Message) (PersistedSession, error) {
 
 // ClientSession manages the state and concurrent socket access for a connected client.
 type ClientSession struct {
-	ID               string
-	Conn             net.Conn
-	Reader           *bufio.Reader
-	resultsConsumer  middleware.Middleware
-	writeMu          sync.Mutex
-	queriesMu        sync.Mutex
-	sentBatches      uint32
-	dirtyBatches     uint32
-	ingestionDone    bool
-	finished         bool
-	completedQueries map[model.QueryID]bool
-	endedReplicas    map[model.QueryID]map[int]bool
-	done             chan struct{}
-	draining         bool
-	inBatch          bool
-	closed           bool
+	ID              string
+	Conn            net.Conn
+	Reader          *bufio.Reader
+	resultsConsumer middleware.Middleware
+	writeMu         sync.Mutex
+	queriesMu       sync.Mutex
+	state           PersistedSession
+	dirtyBatches    uint32
+	done            chan struct{}
+	draining        bool
+	inBatch         bool
+	closed          bool
 }
 
 // NewClientSession creates a new session for a connected client socket.
@@ -113,12 +164,11 @@ func NewClientSession(clientID string, conn net.Conn, r ...*bufio.Reader) *Clien
 		reader = bufio.NewReaderSize(conn, 128*1024)
 	}
 	return &ClientSession{
-		ID:               clientID,
-		Conn:             conn,
-		Reader:           reader,
-		completedQueries: make(map[model.QueryID]bool),
-		endedReplicas:    make(map[model.QueryID]map[int]bool),
-		done:             make(chan struct{}),
+		ID:     clientID,
+		Conn:   conn,
+		Reader: reader,
+		state:  newPersistedSession(clientID),
+		done:   make(chan struct{}),
 	}
 }
 
@@ -133,28 +183,56 @@ func (s *ClientSession) WriteSafe(writeFn func(w io.Writer) error) error {
 func (s *ClientSession) SentBatches() uint32 {
 	s.queriesMu.Lock()
 	defer s.queriesMu.Unlock()
-	return s.sentBatches
+	return s.state.SentBatches
 }
 
-// RecordBatchSent increments the count of published article batches and reports
-// whether a periodic state sync should be flushed.
-func (s *ClientSession) RecordBatchSent() (total uint32, shouldSync bool) {
+// EnsureSentBatchesAtLeast updates SentBatches if n exceeds the current count.
+func (s *ClientSession) EnsureSentBatchesAtLeast(n uint32) {
 	s.queriesMu.Lock()
 	defer s.queriesMu.Unlock()
-	s.sentBatches++
+	if n > s.state.SentBatches {
+		s.state.SentBatches = n
+	}
+}
+
+// RecordBatchSent increments the count of published article batches, adds batchBytes
+// to ProcessedBytes, and reports whether a periodic state sync should be flushed.
+func (s *ClientSession) RecordBatchSent(batchBytes ...uint64) (total uint32, shouldSync bool) {
+	s.queriesMu.Lock()
+	defer s.queriesMu.Unlock()
+	s.state.SentBatches++
+	if len(batchBytes) > 0 {
+		s.state.ProcessedBytes += batchBytes[0]
+	}
 	s.dirtyBatches++
 	if s.dirtyBatches >= stagesync.DefaultFlushEvery {
 		s.dirtyBatches = 0
-		return s.sentBatches, true
+		return s.state.SentBatches, true
 	}
-	return s.sentBatches, false
+	return s.state.SentBatches, false
+}
+
+// RemainingBytes returns the estimated remaining ingestion volume in bytes for this session.
+func (s *ClientSession) RemainingBytes() uint64 {
+	s.queriesMu.Lock()
+	defer s.queriesMu.Unlock()
+	if s.state.IngestionDone || s.state.Finished {
+		return 0
+	}
+	if s.state.EstimatedBytes > s.state.ProcessedBytes {
+		return s.state.EstimatedBytes - s.state.ProcessedBytes
+	}
+	if s.state.EstimatedBytes > 0 {
+		return 1
+	}
+	return 0
 }
 
 // MarkIngestionDone marks that all article batches and the pipeline EOF were sent.
 func (s *ClientSession) MarkIngestionDone() {
 	s.queriesMu.Lock()
 	defer s.queriesMu.Unlock()
-	s.ingestionDone = true
+	s.state.IngestionDone = true
 	s.dirtyBatches = 0
 }
 
@@ -162,7 +240,7 @@ func (s *ClientSession) MarkIngestionDone() {
 func (s *ClientSession) IsIngestionDone() bool {
 	s.queriesMu.Lock()
 	defer s.queriesMu.Unlock()
-	return s.ingestionDone
+	return s.state.IngestionDone
 }
 
 // BeginBatch marks that an ingestion message is actively being read/processed so
@@ -226,17 +304,17 @@ func (s *ClientSession) CheckReplicaEnd(qid model.QueryID, replicaID, total int)
 	s.queriesMu.Lock()
 	defer s.queriesMu.Unlock()
 
-	if s.completedQueries[qid] {
-		return true, false, len(s.completedQueries) >= 5
+	if s.state.CompletedQueries[qid] {
+		return true, false, len(s.state.CompletedQueries) >= 5
 	}
-	endedCount := len(s.endedReplicas[qid])
-	if s.endedReplicas[qid] == nil || !s.endedReplicas[qid][replicaID] {
+	endedCount := len(s.state.EndedReplicas[qid])
+	if s.state.EndedReplicas[qid] == nil || !s.state.EndedReplicas[qid][replicaID] {
 		endedCount++
 	}
 	if endedCount < total {
 		return false, false, false
 	}
-	return false, true, len(s.completedQueries)+1 >= 5
+	return false, true, len(s.state.CompletedQueries)+1 >= 5
 }
 
 // MarkReplicaEnded registers that one of the total replicas producing a query
@@ -246,84 +324,36 @@ func (s *ClientSession) MarkReplicaEnded(qid model.QueryID, replicaID, total int
 	s.queriesMu.Lock()
 	defer s.queriesMu.Unlock()
 
-	if s.completedQueries[qid] {
-		return false, len(s.completedQueries) >= 5
+	if s.state.CompletedQueries[qid] {
+		return false, len(s.state.CompletedQueries) >= 5
 	}
-	if s.endedReplicas[qid] == nil {
-		s.endedReplicas[qid] = make(map[int]bool)
+	if s.state.EndedReplicas[qid] == nil {
+		s.state.EndedReplicas[qid] = make(map[int]bool)
 	}
-	s.endedReplicas[qid][replicaID] = true
-	if len(s.endedReplicas[qid]) < total {
+	s.state.EndedReplicas[qid][replicaID] = true
+	if len(s.state.EndedReplicas[qid]) < total {
 		return false, false
 	}
 
-	s.completedQueries[qid] = true
-	if len(s.completedQueries) >= 5 {
-		s.finished = true
+	s.state.CompletedQueries[qid] = true
+	if len(s.state.CompletedQueries) >= 5 {
+		s.state.Finished = true
 	}
-	return true, s.finished
+	return true, s.state.Finished
 }
 
 // Snapshot returns a deep copy of the session's persistent state.
 func (s *ClientSession) Snapshot() PersistedSession {
 	s.queriesMu.Lock()
 	defer s.queriesMu.Unlock()
-
-	completed := make(map[model.QueryID]bool, len(s.completedQueries))
-	for k, v := range s.completedQueries {
-		completed[k] = v
-	}
-	ended := make(map[model.QueryID]map[int]bool, len(s.endedReplicas))
-	for qid, reps := range s.endedReplicas {
-		cp := make(map[int]bool, len(reps))
-		for r, v := range reps {
-			cp[r] = v
-		}
-		ended[qid] = cp
-	}
-	return PersistedSession{
-		ClientID:         s.ID,
-		SentBatches:      s.sentBatches,
-		IngestionDone:    s.ingestionDone,
-		Finished:         s.finished,
-		CompletedQueries: completed,
-		EndedReplicas:    ended,
-	}
-}
-
-// applyPersistedLocked merges snap into s (caller must hold s.queriesMu).
-func (s *ClientSession) applyPersistedLocked(snap PersistedSession) {
-	if snap.SentBatches > s.sentBatches {
-		s.sentBatches = snap.SentBatches
-	}
-	if snap.IngestionDone {
-		s.ingestionDone = true
-	}
-	if snap.Finished {
-		s.finished = true
-	}
-	for qid, done := range snap.CompletedQueries {
-		if done {
-			s.completedQueries[qid] = true
-		}
-	}
-	for qid, reps := range snap.EndedReplicas {
-		if s.endedReplicas[qid] == nil {
-			s.endedReplicas[qid] = make(map[int]bool, len(reps))
-		}
-		for r, v := range reps {
-			if v {
-				s.endedReplicas[qid][r] = true
-			}
-		}
-	}
+	return s.state.Clone()
 }
 
 // CompletedCount returns the number of queries that have completed for this client.
 func (s *ClientSession) CompletedCount() int {
 	s.queriesMu.Lock()
 	defer s.queriesMu.Unlock()
-	return len(s.completedQueries)
+	return len(s.state.CompletedQueries)
 }
 
 // SetResultsConsumer attaches the per-client RabbitMQ results consumer to this session.
@@ -376,228 +406,4 @@ func (s *ClientSession) Close() error {
 // Done returns a channel that is closed when the session is closed.
 func (s *ClientSession) Done() <-chan struct{} {
 	return s.done
-}
-
-// SessionManager manages active client sessions, local disk snapshots, and cross-gateway
-// state replication via the gateway control exchange.
-type SessionManager struct {
-	mu          sync.RWMutex
-	sessions    map[string]*ClientSession
-	history     map[string]PersistedSession
-	store       *state.ClientStore[PersistedSession]
-	controlSync middleware.Middleware
-}
-
-// NewSessionManager creates a new SessionManager instance.
-func NewSessionManager() *SessionManager {
-	return &SessionManager{
-		sessions: make(map[string]*ClientSession),
-		history:  make(map[string]PersistedSession),
-	}
-}
-
-// EnablePersistence attaches disk persistence at dir and optional control broadcast middleware.
-func (m *SessionManager) EnablePersistence(dir string, controlSync middleware.Middleware) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	m.controlSync = controlSync
-	m.store = state.NewClientStore[PersistedSession](filepath.Join(dir, "sessions"), encodePersistedSession, decodePersistedSession)
-	loaded, err := m.store.LoadAll()
-	if err != nil {
-		return err
-	}
-	for cid, snap := range loaded {
-		m.history[cid] = snap
-	}
-	if len(loaded) > 0 {
-		log.Printf("[Gateway] Recovered %d client session states from disk", len(loaded))
-	}
-	return nil
-}
-
-// Register adds a new client session to the manager, restoring any prior progress
-// recorded on disk or replicated from another gateway.
-func (m *SessionManager) Register(clientID string, conn net.Conn, r ...*bufio.Reader) *ClientSession {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if prev, exists := m.sessions[clientID]; exists {
-		_ = prev.Close()
-	}
-
-	session := NewClientSession(clientID, conn, r...)
-	if prior, ok := m.history[clientID]; ok {
-		session.queriesMu.Lock()
-		session.applyPersistedLocked(prior)
-		session.queriesMu.Unlock()
-	}
-	m.sessions[clientID] = session
-	return session
-}
-
-// SyncSession persists the current state of session to disk and broadcasts it to peer gateways.
-func (m *SessionManager) SyncSession(session *ClientSession) {
-	snap := session.Snapshot()
-	m.mu.Lock()
-	merged := mergePersistedSessions(m.history[snap.ClientID], snap)
-	m.history[snap.ClientID] = merged
-	store := m.store
-	ctrl := m.controlSync
-	m.mu.Unlock()
-
-	if store != nil {
-		if merged.Finished {
-			_ = store.Drop(snap.ClientID)
-		} else {
-			_ = store.Save(snap.ClientID, merged)
-		}
-	}
-	if ctrl != nil {
-		_ = ctrl.Send(SerializeSessionSync(merged))
-	}
-}
-
-// ApplyRemoteSync merges a session state update received from a peer gateway via gateway_control.
-func (m *SessionManager) ApplyRemoteSync(snap PersistedSession) {
-	if snap.ClientID == "" {
-		return
-	}
-	m.mu.Lock()
-	merged := mergePersistedSessions(m.history[snap.ClientID], snap)
-	m.history[snap.ClientID] = merged
-	if active, ok := m.sessions[snap.ClientID]; ok {
-		active.queriesMu.Lock()
-		active.applyPersistedLocked(merged)
-		active.queriesMu.Unlock()
-	}
-	store := m.store
-	m.mu.Unlock()
-
-	if store != nil {
-		if merged.Finished {
-			_ = store.Drop(snap.ClientID)
-		} else {
-			_ = store.Save(snap.ClientID, merged)
-		}
-	}
-}
-
-// Flush persists all active sessions to disk on clean shutdown.
-func (m *SessionManager) Flush() {
-	m.mu.Lock()
-	active := make([]*ClientSession, 0, len(m.sessions))
-	for _, s := range m.sessions {
-		active = append(active, s)
-	}
-	m.mu.Unlock()
-
-	for _, s := range active {
-		m.SyncSession(s)
-	}
-}
-
-func mergePersistedSessions(a, b PersistedSession) PersistedSession {
-	out := PersistedSession{
-		ClientID:         b.ClientID,
-		SentBatches:      a.SentBatches,
-		IngestionDone:    a.IngestionDone || b.IngestionDone,
-		Finished:         a.Finished || b.Finished,
-		CompletedQueries: make(map[model.QueryID]bool),
-		EndedReplicas:    make(map[model.QueryID]map[int]bool),
-	}
-	if out.ClientID == "" {
-		out.ClientID = a.ClientID
-	}
-	if b.SentBatches > out.SentBatches {
-		out.SentBatches = b.SentBatches
-	}
-	for qid, done := range a.CompletedQueries {
-		if done {
-			out.CompletedQueries[qid] = true
-		}
-	}
-	for qid, done := range b.CompletedQueries {
-		if done {
-			out.CompletedQueries[qid] = true
-		}
-	}
-	for qid, reps := range a.EndedReplicas {
-		out.EndedReplicas[qid] = make(map[int]bool, len(reps))
-		for r, v := range reps {
-			if v {
-				out.EndedReplicas[qid][r] = true
-			}
-		}
-	}
-	for qid, reps := range b.EndedReplicas {
-		if out.EndedReplicas[qid] == nil {
-			out.EndedReplicas[qid] = make(map[int]bool, len(reps))
-		}
-		for r, v := range reps {
-			if v {
-				out.EndedReplicas[qid][r] = true
-			}
-		}
-	}
-	return out
-}
-
-// Get retrieves an active client session by clientID.
-func (m *SessionManager) Get(clientID string) (*ClientSession, bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-
-	session, exists := m.sessions[clientID]
-	return session, exists
-}
-
-// Remove closes and unregisters a client session.
-func (m *SessionManager) Remove(clientID string) {
-	m.mu.Lock()
-	session, exists := m.sessions[clientID]
-	if exists {
-		delete(m.sessions, clientID)
-	}
-	m.mu.Unlock()
-
-	if exists {
-		_ = session.Close()
-	}
-}
-
-// Count returns the number of currently active sessions.
-func (m *SessionManager) Count() int {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return len(m.sessions)
-}
-
-// DrainAll signals all active sessions to finish their current in-flight batch and stop.
-func (m *SessionManager) DrainAll() {
-	m.mu.RLock()
-	sessions := make([]*ClientSession, 0, len(m.sessions))
-	for _, s := range m.sessions {
-		sessions = append(sessions, s)
-	}
-	m.mu.RUnlock()
-
-	for _, s := range sessions {
-		s.StartDrain()
-	}
-}
-
-// CloseAll closes and cleans up all active client sessions.
-func (m *SessionManager) CloseAll() {
-	m.mu.Lock()
-	sessions := make([]*ClientSession, 0, len(m.sessions))
-	for id, session := range m.sessions {
-		sessions = append(sessions, session)
-		delete(m.sessions, id)
-	}
-	m.mu.Unlock()
-
-	for _, session := range sessions {
-		_ = session.Close()
-	}
 }

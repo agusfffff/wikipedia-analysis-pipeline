@@ -28,6 +28,7 @@ services:
       - GATEWAY_ID=gateway_1
       - ARTICLES_QUEUE=Articles
       - RESULTS_EXCHANGE=results
+      - CONTROL_EXCHANGE=gateway_control
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -137,6 +138,7 @@ services:
       - GATEWAY_ID=gateway_2
       - ARTICLES_QUEUE=Articles
       - RESULTS_EXCHANGE=results
+      - CONTROL_EXCHANGE=gateway_control
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -246,6 +248,7 @@ services:
       - GATEWAY_ID=gateway_3
       - ARTICLES_QUEUE=Articles
       - RESULTS_EXCHANGE=results
+      - CONTROL_EXCHANGE=gateway_control
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -343,18 +346,65 @@ services:
     networks:
       - distri_net
 
-  router:
+  router_1:
     image: tp-wikimedia
     pull_policy: missing
     entrypoint: ["/app/router"]
-    build:
-      context: ./src
-    container_name: router
-    ports:
-      - "8000:8000"
     environment:
       - ROUTER_PORT=8000
+      - REPLICA_ID=1
       - "GATEWAY_HOSTS=gateway_1:8001,gateway_2:8002,gateway_3:8003"
+      - STATE_DIR=/var/lib/tp-state
+    depends_on:
+      gateway_1:
+        condition: service_healthy
+      gateway_2:
+        condition: service_healthy
+      gateway_3:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+    build:
+      context: ./src
+
+  router_2:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/router"]
+    environment:
+      - ROUTER_PORT=8000
+      - REPLICA_ID=2
+      - "GATEWAY_HOSTS=gateway_1:8001,gateway_2:8002,gateway_3:8003"
+      - STATE_DIR=/var/lib/tp-state
+    depends_on:
+      gateway_1:
+        condition: service_healthy
+      gateway_2:
+        condition: service_healthy
+      gateway_3:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+
+  router_3:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/router"]
+    environment:
+      - ROUTER_PORT=8000
+      - REPLICA_ID=3
+      - "GATEWAY_HOSTS=gateway_1:8001,gateway_2:8002,gateway_3:8003"
+      - STATE_DIR=/var/lib/tp-state
     depends_on:
       gateway_1:
         condition: service_healthy
@@ -1453,7 +1503,7 @@ services:
     pull_policy: never
     entrypoint: ["/app/client"]
     environment:
-      - ROUTER_HOST=router
+      - "ROUTER_HOST=router_1:8000,router_2:8000,router_3:8000"
       - ROUTER_PORT=8000
       - DATA_DIR=/data/demo1
       - OUTPUT_DIR=/output
@@ -1464,7 +1514,11 @@ services:
       - "./datasets:/data:ro"
       - "./output/client_1:/output:rw"
     depends_on:
-      router:
+      router_1:
+        condition: service_healthy
+      router_2:
+        condition: service_healthy
+      router_3:
         condition: service_healthy
 networks:
 

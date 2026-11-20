@@ -64,6 +64,13 @@ func (c *Client) reconnectSettings() (int, time.Duration) {
 	return maxRetries, retryDelay
 }
 
+func (c *Client) remainingBytes(consumedBytes uint64, afterIngestion bool) uint64 {
+	if afterIngestion || consumedBytes >= c.cfg.EstimatedBytes {
+		return 0
+	}
+	return c.cfg.EstimatedBytes - consumedBytes
+}
+
 // Run starts the full client lifecycle: discovering the assigned Gateway,
 // streaming the dataset batches with backpressure, and receiving and saving
 // all query results until completion.
@@ -75,6 +82,12 @@ func (c *Client) Run(ctx context.Context) error {
 // initiates a background reader loop for ACKs and query results, streams dataset batches,
 // and awaits completion of all queries (MsgEndOfClient) or context cancellation.
 func (c *Client) SendDataset(ctx context.Context) error {
+	if c.cfg.EstimatedBytes == 0 && c.reader != nil {
+		if sr, ok := c.reader.(interface{ EstimatedBytes() uint64 }); ok {
+			c.cfg.EstimatedBytes = sr.EstimatedBytes()
+		}
+	}
+
 	// 1. Discover initial Gateway
 	gwInfo, err := DiscoverGatewayWithContext(ctx, c.cfg)
 	if err != nil {
@@ -120,12 +133,27 @@ func (c *Client) SendDataset(ctx context.Context) error {
 			}
 			log.Printf("[Client] Gateway connection lost while awaiting results for %s (%v). Failing over...", gwInfo.ClientID, err)
 			gw.close()
-			gw, err = c.reconnectGateway(ctx, gwInfo, true)
+			gw, err = c.reconnectGateway(ctx, gwInfo, 0, true)
 			if err != nil {
 				return fmt.Errorf("error during query results reception: %w", err)
 			}
 		}
 	}
+}
+
+func (c *Client) rediscoverGateway(ctx context.Context, gwInfo *GatewayInfo, remainingBytes uint64) error {
+	if c.cfg.RouterHost == "" {
+		return nil
+	}
+	rediscoverCfg := c.cfg
+	rediscoverCfg.ClientID = gwInfo.ClientID
+	rediscoverCfg.EstimatedBytes = remainingBytes
+	nextInfo, err := DiscoverGatewayWithContext(ctx, rediscoverCfg)
+	if err != nil {
+		return err
+	}
+	*gwInfo = *nextInfo
+	return nil
 }
 
 func (c *Client) connectInitialGateway(ctx context.Context, gwInfo *GatewayInfo) (*gatewayConn, error) {
@@ -136,14 +164,8 @@ func (c *Client) connectInitialGateway(ctx context.Context, gwInfo *GatewayInfo)
 		if err == nil {
 			break
 		}
-		// If Router is configured and the initially assigned gateway is unreachable,
-		// ask the Router for another healthy gateway while keeping the same ClientID.
-		if c.cfg.RouterHost != "" && attempt%2 == 0 {
-			rediscoverCfg := c.cfg
-			rediscoverCfg.ClientID = gwInfo.ClientID
-			if nextInfo, rErr := DiscoverGatewayWithContext(ctx, rediscoverCfg); rErr == nil {
-				*gwInfo = *nextInfo
-			}
+		if attempt%2 == 0 {
+			_ = c.rediscoverGateway(ctx, gwInfo, c.cfg.EstimatedBytes)
 		}
 		if attempt >= 30 {
 			return nil, fmt.Errorf("failed to connect to any gateway (%v): %w", gwInfo.Host, err)
@@ -195,7 +217,7 @@ func (c *Client) startGatewaySession(ctx context.Context, conn net.Conn, clientI
 	}, nil
 }
 
-func (c *Client) reconnectGateway(ctx context.Context, gwInfo *GatewayInfo, afterIngestion bool) (*gatewayConn, error) {
+func (c *Client) reconnectGateway(ctx context.Context, gwInfo *GatewayInfo, remainingBytes uint64, afterIngestion bool) (*gatewayConn, error) {
 	maxRetries, retryDelay := c.reconnectSettings()
 	var lastErr error
 
@@ -204,29 +226,15 @@ func (c *Client) reconnectGateway(ctx context.Context, gwInfo *GatewayInfo, afte
 			return nil, ctx.Err()
 		}
 
-		if c.cfg.RouterHost != "" {
-			rediscoverCfg := c.cfg
-			rediscoverCfg.ClientID = gwInfo.ClientID
-			nextInfo, err := DiscoverGatewayWithContext(ctx, rediscoverCfg)
-			if err != nil {
-				lastErr = err
-				select {
-				case <-ctx.Done():
-					return nil, ctx.Err()
-				case <-time.After(retryDelay):
-				}
-				continue
-			}
-			*gwInfo = *nextInfo
-		}
-
-		conn, err := dialAnyGateway(ctx, gatewayAddrs(gwInfo))
-		if err != nil {
+		if err := c.rediscoverGateway(ctx, gwInfo, remainingBytes); err != nil {
+			lastErr = err
+		} else if conn, err := dialAnyGateway(ctx, gatewayAddrs(gwInfo)); err != nil {
 			lastErr = err
 		} else {
 			gw, hErr := c.startGatewaySession(ctx, conn, gwInfo.ClientID, afterIngestion)
 			if hErr == nil {
-				log.Printf("[Client] Reconnected client %s to Gateway %s:%d (attempt %d)", gwInfo.ClientID, gwInfo.Host, gwInfo.Port, attempt)
+				log.Printf("[Client] Reconnected client %s to Gateway %s:%d (attempt %d, remainingBytes=%d)",
+					gwInfo.ClientID, gwInfo.Host, gwInfo.Port, attempt, remainingBytes)
 				return gw, nil
 			}
 			_ = conn.Close()
@@ -245,6 +253,38 @@ func (c *Client) reconnectGateway(ctx context.Context, gwInfo *GatewayInfo, afte
 	return nil, fmt.Errorf("reconnect to gateway failed after %d attempts: %w", maxRetries, lastErr)
 }
 
+func (c *Client) sendWithFailover(
+	ctx context.Context,
+	gwInfo *GatewayInfo,
+	gw *gatewayConn,
+	remainingBytes uint64,
+	opDesc string,
+	writeFn func(net.Conn) error,
+) (*gatewayConn, error) {
+	for {
+		err := writeFn(gw.conn)
+		if err == nil {
+			err = c.waitAck(ctx, gw.ackCh, gw.errCh)
+		}
+		if err == nil {
+			return gw, nil
+		}
+		if ctx.Err() != nil {
+			return gw, ctx.Err()
+		}
+		if !c.failoverEnabled() {
+			return gw, fmt.Errorf("error waiting ACK for %s: %w", opDesc, err)
+		}
+		log.Printf("[Client] Gateway connection lost on %s for %s (%v). Failing over...", opDesc, gwInfo.ClientID, err)
+		gw.close()
+		var rErr error
+		gw, rErr = c.reconnectGateway(ctx, gwInfo, remainingBytes, false)
+		if rErr != nil {
+			return gw, fmt.Errorf("error waiting ACK for %s: %w", opDesc, rErr)
+		}
+	}
+}
+
 func (c *Client) waitAck(ctx context.Context, ackCh <-chan struct{}, errCh <-chan error) error {
 	select {
 	case <-ctx.Done():
@@ -260,8 +300,9 @@ func (c *Client) waitAck(ctx context.Context, ackCh <-chan struct{}, errCh <-cha
 }
 
 type rawBatchResult struct {
-	batch []model.RawArticle
-	err   error
+	batch     []model.RawArticle
+	diskBytes uint64
+	err       error
 }
 
 func (c *Client) streamDataset(ctx context.Context, gwInfo *GatewayInfo, gw *gatewayConn) (*gatewayConn, error) {
@@ -270,6 +311,7 @@ func (c *Client) streamDataset(ctx context.Context, gwInfo *GatewayInfo, gw *gat
 
 	batchCount := 0
 	totalArticles := 0
+	var consumedBytes uint64
 
 	// Prefetch channel with capacity 1: concurrently reads and decompresses the next batch
 	// from disk while the current batch is being sent and waiting for ACK from the Gateway.
@@ -294,8 +336,12 @@ func (c *Client) streamDataset(ctx context.Context, gwInfo *GatewayInfo, gw *gat
 			}
 
 			if len(batch) > 0 {
+				var diskBytes uint64
+				if pr, ok := c.reader.(interface{ LastBatchDiskBytes() uint64 }); ok {
+					diskBytes = pr.LastBatchDiskBytes()
+				}
 				select {
-				case prefetchCh <- rawBatchResult{batch: batch}:
+				case prefetchCh <- rawBatchResult{batch: batch, diskBytes: diskBytes}:
 				case <-ctx.Done():
 					return
 				}
@@ -315,28 +361,21 @@ func (c *Client) streamDataset(ctx context.Context, gwInfo *GatewayInfo, gw *gat
 		batchCount++
 		totalArticles += len(batch)
 
-		for {
-			err := external.WriteArticleBatch(gw.conn, batch)
-			if err == nil {
-				err = c.waitAck(ctx, gw.ackCh, gw.errCh)
-			}
-			if err == nil {
-				break
-			}
-			if ctx.Err() != nil {
-				return gw, ctx.Err()
-			}
-			if !c.failoverEnabled() {
-				return gw, fmt.Errorf("error sending/waiting ACK for batch %d: %w", batchCount, err)
-			}
-			log.Printf("[Client] Gateway connection lost on batch %d for %s (%v). Failing over...", batchCount, gwInfo.ClientID, err)
-			gw.close()
-			var rErr error
-			gw, rErr = c.reconnectGateway(ctx, gwInfo, false)
-			if rErr != nil {
-				return gw, fmt.Errorf("error waiting ACK for batch %d: %w", batchCount, rErr)
-			}
+		var err error
+		gw, err = c.sendWithFailover(
+			ctx,
+			gwInfo,
+			gw,
+			c.remainingBytes(consumedBytes, false),
+			fmt.Sprintf("batch %d", batchCount),
+			func(conn net.Conn) error {
+				return external.WriteArticleBatch(conn, batch, item.diskBytes)
+			},
+		)
+		if err != nil {
+			return gw, err
 		}
+		consumedBytes += item.diskBytes
 
 		if batchCount%200 == 0 {
 			log.Printf("[Client] Progress: sent %d articles in %d batches...", totalArticles, batchCount)
@@ -345,27 +384,12 @@ func (c *Client) streamDataset(ctx context.Context, gwInfo *GatewayInfo, gw *gat
 
 	log.Printf("[Client] Sent %d articles in %d batches. Sending EndOfRecords...", totalArticles, batchCount)
 
-	for {
-		err := external.WriteEndOfRecords(gw.conn)
-		if err == nil {
-			err = c.waitAck(ctx, gw.ackCh, gw.errCh)
-		}
-		if err == nil {
-			break
-		}
-		if ctx.Err() != nil {
-			return gw, ctx.Err()
-		}
-		if !c.failoverEnabled() {
-			return gw, fmt.Errorf("error waiting ACK for EndOfRecords: %w", err)
-		}
-		log.Printf("[Client] Gateway connection lost on EndOfRecords for %s (%v). Failing over...", gwInfo.ClientID, err)
-		gw.close()
-		var rErr error
-		gw, rErr = c.reconnectGateway(ctx, gwInfo, false)
-		if rErr != nil {
-			return gw, fmt.Errorf("error waiting ACK for EndOfRecords: %w", rErr)
-		}
+	var err error
+	gw, err = c.sendWithFailover(ctx, gwInfo, gw, 0, "EndOfRecords", func(conn net.Conn) error {
+		return external.WriteEndOfRecords(conn)
+	})
+	if err != nil {
+		return gw, err
 	}
 
 	log.Printf("[Client] EndOfRecords acknowledged by Gateway")

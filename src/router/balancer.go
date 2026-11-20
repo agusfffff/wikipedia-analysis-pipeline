@@ -9,8 +9,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 
+	"tp-wikimedia/common/messageprotocol/external"
 	"tp-wikimedia/common/state"
 )
 
@@ -21,13 +24,93 @@ type GatewayEndpoint struct {
 	Port uint32
 }
 
-// LoadBalancer implements thread-safe Round-Robin gateway selection with
-// optional health probing and disk persistence of the Round-Robin counter.
+// ProbeSession represents an open transactional load probe to a Gateway.
+// The Gateway holds its probe lock until Commit or Release is called (or timeout).
+type ProbeSession struct {
+	Endpoint       GatewayEndpoint
+	GatewayIndex   uint64
+	RemainingBytes uint64
+	ActiveClients  uint32
+	Commit         func(clientID string, estimatedBytes uint64) error
+	Release        func()
+}
+
+// ProbeFunc opens a transactional load probe to the given Gateway endpoint.
+type ProbeFunc func(GatewayEndpoint) (*ProbeSession, error)
+
+// DialGatewayProbe opens a TCP probe transaction against a live Gateway endpoint.
+func DialGatewayProbe(ep GatewayEndpoint) (*ProbeSession, error) {
+	addr := net.JoinHostPort(ep.Host, strconv.FormatUint(uint64(ep.Port), 10))
+	conn, err := net.DialTimeout("tcp", addr, 500*time.Millisecond)
+	if err != nil {
+		return nil, err
+	}
+	_ = conn.SetDeadline(time.Now().Add(500 * time.Millisecond))
+
+	if err := external.WriteRouterStatusProbe(conn); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+
+	msgType, err := external.ReadMsgType(conn)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if msgType != external.MsgRouterStatusResponse {
+		_ = conn.Close()
+		return nil, fmt.Errorf("unexpected probe response type %v from %s", msgType, ep.ID)
+	}
+
+	remBytes, activeClients, err := external.ReadRouterStatusResponse(conn)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+
+	var closeOnce sync.Once
+	return &ProbeSession{
+		Endpoint:       ep,
+		RemainingBytes: remBytes,
+		ActiveClients:  activeClients,
+		Commit: func(clientID string, estimatedBytes uint64) error {
+			var commitErr error
+			closeOnce.Do(func() {
+				defer conn.Close()
+				if err := external.WriteRouterProbeDecision(conn, true, clientID, estimatedBytes); err != nil {
+					commitErr = err
+					return
+				}
+				ackType, err := external.ReadMsgType(conn)
+				if err != nil {
+					commitErr = err
+					return
+				}
+				if ackType != external.MsgAck {
+					commitErr = fmt.Errorf("expected MsgAck on probe commit, got %v", ackType)
+				}
+			})
+			return commitErr
+		},
+		Release: func() {
+			closeOnce.Do(func() {
+				_ = external.WriteRouterProbeDecision(conn, false, "", 0)
+				_ = conn.Close()
+			})
+		},
+	}, nil
+}
+
+// LoadBalancer implements thread-safe gateway selection supporting transactional
+// Least-Work-Remaining load balancing with Round-Robin tie-breaking and disk persistence.
 type LoadBalancer struct {
 	gateways    []GatewayEndpoint
 	counter     uint64
+	replicaID   int
 	healthCheck func(GatewayEndpoint) bool
+	probeFunc   ProbeFunc
 	statePath   string
+	assignMu    sync.Mutex
 }
 
 // ParseGatewayList parses a comma-separated list of gateway addresses (e.g., "gateway_1:8001,gateway_2:8002").
@@ -84,6 +167,18 @@ func NewLoadBalancer(gateways []GatewayEndpoint) (*LoadBalancer, error) {
 	return &LoadBalancer{gateways: gateways}, nil
 }
 
+// SetReplicaID configures this Router instance's replica ID so multiple Routers
+// generate disjoint client IDs and offset their initial Round-Robin tie-breaker.
+func (b *LoadBalancer) SetReplicaID(id int) {
+	if id <= 0 {
+		id = 1
+	}
+	b.replicaID = id
+	if b.statePath == "" {
+		atomic.StoreUint64(&b.counter, uint64(id-1))
+	}
+}
+
 // EnablePersistence loads any previously saved Round-Robin counter from dir
 // and configures the balancer to persist counter updates to disk.
 func (b *LoadBalancer) EnablePersistence(dir string) error {
@@ -118,22 +213,40 @@ func (b *LoadBalancer) SetHealthCheck(fn func(GatewayEndpoint) bool) {
 	b.healthCheck = fn
 }
 
-func generateRandomID() string {
+// SetLoadProbe configures the transactional load probe used to query and reserve
+// capacity on Gateways based on remaining work in bytes.
+func (b *LoadBalancer) SetLoadProbe(fn ProbeFunc) {
+	b.probeFunc = fn
+}
+
+func (b *LoadBalancer) generateRandomID() string {
+	if b.replicaID > 0 {
+		return fmt.Sprintf("r%d-%08x", b.replicaID, rand.Uint32())
+	}
 	return fmt.Sprintf("%08x", rand.Uint32())
 }
 
-// AssignGateway selects the next available Gateway via Round-Robin.
-// If requestedClientID already carries a gateway prefix ("gw_1:client_1") from a
-// previous assignment, the full clientID is preserved so in-flight pipeline state
-// remains valid, and the balancer prefers a different healthy gateway if available.
+// AssignGateway selects a Gateway for requestedClientID with 0 estimated bytes.
 func (b *LoadBalancer) AssignGateway(requestedClientID string) (GatewayEndpoint, string, error) {
+	return b.AssignGatewayWithLoad(requestedClientID, 0)
+}
+
+// AssignGatewayWithLoad selects the optimal healthy Gateway for requestedClientID.
+// When SetLoadProbe is configured, it opens transactional probes to all Gateways in
+// canonical order, selects the Gateway with the lowest remaining bytes (breaking ties
+// by active client count and Round-Robin order), commits the client's estimatedBytes
+// reservation on the winner, and releases the remaining Gateways.
+func (b *LoadBalancer) AssignGatewayWithLoad(requestedClientID string, estimatedBytes uint64) (GatewayEndpoint, string, error) {
 	if len(b.gateways) == 0 {
 		return GatewayEndpoint{}, "", errors.New("no gateways configured")
 	}
 
+	b.assignMu.Lock()
+	defer b.assignMu.Unlock()
+
 	clientID := strings.TrimSpace(requestedClientID)
 	if clientID == "" {
-		clientID = generateRandomID()
+		clientID = b.generateRandomID()
 	}
 
 	prevGatewayID, _, hasPrefix := strings.Cut(clientID, ":")
@@ -142,6 +255,12 @@ func (b *LoadBalancer) AssignGateway(requestedClientID string) (GatewayEndpoint,
 	startIdx := atomic.AddUint64(&b.counter, 1) - 1
 	if b.statePath != "" {
 		_ = b.Flush()
+	}
+
+	if b.probeFunc != nil {
+		if selected, assignedID, ok := b.assignViaTransactionalProbe(clientID, prevGatewayID, hasPrefix, estimatedBytes, startIdx, n); ok {
+			return selected, assignedID, nil
+		}
 	}
 
 	var selected GatewayEndpoint
@@ -185,4 +304,77 @@ func (b *LoadBalancer) AssignGateway(requestedClientID string) (GatewayEndpoint,
 		assignedClientID = fmt.Sprintf("%s:%s", selected.ID, clientID)
 	}
 	return selected, assignedClientID, nil
+}
+
+func (b *LoadBalancer) assignViaTransactionalProbe(
+	clientID string,
+	prevGatewayID string,
+	hasPrefix bool,
+	estimatedBytes uint64,
+	startIdx uint64,
+	n uint64,
+) (GatewayEndpoint, string, bool) {
+	// Probe all gateways in canonical index order (0..n-1) so concurrent Routers
+	// acquire Gateway probe locks in the exact same sequence and never deadlock.
+	probes := make([]*ProbeSession, 0, len(b.gateways))
+	defer func() {
+		for _, p := range probes {
+			if p.Release != nil {
+				p.Release()
+			}
+		}
+	}()
+
+	for idx, ep := range b.gateways {
+		ps, err := b.probeFunc(ep)
+		if err != nil || ps == nil {
+			continue
+		}
+		ps.GatewayIndex = uint64(idx)
+		probes = append(probes, ps)
+	}
+	if len(probes) == 0 {
+		return GatewayEndpoint{}, "", false
+	}
+
+	best := probes[0]
+	for _, cand := range probes[1:] {
+		if isBetterProbeCandidate(cand, best, prevGatewayID, hasPrefix, startIdx, n) {
+			best = cand
+		}
+	}
+
+	assignedClientID := clientID
+	if !hasPrefix {
+		assignedClientID = fmt.Sprintf("%s:%s", best.Endpoint.ID, clientID)
+	}
+
+	if best.Commit != nil {
+		if err := best.Commit(assignedClientID, estimatedBytes); err != nil {
+			log.Printf("[Router] Probe commit to %s failed (%v); releasing", best.Endpoint.ID, err)
+			return GatewayEndpoint{}, "", false
+		}
+	}
+	// Mark winner's Release as nil so the defer only releases non-winners.
+	best.Release = nil
+	return best.Endpoint, assignedClientID, true
+}
+
+func isBetterProbeCandidate(cand, best *ProbeSession, prevGatewayID string, hasPrefix bool, startIdx, n uint64) bool {
+	if cand.RemainingBytes != best.RemainingBytes {
+		return cand.RemainingBytes < best.RemainingBytes
+	}
+	if cand.ActiveClients != best.ActiveClients {
+		return cand.ActiveClients < best.ActiveClients
+	}
+	if hasPrefix {
+		candIsPrev := cand.Endpoint.ID == prevGatewayID
+		bestIsPrev := best.Endpoint.ID == prevGatewayID
+		if candIsPrev != bestIsPrev {
+			return !candIsPrev
+		}
+	}
+	candDist := (cand.GatewayIndex + n - (startIdx % n)) % n
+	bestDist := (best.GatewayIndex + n - (startIdx % n)) % n
+	return candDist < bestDist
 }

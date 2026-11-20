@@ -402,4 +402,46 @@ func TestExternal_ClientHandshake(t *testing.T) {
 	}
 }
 
+func TestExternal_RouterTransactionalProbe(t *testing.T) {
+	var buf bytes.Buffer
+
+	if err := external.WriteRouterRequestGateway(&buf, "c1", 1048576); err != nil {
+		t.Fatalf("WriteRouterRequestGateway with load failed: %v", err)
+	}
+	mt, err := external.ReadMsgType(&buf)
+	if err != nil || mt != external.MsgRouterRequestGateway {
+		t.Fatalf("ReadMsgType failed: %v, %v", mt, err)
+	}
+	cid, est, err := external.ReadRouterRequestGatewayWithLoad(&buf)
+	if err != nil || cid != "c1" || est != 1048576 {
+		t.Fatalf("ReadRouterRequestGatewayWithLoad = (%q, %d, %v), want (c1, 1048576, nil)", cid, est, err)
+	}
+
+	buf.Reset()
+	if err := external.WriteRouterStatusResponse(&buf, 524288, 3); err != nil {
+		t.Fatalf("WriteRouterStatusResponse failed: %v", err)
+	}
+	mt, err = external.ReadMsgType(&buf)
+	if err != nil || mt != external.MsgRouterStatusResponse {
+		t.Fatalf("ReadMsgType status response failed: %v, %v", mt, err)
+	}
+	rem, act, err := external.ReadRouterStatusResponse(&buf)
+	if err != nil || rem != 524288 || act != 3 {
+		t.Fatalf("ReadRouterStatusResponse = (%d, %d, %v), want (524288, 3, nil)", rem, act, err)
+	}
+
+	buf.Reset()
+	if err := external.WriteRouterProbeDecision(&buf, true, "gw1:c1", 1048576); err != nil {
+		t.Fatalf("WriteRouterProbeDecision failed: %v", err)
+	}
+	mt, err = external.ReadMsgType(&buf)
+	if err != nil || mt != external.MsgRouterProbeDecision {
+		t.Fatalf("ReadMsgType probe decision failed: %v, %v", mt, err)
+	}
+	commit, dCid, dEst, err := external.ReadRouterProbeDecision(&buf)
+	if err != nil || !commit || dCid != "gw1:c1" || dEst != 1048576 {
+		t.Fatalf("ReadRouterProbeDecision = (%v, %q, %d, %v)", commit, dCid, dEst, err)
+	}
+}
+
 

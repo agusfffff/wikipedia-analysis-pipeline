@@ -35,13 +35,7 @@ func NewIngestionHandler(publisher middleware.Middleware, sourceID string, sm ..
 // It terminates when MsgEndOfRecords is received and forwarded as an EOF message
 // announcing the total amount of batches published.
 func (h *IngestionHandler) HandleClientIngestion(session *ClientSession, alreadySent int) error {
-	if uint32(alreadySent) > session.SentBatches() {
-		session.queriesMu.Lock()
-		if uint32(alreadySent) > session.sentBatches {
-			session.sentBatches = uint32(alreadySent)
-		}
-		session.queriesMu.Unlock()
-	}
+	session.EnsureSentBatchesAtLeast(uint32(alreadySent))
 
 	reader := io.Reader(session.Conn)
 	if session.Reader != nil {
@@ -80,12 +74,12 @@ func (h *IngestionHandler) HandleClientIngestion(session *ClientSession, already
 
 		switch msgType {
 		case external.MsgArticleBatch:
-			rawArticles, err := external.ReadArticleBatch(reader)
+			rawArticles, batchDiskBytes, err := external.ReadArticleBatchWithProgress(reader)
 			if err != nil {
 				session.EndBatch()
 				return fmt.Errorf("error reading article batch from client %s: %w", session.ID, err)
 			}
-			err = h.ProcessBatch(session, rawArticles)
+			err = h.ProcessBatch(session, rawArticles, batchDiskBytes)
 			session.EndBatch()
 			if err != nil {
 				return err
@@ -131,7 +125,7 @@ func (h *IngestionHandler) HandleClientIngestion(session *ClientSession, already
 }
 
 // ProcessBatch projects raw articles to pipeline format, publishes to RabbitMQ, and returns an ACK to the client.
-func (h *IngestionHandler) ProcessBatch(session *ClientSession, rawArticles []model.RawArticle) error {
+func (h *IngestionHandler) ProcessBatch(session *ClientSession, rawArticles []model.RawArticle, batchDiskBytes ...uint64) error {
 	articles := make([]model.Article, len(rawArticles))
 	for i := range rawArticles {
 		articles[i] = rawArticles[i].ToArticle()
@@ -146,7 +140,7 @@ func (h *IngestionHandler) ProcessBatch(session *ClientSession, rawArticles []mo
 		return fmt.Errorf("error publishing article batch for client %s: %w", session.ID, err)
 	}
 
-	if _, shouldSync := session.RecordBatchSent(); shouldSync && h.sessionManager != nil {
+	if _, shouldSync := session.RecordBatchSent(batchDiskBytes...); shouldSync && h.sessionManager != nil {
 		h.sessionManager.SyncSession(session)
 	}
 
