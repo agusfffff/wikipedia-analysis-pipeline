@@ -57,6 +57,16 @@ func loadConfig() (count_words.CountWordsConfig, error) {
 		return count_words.CountWordsConfig{}, errors.New("PARSER_QUANTITY environment variable is required and must be a positive number")
 	}
 
+	sumQ5Quantity, err := strconv.Atoi(os.Getenv("SUM_Q5_QUANTITY"))
+	if err != nil || sumQ5Quantity <= 0 {
+		return count_words.CountWordsConfig{}, errors.New("SUM_Q5_QUANTITY environment variable is required and must be a positive number")
+	}
+
+	filterQ5Quantity, err := strconv.Atoi(os.Getenv("FILTER_Q5_QUANTITY"))
+	if err != nil || filterQ5Quantity <= 0 {
+		return count_words.CountWordsConfig{}, errors.New("FILTER_Q5_QUANTITY environment variable is required and must be a positive number")
+	}
+
 	return count_words.CountWordsConfig{
 		Id:               id,
 		MomHost:          momHost,
@@ -67,6 +77,8 @@ func loadConfig() (count_words.CountWordsConfig, error) {
 		Queue2021:        queue2021,
 		CountWordsPrefix: countWordsPrefix,
 		Parsers:          parsers,
+		SumQ5Quantity:    sumQ5Quantity,
+		FilterQ5Quantity: filterQ5Quantity,
 	}, nil
 }
 

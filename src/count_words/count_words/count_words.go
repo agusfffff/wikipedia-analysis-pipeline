@@ -1,10 +1,8 @@
 package count_words
 
 import (
-	"fmt"
 	"log/slog"
 	"path/filepath"
-	"strconv"
 	"sync"
 
 	"tp-wikimedia/common/messageprotocol/inner"
@@ -28,31 +26,14 @@ type CountWordsConfig struct {
 	Queue2021        string
 	CountWordsPrefix string
 	Parsers          int
+	SumQ5Quantity    int
+	FilterQ5Quantity int
 }
 
-type persistedCount struct {
-	Sent2020 uint32
-	Sent2021 uint32
-}
-
-func encodePersistedCount(w *state.Writer, p persistedCount) {
-	w.WriteUint32(p.Sent2020)
-	w.WriteUint32(p.Sent2021)
-}
-
-func decodePersistedCount(r *state.Reader) persistedCount {
-	return persistedCount{
-		Sent2020: r.ReadUint32(),
-		Sent2021: r.ReadUint32(),
-	}
-}
-
-// partial is the state of a client
+// partial holds the client's open 2021 queue; the queue itself lives in the
+// broker, so it is reopened on the client's next batch after a restart
 type partial struct {
 	queue2021 middleware.Middleware
-	sent2020  uint32
-	sent2021  uint32
-	dirty     uint32
 }
 
 type CountWords struct {
@@ -63,7 +44,6 @@ type CountWords struct {
 	queue2020       middleware.Middleware
 	mu              sync.Mutex
 	tracker         *stagesync.Tracker
-	partialsStore   *state.ClientStore[persistedCount]
 	clientPartials  map[string]*partial
 	createQueue2021 QueueFactory
 }
@@ -77,19 +57,6 @@ func NewCountWords(config CountWordsConfig, createQueue2021 QueueFactory, inputE
 		slog.Error("failed to load stagesync state, starting fresh", "err", err)
 		tracker = stagesync.New(config.Id, config.Parsers)
 	}
-	partialsStore := state.NewClientStore[persistedCount](filepath.Join(dir, "partials"), encodePersistedCount, decodePersistedCount)
-	clientPartials := make(map[string]*partial)
-	if loaded, err := partialsStore.LoadAll(); err == nil {
-		for cid, snap := range loaded {
-			clientPartials[cid] = &partial{
-				sent2020: snap.Sent2020,
-				sent2021: snap.Sent2021,
-			}
-		}
-		if len(clientPartials) > 0 {
-			slog.Info("recovered count_words partials from disk", "clients", len(clientPartials))
-		}
-	}
 	return &CountWords{
 		id:              config.Id,
 		parsers:         config.Parsers,
@@ -97,8 +64,7 @@ func NewCountWords(config CountWordsConfig, createQueue2021 QueueFactory, inputE
 		controlExchange: controlExchange,
 		queue2020:       queue2020,
 		tracker:         tracker,
-		partialsStore:   partialsStore,
-		clientPartials:  clientPartials,
+		clientPartials:  make(map[string]*partial),
 		createQueue2021: createQueue2021,
 	}
 }
@@ -107,33 +73,16 @@ func (countwords *CountWords) Run() error {
 	defer countwords.closeAll()
 	defer countwords.flushState()
 	shutdown.StopConsumingOnSignal(countwords.inputExchange)
-	shutdown.StopConsumingOnSignal(countwords.controlExchange)
-
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		err := countwords.controlExchange.StartConsuming(func(msg middleware.Message, ack, nack func()) {
-			countwords.handleControlMessage(msg, ack, nack)
-		})
-		if err != nil {
-			slog.Error("While consuming control exchange", "err", err)
-		}
-	}()
 
 	err := countwords.inputExchange.StartConsuming(func(msg middleware.Message, ack, nack func()) {
 		countwords.handleMessage(msg, ack, nack)
 	})
 
-	if stopErr := countwords.controlExchange.StopConsuming(); stopErr != nil {
-		slog.Error("While stopping control consumer", "err", stopErr)
-	}
-	wg.Wait()
 	return err
 }
 
 func (countwords *CountWords) handleMessage(msg middleware.Message, ack func(), nack func()) {
-	clientId, origin, items, isEOF, expected, err := inner.DeserializeWordsBatch(&msg)
+	clientId, origin, items, isEOF, _, err := inner.DeserializeWordsBatch(&msg)
 	if err != nil {
 		slog.Error("While deserializing words batch", "client", clientId, "err", err)
 		ack()
@@ -141,108 +90,17 @@ func (countwords *CountWords) handleMessage(msg middleware.Message, ack func(), 
 	}
 	slog.Debug("batch received", "client", clientId, "origin", origin, "eof", isEOF, "articles", len(items))
 
-	if isEOF {
-		slog.Info("EOF received", "client", clientId, "expected", expected, "origin", origin)
-		// each Tokenizer replica sends its own EOF, so origin deduplicates redeliveries
-		res := countwords.tracker.RecordUpstreamEOF(clientId, strconv.Itoa(origin), expected)
-		err = countwords.act(clientId, res)
-	} else {
-		err = countwords.handleDataMessage(clientId, items)
-		if err == nil {
-			res := countwords.tracker.RecordData(clientId)
-			err = countwords.act(clientId, res)
-		}
+	err = countwords.handleDataMessage(clientId, items)
+	if err == nil {
+		countwords.tracker.RecordData(clientId)
 	}
+
 	if err != nil {
 		slog.Error("While handling count words batch", "client", clientId, "err", err)
 		nack()
 		return
 	}
 	ack()
-}
-
-// handle the reports that every replica publishes with its received count
-func (countwords *CountWords) handleControlMessage(msg middleware.Message, ack func(), nack func()) {
-	clientId, replicaId, received, eofs, expected, err := inner.DeserializeStageEOF(&msg)
-	if err != nil {
-		slog.Error("While deserializing eof", "client", clientId, "err", err)
-		ack()
-		return
-	}
-	slog.Debug("report received", "client", clientId, "origin", replicaId, "received", received, "eofs", eofs, "expected", expected)
-
-	res := countwords.tracker.HandleReport(clientId, stagesync.Report{ReplicaID: replicaId, Received: received, Eofs: eofs, Expected: expected})
-	if err := countwords.act(clientId, res); err != nil {
-		slog.Error("While handling control message", "err", err)
-		nack()
-		return
-	}
-	ack()
-}
-
-// act publishes the report broadcast and, when the tracker closed the client,
-// this replica's EOFs to both queues with its batch counts.
-func (countwords *CountWords) act(clientId string, res stagesync.Result) error {
-	if res.Broadcast != nil {
-		if err := countwords.sendReport(clientId, res.Broadcast); err != nil {
-			return fmt.Errorf("while sending report: %w", err)
-		}
-	}
-	if !res.Closed {
-		return nil
-	}
-
-	countwords.mu.Lock()
-	p, err := countwords.getPartial(clientId)
-	if err != nil {
-		countwords.mu.Unlock()
-		return err
-	}
-	slog.Info("client flushed", "client", clientId, "sent2020", p.sent2020, "sent2021", p.sent2021)
-	sent2020, sent2021 := p.sent2020, p.sent2021
-	queue2021 := p.queue2021
-	countwords.mu.Unlock()
-
-	if err := countwords.sendEOFs(clientId, queue2021, sent2020, sent2021); err != nil {
-		return err
-	}
-	if err := queue2021.Close(); err != nil {
-		slog.Error("While closing 2021 queue", "client", clientId, "err", err)
-	}
-
-	countwords.mu.Lock()
-	_ = countwords.partialsStore.Drop(clientId)
-	delete(countwords.clientPartials, clientId)
-	countwords.mu.Unlock()
-	countwords.tracker.Finish(clientId)
-	return nil
-}
-
-// publishes the count to every replica (including this one)
-func (countwords *CountWords) sendReport(clientId string, r *stagesync.Report) error {
-	message, err := inner.SerializeStageEOF(clientId, r.ReplicaID, r.Received, r.Eofs, r.Expected)
-	if err != nil {
-		return err
-	}
-
-	return countwords.controlExchange.SendWithKey(*message, ControlEOFKey)
-}
-
-// sends the EOF of this replica to both queues with the number of batches sent to each one
-func (countwords *CountWords) sendEOFs(clientId string, queue2021 middleware.Middleware, sent2020, sent2021 uint32) error {
-	msg, err := inner.SerializeCountWordsSum(clientId, countwords.id, 0, 0, true, sent2020)
-	if err != nil {
-		return err
-	}
-	if err := countwords.queue2020.Send(*msg); err != nil {
-		return err
-	}
-
-	msg, err = inner.SerializeCountWordsBatch(clientId, countwords.id, "2021", nil, true, sent2021)
-	if err != nil {
-		return err
-	}
-	return queue2021.Send(*msg)
 }
 
 func (countwords *CountWords) handleDataMessage(clientId string, items []inner.TokenizedArticle) error {
@@ -279,48 +137,26 @@ func (countwords *CountWords) handleDataMessage(clientId string, items []inner.T
 		}
 	}
 
-	if cant2020 > 0 {
-		msg, err := inner.SerializeCountWordsSum(clientId, countwords.id, int64(sum2020), int64(cant2020), false, 0)
-		if err != nil {
-			return err
-		}
-		if err := countwords.queue2020.Send(*msg); err != nil {
-			return err
-		}
-		p.sent2020++
+	msg, err := inner.SerializeCountWordsSum(clientId, countwords.id, int64(sum2020), int64(cant2020), false, 0)
+	if err != nil {
+		return err
+	}
+	if err := countwords.queue2020.Send(*msg); err != nil {
+		return err
 	}
 
-	if len(items2021) > 0 {
-		msg, err := inner.SerializeCountWordsBatch(clientId, countwords.id, "2021", items2021, false, 0)
-		if err != nil {
-			return err
-		}
-		if err := p.queue2021.Send(*msg); err != nil {
-			return err
-		}
-		p.sent2021++
+	msg, err = inner.SerializeCountWordsBatch(clientId, countwords.id, "2021", items2021, false, 0)
+	if err != nil {
+		return err
 	}
-	p.dirty++
-	if p.dirty >= stagesync.DefaultFlushEvery {
-		_ = countwords.partialsStore.Save(clientId, persistedCount{Sent2020: p.sent2020, Sent2021: p.sent2021})
-		p.dirty = 0
+	if err := p.queue2021.Send(*msg); err != nil {
+		return err
 	}
 
 	return nil
 }
 
 func (countwords *CountWords) flushState() {
-	countwords.mu.Lock()
-	for cid, p := range countwords.clientPartials {
-		if p.dirty == 0 {
-			continue
-		}
-		if err := countwords.partialsStore.Save(cid, persistedCount{Sent2020: p.sent2020, Sent2021: p.sent2021}); err != nil {
-			slog.Error("while saving count_words partial", "client", cid, "err", err)
-		}
-		p.dirty = 0
-	}
-	countwords.mu.Unlock()
 	if err := countwords.tracker.Flush(); err != nil {
 		slog.Error("while flushing tracker state", "err", err)
 	}

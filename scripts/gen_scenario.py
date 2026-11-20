@@ -318,6 +318,8 @@ def build_services(cfg):
             "QUEUE_2021=2021",
             "COUNT_WORDS_PREFIX=count_words",
             f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
+            f"SUM_Q5_QUANTITY={cfg['SUM_Q5_QUANTITY']}",
+            f"FILTER_Q5_QUANTITY={cfg['FILTER_Q5_QUANTITY']}",
             f"REPLICA_ID={i}",
             "LOG_LEVEL=info",
         ])
