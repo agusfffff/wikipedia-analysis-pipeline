@@ -17,27 +17,27 @@ func TestClassesOf(t *testing.T) {
 		{
 			name:     "pre2021 en with bio and abstract hits all three",
 			article:  model.Article{DateModified: "2020-12-31", Language: "en", Sections: `[{"name":"Biography"}]`, Abstract: "abs"},
-			expected: []articleClass{classQ1, classBio, classAbstract},
+			expected: []articleClass{ClassQ1, ClassBio, ClassAbstract},
 		},
 		{
 			name:     "2021 en bio with abstract is abstract only",
 			article:  model.Article{DateModified: "2021-01-01", Language: "en", Sections: `[{"name":"Biography"}]`, Abstract: "abs"},
-			expected: []articleClass{classAbstract},
+			expected: []articleClass{ClassAbstract},
 		},
 		{
 			name:     "pre2021 fr bio without abstract is bio only",
 			article:  model.Article{DateModified: "2020-01-01", Language: "fr", Sections: `[{"name":"Biographie"}]`, Abstract: ""},
-			expected: []articleClass{classBio},
+			expected: []articleClass{ClassBio},
 		},
 		{
 			name:     "pre2021 en without bio or abstract is q1 only",
 			article:  model.Article{DateModified: "2020-01-01", Language: "en", Sections: `[]`, Abstract: " "},
-			expected: []articleClass{classQ1},
+			expected: []articleClass{ClassQ1},
 		},
 		{
 			name:     "invalid sections json means no bio",
 			article:  model.Article{DateModified: "2020-01-01", Language: "en", Sections: "not json", Abstract: "abs"},
-			expected: []articleClass{classQ1, classAbstract},
+			expected: []articleClass{ClassQ1, ClassAbstract},
 		},
 		{
 			name:     "other language with abstract is not classified",
@@ -47,22 +47,22 @@ func TestClassesOf(t *testing.T) {
 		{
 			name:     "rfc3339 date format",
 			article:  model.Article{DateModified: "2020-06-01T10:00:00Z", Language: "en", Sections: `[]`, Abstract: "abs"},
-			expected: []articleClass{classQ1, classAbstract},
+			expected: []articleClass{ClassQ1, ClassAbstract},
 		},
 		{
 			name:     "epoch millis in 2020 is pre2021",
 			article:  model.Article{DateModified: "1577836800000", Language: "en", Sections: `[]`, Abstract: "abs"},
-			expected: []articleClass{classQ1, classAbstract},
+			expected: []articleClass{ClassQ1, ClassAbstract},
 		},
 		{
 			name:     "epoch millis in 2021 is not pre2021",
 			article:  model.Article{DateModified: "1609459200000", Language: "en", Sections: `[]`, Abstract: "abs"},
-			expected: []articleClass{classAbstract},
+			expected: []articleClass{ClassAbstract},
 		},
 		{
 			name:     "unparseable date means not pre2021",
 			article:  model.Article{DateModified: "fecha-rara", Language: "en", Sections: `[]`, Abstract: "abs"},
-			expected: []articleClass{classAbstract},
+			expected: []articleClass{ClassAbstract},
 		},
 	}
 
@@ -140,14 +140,14 @@ func TestPublishesOneBatchPerClass(t *testing.T) {
 	input.Deliver(*batch)
 
 	wantGroups := map[articleClass][]model.Article{
-		classQ1:       {project(classQ1, articles[0]), project(classQ1, articles[2])},
-		classBio:      {project(classBio, articles[0])},
-		classAbstract: {project(classAbstract, articles[0]), project(classAbstract, articles[1]), project(classAbstract, articles[2])},
+		ClassQ1:       {project(ClassQ1, articles[0]), project(ClassQ1, articles[2])},
+		ClassBio:      {project(ClassBio, articles[0])},
+		ClassAbstract: {project(ClassAbstract, articles[0]), project(ClassAbstract, articles[1]), project(ClassAbstract, articles[2])},
 	}
 	fakes := map[articleClass]*middlewaretest.FakeMiddleware{
-		classQ1:       q1,
-		classBio:      q2,
-		classAbstract: q3,
+		ClassQ1:       q1,
+		ClassBio:      q2,
+		ClassAbstract: q3,
 	}
 
 	for class, fake := range fakes {

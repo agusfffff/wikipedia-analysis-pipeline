@@ -31,19 +31,19 @@ var bioSectionNames = map[string]bool{
 type articleClass int
 
 const (
-	classQ1 articleClass = iota
-	classBio
-	classAbstract
+	ClassQ1 articleClass = iota
+	ClassBio
+	ClassAbstract
 	ClassCount
 )
 
 func (c articleClass) String() string {
 	switch c {
-	case classQ1:
+	case ClassQ1:
 		return "q1"
-	case classBio:
+	case ClassBio:
 		return "bio"
-	case classAbstract:
+	case ClassAbstract:
 		return "abstract"
 	}
 	return "unknown"
@@ -74,11 +74,11 @@ func decodeClassCounts(r *state.Reader) classCounts {
 
 func (c *classCounts) add(class articleClass) {
 	switch class {
-	case classQ1:
+	case ClassQ1:
 		c.Q1++
-	case classBio:
+	case ClassBio:
 		c.Bio++
-	case classAbstract:
+	case ClassAbstract:
 		c.Abstract++
 	}
 	c.dirty++
@@ -86,11 +86,11 @@ func (c *classCounts) add(class articleClass) {
 
 func (c *classCounts) get(class articleClass) uint32 {
 	switch class {
-	case classQ1:
+	case ClassQ1:
 		return c.Q1
-	case classBio:
+	case ClassBio:
 		return c.Bio
-	case classAbstract:
+	case ClassAbstract:
 		return c.Abstract
 	}
 	return 0
@@ -194,7 +194,7 @@ func (p *Parser) process(msg middleware.Message) error {
 // publishGroups classifies the batch and publishes one message per non-empty
 // query class, each in its own goroutine so the queues are fed in parallel.
 func (p *Parser) publishGroups(clientID string, articles []model.Article) error {
-	groups := groupByClass(articles)
+	groups := GroupByClass(articles)
 
 	// count before publishing so the counts are visible as soon as the
 	// messages could be consumed downstream
@@ -285,7 +285,7 @@ func (p *Parser) act(clientID string, res stagesync.Result) error {
 		c = &classCounts{}
 	}
 
-	slog.Info("client closed, publishing closure", "client", clientID, "q1", c.get(classQ1), "bio", c.get(classBio), "abstract", c.get(classAbstract))
+	slog.Info("client closed, publishing closure", "client", clientID, "q1", c.get(ClassQ1), "bio", c.get(ClassBio), "abstract", c.get(ClassAbstract))
 
 	closures := make([]func() error, 0, ClassCount)
 	for class := range ClassCount {
@@ -354,13 +354,13 @@ func classesOf(article model.Article) []articleClass {
 	pre2021 := modifiedBefore2021(article.DateModified)
 	var classes []articleClass
 	if pre2021 && article.Language == "en" {
-		classes = append(classes, classQ1)
+		classes = append(classes, ClassQ1)
 	}
 	if pre2021 && hasBioSection(article.Sections) {
-		classes = append(classes, classBio)
+		classes = append(classes, ClassBio)
 	}
 	if hasAbstract(article.Abstract) && (article.Language == "en" || article.Language == "fr") {
-		classes = append(classes, classAbstract)
+		classes = append(classes, ClassAbstract)
 	}
 	return classes
 }
@@ -369,11 +369,11 @@ func classesOf(article model.Article) []articleClass {
 // class consumes. Sections never leaves the parser: it only drives routing.
 func project(class articleClass, article model.Article) model.Article {
 	switch class {
-	case classQ1:
+	case ClassQ1:
 		return model.Article{URL: article.URL, DateModified: article.DateModified}
-	case classBio:
+	case ClassBio:
 		return model.Article{URL: article.URL, ImageURL: article.ImageURL, Name: article.Name}
-	case classAbstract:
+	case ClassAbstract:
 		return model.Article{
 			URL:          article.URL,
 			Language:     article.Language,
@@ -384,7 +384,8 @@ func project(class articleClass, article model.Article) model.Article {
 	return model.Article{}
 }
 
-func groupByClass(articles []model.Article) [ClassCount][]model.Article {
+// GroupByClass classifies a batch into the articles each query class receives.
+func GroupByClass(articles []model.Article) [ClassCount][]model.Article {
 	var groups [ClassCount][]model.Article
 	for _, article := range articles {
 		for _, class := range classesOf(article) {
