@@ -17,21 +17,25 @@ import (
 // PersistedSession holds the serializable progress of a client session across
 // gateway restarts and cross-gateway failovers.
 type PersistedSession struct {
-	ClientID         string
-	SentBatches      uint32
-	EstimatedBytes   uint64
-	ProcessedBytes   uint64
-	IngestionDone    bool
-	Finished         bool
-	CompletedQueries map[model.QueryID]bool
-	EndedReplicas    map[model.QueryID]map[int]bool
+	ClientID                string
+	SentBatches             uint32
+	BatchesByGateway        map[string]uint32
+	EstimatedBytes          uint64
+	ProcessedBytes          uint64
+	ProcessedBytesByGateway map[string]uint64
+	IngestionDone           bool
+	Finished                bool
+	CompletedQueries        map[model.QueryID]bool
+	EndedReplicas           map[model.QueryID]map[int]bool
 }
 
 func newPersistedSession(clientID string) PersistedSession {
 	return PersistedSession{
-		ClientID:         clientID,
-		CompletedQueries: make(map[model.QueryID]bool),
-		EndedReplicas:    make(map[model.QueryID]map[int]bool),
+		ClientID:                clientID,
+		BatchesByGateway:        make(map[string]uint32),
+		ProcessedBytesByGateway: make(map[string]uint64),
+		CompletedQueries:        make(map[model.QueryID]bool),
+		EndedReplicas:           make(map[model.QueryID]map[int]bool),
 	}
 }
 
@@ -42,20 +46,54 @@ func (p PersistedSession) Clone() PersistedSession {
 	return out
 }
 
-// Merge monotonically merges other into p.
+// Merge monotonically merges other into p using per-gateway G-Counters so concurrent
+// or delayed syncs across failovers never lose batch or byte increments.
 func (p *PersistedSession) Merge(other PersistedSession) {
 	if other.ClientID != "" {
 		p.ClientID = other.ClientID
 	}
+	if p.BatchesByGateway == nil {
+		p.BatchesByGateway = make(map[string]uint32, len(other.BatchesByGateway))
+	}
+	for gw, count := range other.BatchesByGateway {
+		if count > p.BatchesByGateway[gw] {
+			p.BatchesByGateway[gw] = count
+		}
+	}
+	var sumBatches uint32
+	for _, count := range p.BatchesByGateway {
+		sumBatches += count
+	}
 	if other.SentBatches > p.SentBatches {
 		p.SentBatches = other.SentBatches
 	}
+	if sumBatches > p.SentBatches {
+		p.SentBatches = sumBatches
+	}
+
 	if other.EstimatedBytes > p.EstimatedBytes {
 		p.EstimatedBytes = other.EstimatedBytes
+	}
+
+	if p.ProcessedBytesByGateway == nil {
+		p.ProcessedBytesByGateway = make(map[string]uint64, len(other.ProcessedBytesByGateway))
+	}
+	for gw, b := range other.ProcessedBytesByGateway {
+		if b > p.ProcessedBytesByGateway[gw] {
+			p.ProcessedBytesByGateway[gw] = b
+		}
+	}
+	var sumBytes uint64
+	for _, b := range p.ProcessedBytesByGateway {
+		sumBytes += b
 	}
 	if other.ProcessedBytes > p.ProcessedBytes {
 		p.ProcessedBytes = other.ProcessedBytes
 	}
+	if sumBytes > p.ProcessedBytes {
+		p.ProcessedBytes = sumBytes
+	}
+
 	if other.IngestionDone {
 		p.IngestionDone = true
 	}
@@ -104,6 +142,13 @@ func encodePersistedSession(w *state.Writer, p PersistedSession) {
 		w.WriteUint32(uint32(qid))
 		w.WriteMapIntBool(reps)
 	}
+
+	w.WriteMapStringUint32(p.BatchesByGateway)
+	w.WriteUint32(uint32(len(p.ProcessedBytesByGateway)))
+	for gw, b := range p.ProcessedBytesByGateway {
+		w.WriteString(gw)
+		w.WriteUint64(b)
+	}
 }
 
 func decodePersistedSession(r *state.Reader) PersistedSession {
@@ -121,6 +166,13 @@ func decodePersistedSession(r *state.Reader) PersistedSession {
 	for range r.ReadCount() {
 		qid := model.QueryID(r.ReadUint32())
 		p.EndedReplicas[qid] = r.ReadMapIntBool()
+	}
+	p.BatchesByGateway = r.ReadMapStringUint32()
+	nBytes := r.ReadCount()
+	p.ProcessedBytesByGateway = make(map[string]uint64, nBytes)
+	for range nBytes {
+		gw := r.ReadString()
+		p.ProcessedBytesByGateway[gw] = r.ReadUint64()
 	}
 	return p
 }
@@ -198,12 +250,46 @@ func (s *ClientSession) EnsureSentBatchesAtLeast(n uint32) {
 // RecordBatchSent increments the count of published article batches, adds batchBytes
 // to ProcessedBytes, and reports whether a periodic state sync should be flushed.
 func (s *ClientSession) RecordBatchSent(batchBytes ...uint64) (total uint32, shouldSync bool) {
+	return s.RecordBatchSentBy("", batchBytes...)
+}
+
+// RecordBatchSentBy increments this gateway replica's entry in the session's per-gateway
+// G-Counter (BatchesByGateway[gatewayID]) and updates total SentBatches and ProcessedBytes.
+func (s *ClientSession) RecordBatchSentBy(gatewayID string, batchBytes ...uint64) (total uint32, shouldSync bool) {
+	if gatewayID == "" {
+		gatewayID = "_default"
+	}
 	s.queriesMu.Lock()
 	defer s.queriesMu.Unlock()
-	s.state.SentBatches++
-	if len(batchBytes) > 0 {
-		s.state.ProcessedBytes += batchBytes[0]
+
+	if s.state.BatchesByGateway == nil {
+		s.state.BatchesByGateway = make(map[string]uint32)
 	}
+	s.state.BatchesByGateway[gatewayID]++
+	var sumBatches uint32
+	for _, c := range s.state.BatchesByGateway {
+		sumBatches += c
+	}
+	s.state.SentBatches++
+	if sumBatches > s.state.SentBatches {
+		s.state.SentBatches = sumBatches
+	}
+
+	if len(batchBytes) > 0 && batchBytes[0] > 0 {
+		if s.state.ProcessedBytesByGateway == nil {
+			s.state.ProcessedBytesByGateway = make(map[string]uint64)
+		}
+		s.state.ProcessedBytesByGateway[gatewayID] += batchBytes[0]
+		var sumBytes uint64
+		for _, b := range s.state.ProcessedBytesByGateway {
+			sumBytes += b
+		}
+		s.state.ProcessedBytes += batchBytes[0]
+		if sumBytes > s.state.ProcessedBytes {
+			s.state.ProcessedBytes = sumBytes
+		}
+	}
+
 	s.dirtyBatches++
 	if s.dirtyBatches >= stagesync.DefaultFlushEvery {
 		s.dirtyBatches = 0
@@ -241,6 +327,13 @@ func (s *ClientSession) IsIngestionDone() bool {
 	s.queriesMu.Lock()
 	defer s.queriesMu.Unlock()
 	return s.state.IngestionDone
+}
+
+// AllQueriesCompleted reports whether all 5 queries have already completed for this session.
+func (s *ClientSession) AllQueriesCompleted() bool {
+	s.queriesMu.Lock()
+	defer s.queriesMu.Unlock()
+	return s.state.Finished || len(s.state.CompletedQueries) >= 5
 }
 
 // BeginBatch marks that an ingestion message is actively being read/processed so

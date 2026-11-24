@@ -297,6 +297,13 @@ func (s *Server) handleClient(conn net.Conn) {
 
 	log.Printf("[Gateway %s] Ingestion completed for client %s. Awaiting query results...", s.config.GatewayID, clientID)
 
+	if session.AllQueriesCompleted() {
+		_ = session.WriteSafe(external.WriteEndOfClient)
+		session.DeleteResultsQueue()
+		s.sessionManager.Remove(clientID)
+		return
+	}
+
 	// While waiting for query results, detect if client terminates or disconnects prematurely
 	disconnectCh := make(chan struct{})
 	go func() {
@@ -429,4 +436,7 @@ func main() {
 	if err := server.Start(); err != nil && !errors.Is(err, net.ErrClosed) {
 		log.Printf("[Gateway %s] Server exited with error: %v", cfg.GatewayID, err)
 	}
+	// Ensure graceful Shutdown() completes (draining in-flight batches and flushing
+	// session state to disk and peer gateways) before main() exits the process.
+	server.Shutdown()
 }
