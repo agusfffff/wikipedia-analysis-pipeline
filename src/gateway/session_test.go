@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
+	"net"
 	"testing"
 
+	"tp-wikimedia/common/messageprotocol/external"
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware/middlewaretest"
 	"tp-wikimedia/common/model"
@@ -155,5 +158,79 @@ func TestSessionManagerReservationAndRemainingLoad(t *testing.T) {
 	rem, active = sm.RemainingLoad()
 	if rem != 0 || active != 1 {
 		t.Fatalf("after MarkIngestionDone: RemainingLoad = (%d, %d), want (0, 1)", rem, active)
+	}
+}
+
+func TestResultHandlerDeduplicatesSequencedResultBatchesAcrossFailover(t *testing.T) {
+	controlBus := middlewaretest.New()
+	sm1 := NewSessionManager()
+	_ = sm1.EnablePersistence(t.TempDir(), controlBus)
+	rh1 := NewResultHandler(sm1)
+
+	c1, s1Conn := net.Pipe()
+	defer c1.Close()
+	defer s1Conn.Close()
+
+	var payloadBuf bytes.Buffer
+	_ = external.WriteResultQ1(&payloadBuf, &model.Q1Result{URL: "https://wiki/1", DateModified: "2020-01-01"})
+
+	msg, err := inner.SerializeQueryResultWithSeq("gw1:c1", model.Query1, 2, 5, false, payloadBuf.String())
+	if err != nil {
+		t.Fatalf("SerializeQueryResultWithSeq failed: %v", err)
+	}
+
+	sm1.Register("gw1:c1", s1Conn)
+
+	readErrCh := make(chan error, 1)
+	go func() {
+		mt, err := external.ReadMsgType(c1)
+		if err != nil || mt != external.MsgResultBatch {
+			readErrCh <- err
+			return
+		}
+		qid, pid, seq, _, err := external.ReadResultBatch(c1)
+		if err != nil || qid != uint32(model.Query1) || pid != 2 || seq != 5 {
+			readErrCh <- err
+			return
+		}
+		readErrCh <- nil
+	}()
+
+	// First delivery writes MsgResultBatch and broadcasts sync
+	if err := rh1.ProcessResultMessage(*msg); err != nil {
+		t.Fatalf("first ProcessResultMessage failed: %v", err)
+	}
+	if err := <-readErrCh; err != nil {
+		t.Fatalf("client pipe read failed: %v", err)
+	}
+
+	// Duplicate delivery on same gateway is skipped without writing to socket
+	if err := rh1.ProcessResultMessage(*msg); err != nil {
+		t.Fatalf("duplicate ProcessResultMessage failed: %v", err)
+	}
+
+	// Simulate failover to Gateway 2 receiving the control sync
+	sent := controlBus.GetSent()
+	if len(sent) == 0 {
+		t.Fatal("expected gateway_control sync after result batch delivery")
+	}
+	snap, err := DeserializeSessionSync(sent[len(sent)-1].Msg)
+	if err != nil {
+		t.Fatalf("DeserializeSessionSync failed: %v", err)
+	}
+
+	sm2 := NewSessionManager()
+	_ = sm2.EnablePersistence(t.TempDir(), nil)
+	sm2.ApplyRemoteSync(snap)
+	rh2 := NewResultHandler(sm2)
+
+	c2, s2Conn := net.Pipe()
+	defer c2.Close()
+	defer s2Conn.Close()
+	sm2.Register("gw1:c1", s2Conn)
+
+	// Redelivery on Gateway 2 must also be skipped without writing to s2Conn!
+	if err := rh2.ProcessResultMessage(*msg); err != nil {
+		t.Fatalf("failover duplicate ProcessResultMessage failed: %v", err)
 	}
 }

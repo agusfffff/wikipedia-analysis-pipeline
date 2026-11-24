@@ -23,7 +23,7 @@ func NewResultHandler(sm *SessionManager) *ResultHandler {
 
 // ProcessResultMessage deserializes a query result from RabbitMQ and forwards it to the client.
 func (h *ResultHandler) ProcessResultMessage(msg middleware.Message) error {
-	clientID, queryID, isEnd, payload, err := inner.DeserializeQueryResult(&msg)
+	clientID, queryID, producerID, seqNum, isEnd, payload, err := inner.DeserializeQueryResultWithSeq(&msg)
 	if err != nil {
 		return fmt.Errorf("error deserializing query result message: %w", err)
 	}
@@ -45,8 +45,15 @@ func (h *ResultHandler) ProcessResultMessage(msg middleware.Message) error {
 		return nil
 	}
 
-	// Direct passthrough of result bytes to the client socket
+	if session.IsResultBatchDelivered(queryID, producerID, seqNum) {
+		return nil
+	}
+
 	err = session.WriteSafe(func(w io.Writer) error {
+		if seqNum > 0 {
+			return external.WriteResultBatch(w, uint32(queryID), uint32(producerID), seqNum, []byte(payload))
+		}
+		// Unsequenced legacy payload passthrough
 		_, writeErr := w.Write([]byte(payload))
 		return writeErr
 	})
@@ -54,6 +61,13 @@ func (h *ResultHandler) ProcessResultMessage(msg middleware.Message) error {
 		log.Printf("[Gateway] Failed to stream result to %s: %v. Removing session.", session.ID, err)
 		h.sessionManager.Remove(session.ID)
 		return err
+	}
+
+	if seqNum > 0 {
+		session.MarkResultBatchDelivered(queryID, producerID, seqNum)
+		if h.sessionManager != nil {
+			h.sessionManager.SyncSession(session)
+		}
 	}
 
 	return nil
