@@ -297,6 +297,13 @@ func (s *Server) handleClient(conn net.Conn) {
 
 	log.Printf("[Gateway %s] Ingestion completed for client %s. Awaiting query results...", s.config.GatewayID, clientID)
 
+	if session.AllQueriesCompleted() {
+		_ = session.WriteSafe(external.WriteEndOfClient)
+		session.DeleteResultsQueue()
+		s.sessionManager.Remove(clientID)
+		return
+	}
+
 	// While waiting for query results, detect if client terminates or disconnects prematurely
 	disconnectCh := make(chan struct{})
 	go func() {

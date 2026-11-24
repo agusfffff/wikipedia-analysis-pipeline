@@ -329,6 +329,13 @@ func (s *ClientSession) IsIngestionDone() bool {
 	return s.state.IngestionDone
 }
 
+// AllQueriesCompleted reports whether all 5 queries have already completed for this session.
+func (s *ClientSession) AllQueriesCompleted() bool {
+	s.queriesMu.Lock()
+	defer s.queriesMu.Unlock()
+	return s.state.Finished || len(s.state.CompletedQueries) >= 5
+}
+
 // BeginBatch marks that an ingestion message is actively being read/processed so
 // a graceful shutdown waits for its ACK before interrupting the connection.
 func (s *ClientSession) BeginBatch() bool {
