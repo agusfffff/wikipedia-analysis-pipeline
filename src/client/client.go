@@ -369,7 +369,7 @@ func (c *Client) streamDataset(ctx context.Context, gwInfo *GatewayInfo, gw *gat
 			c.remainingBytes(consumedBytes, false),
 			fmt.Sprintf("batch %d", batchCount),
 			func(conn net.Conn) error {
-				return external.WriteArticleBatch(conn, batch, item.diskBytes)
+				return external.WriteArticleBatchWithSeq(conn, uint32(batchCount), batch, item.diskBytes)
 			},
 		)
 		if err != nil {
@@ -386,7 +386,7 @@ func (c *Client) streamDataset(ctx context.Context, gwInfo *GatewayInfo, gw *gat
 
 	var err error
 	gw, err = c.sendWithFailover(ctx, gwInfo, gw, 0, "EndOfRecords", func(conn net.Conn) error {
-		return external.WriteEndOfRecords(conn)
+		return external.WriteEndOfRecords(conn, uint32(batchCount))
 	})
 	if err != nil {
 		return gw, err

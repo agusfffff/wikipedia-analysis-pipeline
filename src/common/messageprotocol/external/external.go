@@ -58,9 +58,24 @@ func WriteAck(writer io.Writer) error {
 	return writeMsgType(writer, MsgAck)
 }
 
-// WriteEndOfRecords sends an EOF packet signaling end of client records.
-func WriteEndOfRecords(writer io.Writer) error {
-	return writeMsgType(writer, MsgEndOfRecords)
+// WriteEndOfRecords sends an EOF packet signaling end of client records,
+// optionally carrying the authoritative total number of batches streamed by the client.
+func WriteEndOfRecords(writer io.Writer, totalBatches ...uint32) error {
+	var total uint32
+	if len(totalBatches) > 0 {
+		total = totalBatches[0]
+	}
+	pw := newPacketWriter()
+	pw.writeMsgType(MsgEndOfRecords)
+	pw.writeUint32(total)
+	return pw.flushTo(writer)
+}
+
+// ReadEndOfRecords reads the total batch count sent with MsgEndOfRecords.
+func ReadEndOfRecords(reader io.Reader) (uint32, error) {
+	pr := newPacketReader(reader)
+	total := pr.readUint32()
+	return total, pr.err()
 }
 
 // WriteEndOfQuery signals that a specific query (1..5) has finished sending results.
@@ -253,15 +268,22 @@ func readRawArticle(pr *packetReader) model.RawArticle {
 }
 
 // WriteArticleBatch writes a batch of raw articles along with the exact disk bytes
-// consumed from the client's dataset files for this batch:
-// [MsgArticleBatch][consumedDiskBytes][count][articles...].
+// consumed from the client's dataset files for this batch.
 func WriteArticleBatch(writer io.Writer, articles []model.RawArticle, consumedDiskBytes ...uint64) error {
+	return WriteArticleBatchWithSeq(writer, 0, articles, consumedDiskBytes...)
+}
+
+// WriteArticleBatchWithSeq writes a batch of raw articles along with its deterministic
+// 1-based batch sequence number and the disk bytes consumed on the client:
+// [MsgArticleBatch][batchSeq][consumedDiskBytes][count][articles...].
+func WriteArticleBatchWithSeq(writer io.Writer, batchSeq uint32, articles []model.RawArticle, consumedDiskBytes ...uint64) error {
 	var diskBytes uint64
 	if len(consumedDiskBytes) > 0 {
 		diskBytes = consumedDiskBytes[0]
 	}
 	pw := newPacketWriter()
 	pw.writeMsgType(MsgArticleBatch)
+	pw.writeUint32(batchSeq)
 	pw.writeInt64(int64(diskBytes))
 	pw.writeUint32(uint32(len(articles)))
 	for i := range articles {
@@ -272,18 +294,26 @@ func WriteArticleBatch(writer io.Writer, articles []model.RawArticle, consumedDi
 
 // ReadArticleBatch reads a batch of raw articles from the stream.
 func ReadArticleBatch(reader io.Reader) ([]model.RawArticle, error) {
-	articles, _, err := ReadArticleBatchWithProgress(reader)
+	articles, _, _, err := ReadArticleBatchWithSeq(reader)
 	return articles, err
 }
 
 // ReadArticleBatchWithProgress reads a batch of raw articles along with the disk bytes
 // consumed by this batch on the client.
 func ReadArticleBatchWithProgress(reader io.Reader) ([]model.RawArticle, uint64, error) {
+	articles, diskBytes, _, err := ReadArticleBatchWithSeq(reader)
+	return articles, diskBytes, err
+}
+
+// ReadArticleBatchWithSeq reads a batch of raw articles along with the disk bytes
+// consumed and the client's deterministic batch sequence number.
+func ReadArticleBatchWithSeq(reader io.Reader) ([]model.RawArticle, uint64, uint32, error) {
 	pr := newPacketReader(reader)
+	batchSeq := pr.readUint32()
 	consumedDiskBytes := uint64(pr.readInt64())
 	count := pr.readUint32()
 	if err := pr.err(); err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 
 	articles := make([]model.RawArticle, count)
@@ -291,9 +321,9 @@ func ReadArticleBatchWithProgress(reader io.Reader) ([]model.RawArticle, uint64,
 		articles[i] = readRawArticle(pr)
 	}
 	if err := pr.err(); err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
-	return articles, consumedDiskBytes, nil
+	return articles, consumedDiskBytes, batchSeq, nil
 }
 
 // WriteResultQ1 writes a Query 1 result: [MsgResultQ1][URL][DateModified].
