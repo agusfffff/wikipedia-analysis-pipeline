@@ -7,7 +7,7 @@ import (
 	"tp-wikimedia/common/state"
 )
 
-const DefaultFlushEvery uint32 = 10
+const DefaultFlushEvery uint32 = 1
 
 type Report struct {
 	ReplicaID int

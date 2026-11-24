@@ -161,7 +161,7 @@ func (avgfilter *AvgFilter) stopClients() {
 }
 
 func (avgfilter *AvgFilter) handleMessage(msg middleware.Message, ack func(), nack func()) {
-	clientId, origin, _, items, isEOF, expected, err := inner.DeserializeCountWordsBatch(&msg)
+	clientId, origin, seqNum, _, items, isEOF, expected, err := inner.DeserializeCountWordsBatchWithSeq(&msg)
 	if err != nil {
 		slog.Error("While deserializing count words batch", "client", clientId, "err", err)
 		ack()
@@ -175,7 +175,7 @@ func (avgfilter *AvgFilter) handleMessage(msg middleware.Message, ack func(), na
 		res := avgfilter.tracker.RecordUpstreamEOF(clientId, strconv.Itoa(origin), expected)
 		err = avgfilter.act(clientId, res)
 	} else {
-		err = avgfilter.handleDataMessage(clientId, items)
+		err = avgfilter.handleDataMessage(clientId, seqNum, items)
 		if err == nil {
 			res := avgfilter.tracker.RecordData(clientId)
 			err = avgfilter.act(clientId, res)
@@ -256,7 +256,7 @@ func (avgfilter *AvgFilter) sendReport(clientId string, r *stagesync.Report) err
 }
 
 // sends results_q5 the articles above the average, must be called with c.mu held
-func (avgfilter *AvgFilter) filterMessage(c *client, clientId string, items []inner.CountWordsPair) error {
+func (avgfilter *AvgFilter) filterMessage(c *client, clientId string, seqNum uint32, items []inner.CountWordsPair) error {
 	var above []inner.CountWordsPair
 	for _, item := range items {
 		if float64(item.WordCount) > c.average {
@@ -267,7 +267,7 @@ func (avgfilter *AvgFilter) filterMessage(c *client, clientId string, items []in
 		return nil
 	}
 
-	msg, err := inner.SerializeCountWordsBatch(clientId, avgfilter.id, "", above, false, 0)
+	msg, err := inner.SerializeCountWordsBatchWithSeq(clientId, avgfilter.id, seqNum, "2021", above, false, 0)
 	if err != nil {
 		return err
 	}
@@ -288,7 +288,7 @@ func (avgfilter *AvgFilter) filterMessage(c *client, clientId string, items []in
 	return nil
 }
 
-func (avgfilter *AvgFilter) handleDataMessage(clientId string, items []inner.CountWordsPair) error {
+func (avgfilter *AvgFilter) handleDataMessage(clientId string, seqNum uint32, items []inner.CountWordsPair) error {
 	c := avgfilter.getClient(clientId)
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -298,7 +298,7 @@ func (avgfilter *AvgFilter) handleDataMessage(clientId string, items []inner.Cou
 		return nil
 	}
 
-	return avgfilter.filterMessage(c, clientId, items)
+	return avgfilter.filterMessage(c, clientId, seqNum, items)
 }
 
 func (c *client) finish(clientId string) {
