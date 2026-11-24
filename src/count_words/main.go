@@ -47,16 +47,6 @@ func loadConfig() (count_words.CountWordsConfig, error) {
 		return count_words.CountWordsConfig{}, errors.New("QUEUE_2021 environment variable is required")
 	}
 
-	countWordsPrefix := os.Getenv("COUNT_WORDS_PREFIX")
-	if countWordsPrefix == "" {
-		return count_words.CountWordsConfig{}, errors.New("COUNT_WORDS_PREFIX environment variable is required")
-	}
-
-	parsers, err := strconv.Atoi(os.Getenv("PARSER_QUANTITY"))
-	if err != nil || parsers <= 0 {
-		return count_words.CountWordsConfig{}, errors.New("PARSER_QUANTITY environment variable is required and must be a positive number")
-	}
-
 	sumQ5Quantity, err := strconv.Atoi(os.Getenv("SUM_Q5_QUANTITY"))
 	if err != nil || sumQ5Quantity <= 0 {
 		return count_words.CountWordsConfig{}, errors.New("SUM_Q5_QUANTITY environment variable is required and must be a positive number")
@@ -75,36 +65,26 @@ func loadConfig() (count_words.CountWordsConfig, error) {
 		WordsQueue:       wordsQueue,
 		Queue2020:        queue2020,
 		Queue2021:        queue2021,
-		CountWordsPrefix: countWordsPrefix,
-		Parsers:          parsers,
 		SumQ5Quantity:    sumQ5Quantity,
 		FilterQ5Quantity: filterQ5Quantity,
 	}, nil
 }
 
-func createMiddlewares(config count_words.CountWordsConfig) (middleware.Middleware, middleware.Middleware, middleware.Middleware, error) {
+func createMiddlewares(config count_words.CountWordsConfig) (middleware.Middleware, middleware.Middleware, error) {
 	connSettings := middleware.ConnSettings{Hostname: config.MomHost, Port: config.MomPort}
 
 	inputExchange, err := middleware.CreateFanoutExchangeMiddleware(config.WordsExchange, config.WordsQueue, connSettings)
 	if err != nil {
-		return nil, nil, nil, err
-	}
-
-	controlKeys := []string{count_words.ControlEOFKey, strconv.Itoa(config.Id)}
-	controlExchange, err := middleware.CreateExchangeMiddleware(config.CountWordsPrefix+"_control", controlKeys, connSettings)
-	if err != nil {
-		inputExchange.Close()
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 
 	queue2020, err := middleware.CreateQueueMiddleware(config.Queue2020, connSettings)
 	if err != nil {
 		inputExchange.Close()
-		controlExchange.Close()
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 
-	return inputExchange, controlExchange, queue2020, nil
+	return inputExchange, queue2020, nil
 }
 
 func run() int {
@@ -119,7 +99,7 @@ func run() int {
 		return 1
 	}
 
-	inputExchange, controlExchange, queue2020, err := createMiddlewares(config)
+	inputExchange, queue2020, err := createMiddlewares(config)
 	if err != nil {
 		slog.Error("While creating middlewares", "err", err)
 		return 1
@@ -131,7 +111,7 @@ func run() int {
 		return middleware.CreateQueueMiddleware(config.Queue2021+"_"+clientId, connSettings)
 	}
 
-	server := count_words.NewCountWords(config, createQueue2021, inputExchange, controlExchange, queue2020)
+	server := count_words.NewCountWords(config, createQueue2021, inputExchange, queue2020)
 
 	slog.Info("node started")
 

@@ -2,19 +2,13 @@ package count_words
 
 import (
 	"log/slog"
-	"path/filepath"
 	"sync"
 
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/model"
 	"tp-wikimedia/common/shutdown"
-	"tp-wikimedia/common/stagesync"
-	"tp-wikimedia/common/state"
 )
-
-// ControlEOFKey is the key every replica binds its control queue to, so each report reaches all of them
-const ControlEOFKey = "eof"
 
 type CountWordsConfig struct {
 	Id               int
@@ -24,8 +18,6 @@ type CountWordsConfig struct {
 	WordsQueue       string
 	Queue2020        string
 	Queue2021        string
-	CountWordsPrefix string
-	Parsers          int
 	SumQ5Quantity    int
 	FilterQ5Quantity int
 }
@@ -38,32 +30,20 @@ type partial struct {
 
 type CountWords struct {
 	id              int
-	parsers         int
 	inputExchange   middleware.Middleware
-	controlExchange middleware.Middleware
 	queue2020       middleware.Middleware
 	mu              sync.Mutex
-	tracker         *stagesync.Tracker
 	clientPartials  map[string]*partial
 	createQueue2021 QueueFactory
 }
 
 type QueueFactory func(clientId string) (middleware.Middleware, error)
 
-func NewCountWords(config CountWordsConfig, createQueue2021 QueueFactory, inputExchange, controlExchange, queue2020 middleware.Middleware) *CountWords {
-	dir := state.ResolveDir("count_words", config.Id)
-	tracker, err := stagesync.NewPersistent(config.Id, config.Parsers, filepath.Join(dir, "tracker"), stagesync.DefaultFlushEvery)
-	if err != nil {
-		slog.Error("failed to load stagesync state, starting fresh", "err", err)
-		tracker = stagesync.New(config.Id, config.Parsers)
-	}
+func NewCountWords(config CountWordsConfig, createQueue2021 QueueFactory, inputExchange, queue2020 middleware.Middleware) *CountWords {
 	return &CountWords{
 		id:              config.Id,
-		parsers:         config.Parsers,
 		inputExchange:   inputExchange,
-		controlExchange: controlExchange,
 		queue2020:       queue2020,
-		tracker:         tracker,
 		clientPartials:  make(map[string]*partial),
 		createQueue2021: createQueue2021,
 	}
@@ -71,7 +51,6 @@ func NewCountWords(config CountWordsConfig, createQueue2021 QueueFactory, inputE
 
 func (countwords *CountWords) Run() error {
 	defer countwords.closeAll()
-	defer countwords.flushState()
 	shutdown.StopConsumingOnSignal(countwords.inputExchange)
 
 	err := countwords.inputExchange.StartConsuming(func(msg middleware.Message, ack, nack func()) {
@@ -90,12 +69,13 @@ func (countwords *CountWords) handleMessage(msg middleware.Message, ack func(), 
 	}
 	slog.Debug("batch received", "client", clientId, "origin", origin, "eof", isEOF, "articles", len(items))
 
-	err = countwords.handleDataMessage(clientId, items)
-	if err == nil {
-		countwords.tracker.RecordData(clientId)
+	if isEOF {
+		slog.Info("EOF received, dropping", "client", clientId, "origin", origin)
+		ack()
+		return
 	}
 
-	if err != nil {
+	if err := countwords.handleDataMessage(clientId, items); err != nil {
 		slog.Error("While handling count words batch", "client", clientId, "err", err)
 		nack()
 		return
@@ -106,11 +86,6 @@ func (countwords *CountWords) handleMessage(msg middleware.Message, ack func(), 
 func (countwords *CountWords) handleDataMessage(clientId string, items []inner.TokenizedArticle) error {
 	countwords.mu.Lock()
 	defer countwords.mu.Unlock()
-
-	if countwords.tracker.IsFinished(clientId) {
-		slog.Warn("Data for an already finished client", "client", clientId)
-		return nil
-	}
 
 	p, err := countwords.getPartial(clientId)
 	if err != nil {
@@ -156,12 +131,6 @@ func (countwords *CountWords) handleDataMessage(clientId string, items []inner.T
 	return nil
 }
 
-func (countwords *CountWords) flushState() {
-	if err := countwords.tracker.Flush(); err != nil {
-		slog.Error("while flushing tracker state", "err", err)
-	}
-}
-
 // must be called with mu held
 func (countwords *CountWords) getPartial(clientId string) (*partial, error) {
 	p, ok := countwords.clientPartials[clientId]
@@ -185,7 +154,7 @@ func (countwords *CountWords) getPartial(clientId string) (*partial, error) {
 }
 
 func (countwords *CountWords) closeAll() {
-	middlewares := []middleware.Middleware{countwords.inputExchange, countwords.controlExchange, countwords.queue2020}
+	middlewares := []middleware.Middleware{countwords.inputExchange, countwords.queue2020}
 	for _, c := range countwords.clientPartials {
 		if c.queue2021 != nil {
 			middlewares = append(middlewares, c.queue2021)

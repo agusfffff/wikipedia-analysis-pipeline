@@ -13,8 +13,7 @@ etapas stateful reciben ademas la cantidad de sus productores upstream para
 la coordinacion de EOF (stagesync):
   - results_q1 espera PARSER_QUANTITY closure reports
   - results_q2 espera PARSER_QUANTITY closure reports (reenviados por el downloader)
-  - count_words espera PARSER_QUANTITY EOFs (los tokenizers
-    reenvian uno por parser) y los top20_reducer esperan SUM_Q4_QUANTITY
+  - los top20_reducer esperan SUM_Q4_QUANTITY
   - top20_joiner espera PARTITIONS_R parciales y reparte por TOP20_JOINER_QUANTITY
   - sum_q5 espera COUNT_WORDS_QUANTITY EOFs y reparte entre AVG_JOINER_QUANTITY joiners
   - avg_joiner espera SUM_Q5_QUANTITY parciales
@@ -313,8 +312,6 @@ def build_services(cfg):
             "WORDS_QUEUE=words.count_words",
             "QUEUE_2020=2020",
             "QUEUE_2021=2021",
-            "COUNT_WORDS_PREFIX=count_words",
-            f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             f"SUM_Q5_QUANTITY={cfg['SUM_Q5_QUANTITY']}",
             f"FILTER_Q5_QUANTITY={cfg['FILTER_Q5_QUANTITY']}",
             f"REPLICA_ID={i}",
