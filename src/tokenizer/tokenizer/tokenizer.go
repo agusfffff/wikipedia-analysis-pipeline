@@ -29,19 +29,12 @@ func (t *Tokenizer) Run() error {
 }
 
 func (t *Tokenizer) handleMessage(msg middleware.Message, ack func(), nack func()) {
-	var err error
-	msgType := inner.MessageType(&msg)
-	switch msgType {
-	case inner.MsgParsedArticlesBatch:
-		err = t.forwardBatch(&msg)
-	case inner.MsgParsedEOF:
-		err = t.forwardEOF(&msg)
-	default:
-		slog.Warn("unknown message type, dropping", "type", msgType)
+	if msgType := inner.MessageType(&msg); msgType != inner.MsgParsedArticlesBatch {
+		slog.Warn("unexpected message type, dropping", "type", msgType)
 		ack()
 		return
 	}
-	if err != nil {
+	if err := t.forwardBatch(&msg); err != nil {
 		slog.Error("while handling message", "err", err)
 		nack()
 		return
@@ -50,13 +43,9 @@ func (t *Tokenizer) handleMessage(msg middleware.Message, ack func(), nack func(
 }
 
 func (t *Tokenizer) forwardBatch(msg *middleware.Message) error {
-	clientID, articles, isEOF, err := inner.DeserializeParsedArticlesBatch(msg)
+	clientID, articles, _, err := inner.DeserializeParsedArticlesBatch(msg)
 	if err != nil {
 		slog.Error("undecodable parsed articles batch, dropping", "err", err)
-		return nil
-	}
-	if isEOF {
-		slog.Warn("legacy batch EOF ignored, waiting for ParsedEOF", "client", clientID)
 		return nil
 	}
 
@@ -79,25 +68,6 @@ func (t *Tokenizer) forwardBatch(msg *middleware.Message) error {
 		return err
 	}
 	return nil
-}
-
-// forwardEOF propagates a parser replica's closure to the Words exchange. The
-// Words batch keeps the parser's replica id as origin so downstream stages can
-// tell the parsers apart (each one sends its own ParsedEOF per client), and
-// the parser's own abstract batch count as the expected batch count.
-func (t *Tokenizer) forwardEOF(msg *middleware.Message) error {
-	clientID, replicaID, _, _, abstract, err := inner.DeserializeParsedEOF(msg)
-	if err != nil {
-		slog.Error("undecodable ParsedEOF, dropping", "err", err)
-		return nil
-	}
-	slog.Info("ParsedEOF received, forwarding", "client", clientID, "parser", replicaID, "abstract", abstract)
-
-	message, err := inner.SerializeWordsBatch(clientID, replicaID, nil, true, abstract)
-	if err != nil {
-		return err
-	}
-	return t.output.Send(*message)
 }
 
 func (t *Tokenizer) closeAll() {
