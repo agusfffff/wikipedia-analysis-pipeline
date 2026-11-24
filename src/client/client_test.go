@@ -81,6 +81,7 @@ func TestClient_SendDataset_SuccessFlow(t *testing.T) {
 				mu.Unlock()
 				_ = external.WriteAck(conn)
 			} else if mType == external.MsgEndOfRecords {
+				_, _ = external.ReadEndOfRecords(conn)
 				_ = external.WriteAck(conn)
 				_ = external.WriteEndOfClient(conn)
 				break
@@ -290,6 +291,7 @@ func TestClient_SendDataset_InterleavedResultsAndACKs(t *testing.T) {
 
 		// 4. EndOfRecords
 		_, _ = external.ReadMsgType(conn)
+		_, _ = external.ReadEndOfRecords(conn)
 		_ = external.WriteAck(conn)
 
 		// 5. Send remaining query results after EOF
@@ -408,6 +410,7 @@ func TestClient_GatewayDisconnectsWhileAwaitingResults(t *testing.T) {
 				_, _ = external.ReadArticleBatch(conn)
 				_ = external.WriteAck(conn)
 			} else if mType == external.MsgEndOfRecords {
+				_, _ = external.ReadEndOfRecords(conn)
 				_ = external.WriteAck(conn)
 				break
 			}
@@ -542,6 +545,7 @@ func TestClient_FailoverToAnotherGatewayDuringIngestion(t *testing.T) {
 				mu.Unlock()
 				_ = external.WriteAck(conn)
 			} else if mType == external.MsgEndOfRecords {
+				_, _ = external.ReadEndOfRecords(conn)
 				_ = external.WriteAck(conn)
 				_ = external.WriteEndOfClient(conn)
 				return
@@ -632,6 +636,7 @@ func TestClient_FailoverToAnotherGatewayWhileAwaitingResults(t *testing.T) {
 				_, _ = external.ReadArticleBatch(conn)
 				_ = external.WriteAck(conn)
 			} else if mType == external.MsgEndOfRecords {
+				_, _ = external.ReadEndOfRecords(conn)
 				_ = external.WriteAck(conn)
 				break
 			}
@@ -654,6 +659,7 @@ func TestClient_FailoverToAnotherGatewayWhileAwaitingResults(t *testing.T) {
 		// Expect EndOfRecords on post-ingestion reconnect
 		mType, _ := external.ReadMsgType(conn)
 		if mType == external.MsgEndOfRecords {
+			_, _ = external.ReadEndOfRecords(conn)
 			_ = external.WriteAck(conn)
 		}
 		_ = external.WriteResultQ3(conn, &model.Q3Result{Word: "resilient"})

@@ -208,6 +208,7 @@ func (s *Server) handleClient(conn net.Conn) {
 	var firstBatchIsPending bool
 	var pendingRawBatch []model.RawArticle
 	var pendingBatchDiskBytes uint64
+	var pendingBatchSeq uint32
 
 	switch msgType {
 	case external.MsgClientHandshake:
@@ -225,7 +226,7 @@ func (s *Server) handleClient(conn net.Conn) {
 
 	case external.MsgArticleBatch:
 		// Client directly streamed first batch without handshake; generate client ID
-		rawBatch, diskBytes, err := external.ReadArticleBatchWithProgress(br)
+		rawBatch, diskBytes, batchSeq, err := external.ReadArticleBatchWithSeq(br)
 		if err != nil {
 			log.Printf("[Gateway %s] Error reading first batch from %s: %v", s.config.GatewayID, conn.RemoteAddr(), err)
 			_ = conn.Close()
@@ -235,6 +236,7 @@ func (s *Server) handleClient(conn net.Conn) {
 		firstBatchIsPending = true
 		pendingRawBatch = rawBatch
 		pendingBatchDiskBytes = diskBytes
+		pendingBatchSeq = batchSeq
 		_ = conn.SetDeadline(time.Time{})
 
 	case external.MsgRouterStatusProbe:
@@ -279,7 +281,7 @@ func (s *Server) handleClient(conn net.Conn) {
 
 	// If there was an already-read first batch, process it now
 	if firstBatchIsPending {
-		if err := s.ingestionHandler.ProcessBatch(session, pendingRawBatch, pendingBatchDiskBytes); err != nil {
+		if err := s.ingestionHandler.ProcessBatchWithSeq(session, pendingRawBatch, pendingBatchSeq, pendingBatchDiskBytes); err != nil {
 			log.Printf("[Gateway %s] Error processing initial batch for %s: %v", s.config.GatewayID, clientID, err)
 			s.sessionManager.Remove(clientID)
 			return

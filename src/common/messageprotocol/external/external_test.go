@@ -203,12 +203,15 @@ func TestExternal_ControlMessages(t *testing.T) {
 	}
 
 	// EndOfRecords
-	if err := external.WriteEndOfRecords(&buf); err != nil {
+	if err := external.WriteEndOfRecords(&buf, 12); err != nil {
 		t.Fatalf("WriteEndOfRecords error: %v", err)
 	}
 	msgType, err = external.ReadMsgType(&buf)
 	if err != nil || msgType != external.MsgEndOfRecords {
 		t.Fatalf("ReadMsgType for EndOfRecords failed: %v, %v", msgType, err)
+	}
+	if total, err := external.ReadEndOfRecords(&buf); err != nil || total != 12 {
+		t.Fatalf("ReadEndOfRecords failed: total=%d, err=%v", total, err)
 	}
 
 	// EndOfQuery
@@ -441,6 +444,36 @@ func TestExternal_RouterTransactionalProbe(t *testing.T) {
 	commit, dCid, dEst, err := external.ReadRouterProbeDecision(&buf)
 	if err != nil || !commit || dCid != "gw1:c1" || dEst != 1048576 {
 		t.Fatalf("ReadRouterProbeDecision = (%v, %q, %d, %v)", commit, dCid, dEst, err)
+	}
+}
+
+func TestExternal_BatchSeqAndEndOfRecordsTotal(t *testing.T) {
+	var buf bytes.Buffer
+	arts := []model.RawArticle{sampleRawArticle("seq", 7)}
+
+	if err := external.WriteArticleBatchWithSeq(&buf, 42, arts, 4096); err != nil {
+		t.Fatalf("WriteArticleBatchWithSeq failed: %v", err)
+	}
+	mt, err := external.ReadMsgType(&buf)
+	if err != nil || mt != external.MsgArticleBatch {
+		t.Fatalf("ReadMsgType = (%v, %v), want MsgArticleBatch", mt, err)
+	}
+	gotArts, diskBytes, seq, err := external.ReadArticleBatchWithSeq(&buf)
+	if err != nil || len(gotArts) != 1 || diskBytes != 4096 || seq != 42 {
+		t.Fatalf("ReadArticleBatchWithSeq = (%d arts, disk=%d, seq=%d, err=%v)", len(gotArts), diskBytes, seq, err)
+	}
+
+	buf.Reset()
+	if err := external.WriteEndOfRecords(&buf, 1471); err != nil {
+		t.Fatalf("WriteEndOfRecords failed: %v", err)
+	}
+	mt, err = external.ReadMsgType(&buf)
+	if err != nil || mt != external.MsgEndOfRecords {
+		t.Fatalf("ReadMsgType = (%v, %v), want MsgEndOfRecords", mt, err)
+	}
+	total, err := external.ReadEndOfRecords(&buf)
+	if err != nil || total != 1471 {
+		t.Fatalf("ReadEndOfRecords = (%d, %v), want (1471, nil)", total, err)
 	}
 }
 

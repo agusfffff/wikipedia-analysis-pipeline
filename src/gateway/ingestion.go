@@ -68,18 +68,25 @@ func (h *IngestionHandler) HandleClientIngestion(session *ClientSession, already
 
 		switch msgType {
 		case external.MsgArticleBatch:
-			rawArticles, batchDiskBytes, err := external.ReadArticleBatchWithProgress(reader)
+			rawArticles, batchDiskBytes, batchSeq, err := external.ReadArticleBatchWithSeq(reader)
 			if err != nil {
 				session.EndBatch()
 				return fmt.Errorf("error reading article batch from client %s: %w", session.ID, err)
 			}
-			err = h.ProcessBatch(session, rawArticles, batchDiskBytes)
+			err = h.ProcessBatchWithSeq(session, rawArticles, batchSeq, batchDiskBytes)
 			session.EndBatch()
 			if err != nil {
 				return err
 			}
 
 		case external.MsgEndOfRecords:
+			clientTotal, err := external.ReadEndOfRecords(reader)
+			if err != nil {
+				session.EndBatch()
+				return fmt.Errorf("error reading EndOfRecords from client %s: %w", session.ID, err)
+			}
+			session.EnsureSentBatchesAtLeast(clientTotal)
+
 			if !session.IsIngestionDone() {
 				totalSent := session.SentBatches()
 				log.Printf("[Gateway] Received EndOfRecords from client %s (totalSent=%d). Forwarding EOF to pipeline...", session.ID, totalSent)
@@ -103,7 +110,7 @@ func (h *IngestionHandler) HandleClientIngestion(session *ClientSession, already
 			}
 
 			// Send ACK for EndOfRecords to confirm pipeline handoff
-			err := session.WriteSafe(external.WriteAck)
+			err = session.WriteSafe(external.WriteAck)
 			session.EndBatch()
 			if err != nil {
 				return fmt.Errorf("error sending ACK for EndOfRecords to client %s: %w", session.ID, err)
@@ -120,12 +127,17 @@ func (h *IngestionHandler) HandleClientIngestion(session *ClientSession, already
 
 // ProcessBatch projects raw articles to pipeline format, publishes to RabbitMQ, and returns an ACK to the client.
 func (h *IngestionHandler) ProcessBatch(session *ClientSession, rawArticles []model.RawArticle, batchDiskBytes ...uint64) error {
+	return h.ProcessBatchWithSeq(session, rawArticles, 0, batchDiskBytes...)
+}
+
+// ProcessBatchWithSeq projects raw articles with their client batchSeq, publishes to RabbitMQ, and returns an ACK.
+func (h *IngestionHandler) ProcessBatchWithSeq(session *ClientSession, rawArticles []model.RawArticle, batchSeq uint32, batchDiskBytes ...uint64) error {
 	articles := make([]model.Article, len(rawArticles))
 	for i := range rawArticles {
 		articles[i] = rawArticles[i].ToArticle()
 	}
 
-	innerMsg, err := inner.SerializeArticlesBatch(session.ID, articles, false)
+	innerMsg, err := inner.SerializeArticlesBatch(session.ID, articles, false, batchSeq)
 	if err != nil {
 		return fmt.Errorf("error serializing article batch for client %s: %w", session.ID, err)
 	}
