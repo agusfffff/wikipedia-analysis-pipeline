@@ -69,7 +69,7 @@ Unicast (Docker bridge no garantiza multicast). Serialización binaria con `comm
 ```
 
 - `timestamp` es **informativo**: ninguna decisión del protocolo depende del wall clock entre procesos.
-- Timeouts y reintentos por ping gobernados por env vars (sección 8).
+- Timeouts y reintentos por ping gobernados por env vars (sección 9).
 - Los mensajes de Bully (ELECTION/OK/COORDINATOR) **no** van por este canal: van por TCP con entrega confiable (sección 5). UDP queda exclusivamente para liveness.
 
 ## 5. Bully y estabilidad del liderazgo
@@ -146,7 +146,23 @@ b. **WAL corrupto o incompleto** (crash a mitad de escritura) → la escritura a
 
 c. **Agotados `WD_MAX_RESTART_ATTEMPTS`** → nodo marcado fallido, se loguea y no se reintenta hasta expirar `WD_FAIL_BACKOFF` o reiniciar al líder (reset manual).
 
-## 8. Configuración (env vars del watchdog)
+## 8. Modelo de concurrencia del watchdog
+
+El watchdog es altamente concurrente por naturaleza: múltiples nodos pineados en paralelo, timers de gracia/cooldown/elección corriendo simultáneamente, y red UDP/TCP entrante y saliente. Reglas del modelo:
+
+- **Una goroutine por responsabilidad, comunicación por channels.** Patrón actor liviano: ninguna espera bloquea a otra. Prohibido `time.Sleep` en el camino de procesamiento de eventos: toda espera es `select` sobre `time.Timer`/`time.Ticker` + canales de eventos + `ctx.Done()` (shutdown por señal, como `chaos_monkey`).
+- **Goroutines del watchdog:**
+  1. *Pinger*: una goroutine por nodo pineado (slice + peers). Cada una corre su propia máquina de estados del nodo (vivo / sospechoso / caído / colgado / en gracia / en cooldown) y emite eventos por channel (`missedPing`, `progressStalled`, `recovered`).
+  2. *Pong receiver*: un único socket UDP de escucha; al llegar un pong, lo despacha por channel a la goroutine del nodo correspondiente (lookup por `node_id`). Un socket, no uno por nodo.
+  3. *Election state machine*: una goroutine serializa todo lo referente a bully (ELECTION/OK/COORDINATOR por TCP). Recibe eventos de pérdida de coordinador y de mensajes entrantes por channels; los timeouts de elección son `time.Timer` canceleables.
+  4. *Action executor* (solo activo en el líder): una goroutine consume la cola de fault reports y de auto-detección, hace la verificación (`WD_ACTION_VERIFY_PINGS`), escribe el WAL, ejecuta kill + start y arma los timers de gracia/cooldown. **Ser la única goroutine que muta contenedores es lo que garantiza el coalescing sin locks**: las decisiones se serializan naturalmente.
+  5. *Control listener*: acepta conexiones TCP de peers (bully y fault reports) y las encola como eventos.
+  6. *WAL reaper/recovery*: al asumir el liderazgo, corre la recuperación del WAL (sección 7) en su propia goroutine, sin bloquear pings ni elección.
+- **Estado compartido mínimo y explícito**: tablas de estado de nodos y peers protegidas por `sync.Mutex` solo donde el lookup del despachador lo requiera; la lógica de decisión vive en la goroutine dueña del estado (share memory by communicating, no al revés).
+- **Cancelación**: pérdida de liderazgo (recibir COORDINATOR de otro o asumir rol no-líder) cancela vía contexto al action executor y a los timers de gracia pendientes; los timers se recrean si se recupera el liderazgo.
+- **Prueba obligatoria en unitarios**: el modelo debe ser testeable con `-race`; los tests de bully, WAL y detección corren con la red en loopback y canales, sin sleeps globales (se inyectan los timers o se usa clock controlado).
+
+## 9. Configuración (env vars del watchdog)
 
 Convención: `getEnvOrDefault` + `time.ParseDuration` (mismo patrón que `CHAOS_INTERVAL`/`CHAOS_COOLDOWN` en `chaos_monkey`). Todas tienen defaults; el compose fija las explícitas y el resto cae por default.
 
@@ -171,7 +187,7 @@ Convención: `getEnvOrDefault` + `time.ParseDuration` (mismo patrón que `CHAOS_
 | `WD_DOCKER_SOCKET` | `/var/run/docker.sock` | Socket del daemon Docker para kill/start. |
 | `STATE_DIR` | `/var/lib/tp-state` | Base del WAL (ya usado por el resto del sistema). |
 
-## 9. Integración con el sistema
+## 10. Integración con el sistema
 
 - **Compose / escenarios:** servicios `watchdog_1/2/3` agregados a `scripts/gen_scenario.py` y a los `scenarios/*.yaml`, con `WD_ID`, `WD_PEERS`, `WD_NODES` (slice), healthcheck `/tmp/ready`, y el volumen del socket de Docker montado **solo en los watchdogs**: `/var/run/docker.sock:/var/run/docker.sock`. Sin DinD.
 - **Sin políticas `restart:`** en los servicios monitoreados: el revive es siempre el líder vía kill + start, que es lo que se demuestra. (Si se agregara `restart: always`, el daemon competiría con el líder.)
@@ -179,14 +195,14 @@ Convención: `getEnvOrDefault` + `time.ParseDuration` (mismo patrón que `CHAOS_
 - **chaos_monkey:** queda como está; se agrega `watchdog` a `CHAOS_EXCLUDE` por defecto (hoy excluye `rabbitmq,client,chaos_monkey`). En la demo puede matarse un watchdog manualmente para mostrar re-elección + resurrección por los peers.
 - **Gateway/router:** responden pongs como cualquier nodo; sus `processed_count` reflejan mensajes de cliente. El failover de clientes entre gateways ya lo hace el router existente; este subsistema no lo altera.
 
-## 10. Limitaciones conocidas
+## 11. Limitaciones conocidas
 
 - Si mueren los 3 watchdogs, el sistema queda sin supervisión hasta `docker compose up` manual (no hay cuarto vigilante). Aceptado: es el límite recursivo del problema.
 - Si muere permanentemente (agotados reintentos) un watchdog, su slice queda sin monitoreo. Aceptado para la escala del TP; un watchdog caído lo reviven los peers, así que el caso exige falla repetida sostenida.
 - Los contadores de reintentos viven en memoria del líder: un cambio de líder los resetea. El WAL no persiste marcas de falla (decisión deliberada, fail-open).
 - `words_shared` y `top20_reducer` no tienen `REPLICA_ID` en el compose actual; el `node_id` del pong usa el formato establecido por `common/state.ResolveDir` (`<nodo>_<id>`), con lo que no hay ambigüedad de identidad.
 
-## 11. Testing y demo
+## 12. Testing y demo
 
 - **Unitarios (convención `*_test.go` del repo, sin dependencias externas):**
   - `common/progress`: listener responde pong con contador y generation; responde al ping del remitente correcto; levanta antes de RabbitMQ.
@@ -201,6 +217,6 @@ Convención: `getEnvOrDefault` + `time.ParseDuration` (mismo patrón que `CHAOS_
   4. Mata un watchdog no-líder → el líder lo revive tras detectarlo.
   5. Líder entre kill y start: pausar el proceso del líder en la ventana crítica (o matarlo justo tras un fault report confirmado) → el nuevo líder reduece el start vía WAL.
 
-## 12. Fuera de alcance
+## 13. Fuera de alcance
 
 - Replicación de estado entre gateways (ya existe `gateway_control`), failover de RabbitMQ, re-partición dinámica de slices, métricas por tipo de nodo en el pong (solo contador genérico + generation), y UI/monitor externo.
