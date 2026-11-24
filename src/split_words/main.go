@@ -65,15 +65,6 @@ func loadConfig() (split_words.SplitWordsConfig, error) {
 		}
 	}
 
-	parsers := 1
-	if tokStr := os.Getenv("PARSER_QUANTITY"); tokStr != "" {
-		var err error
-		parsers, err = strconv.Atoi(tokStr)
-		if err != nil || parsers <= 0 {
-			return split_words.SplitWordsConfig{}, errors.New("PARSER_QUANTITY must be a positive number")
-		}
-	}
-
 	return split_words.SplitWordsConfig{
 		Id:                 id,
 		MomHost:            momHost,
@@ -83,33 +74,24 @@ func loadConfig() (split_words.SplitWordsConfig, error) {
 		SplitWordsExchange: splitWordsExchange,
 		SplitWordsPrefix:   splitWordsPrefix,
 		PartitionsR:        partitionsR,
-		Parsers:            parsers,
 	}, nil
 }
 
-func createMiddlewares(config split_words.SplitWordsConfig) (middleware.Middleware, middleware.Middleware, middleware.Middleware, error) {
+func createMiddlewares(config split_words.SplitWordsConfig) (middleware.Middleware, middleware.Middleware, error) {
 	connSettings := middleware.ConnSettings{Hostname: config.MomHost, Port: config.MomPort}
 
 	inputExchange, err := middleware.CreateFanoutExchangeMiddleware(config.WordsExchange, config.WordsQueue, connSettings)
 	if err != nil {
-		return nil, nil, nil, err
-	}
-
-	controlKeys := []string{split_words.ControlEOFKey, strconv.Itoa(config.Id)}
-	controlExchange, err := middleware.CreateExchangeMiddleware(config.SplitWordsPrefix+"_control", controlKeys, connSettings)
-	if err != nil {
-		inputExchange.Close()
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 
 	splitWordsExchange, err := middleware.CreateExchangeMiddleware(config.SplitWordsExchange, nil, connSettings)
 	if err != nil {
 		inputExchange.Close()
-		controlExchange.Close()
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 
-	return inputExchange, controlExchange, splitWordsExchange, nil
+	return inputExchange, splitWordsExchange, nil
 }
 
 func run() int {
@@ -124,13 +106,13 @@ func run() int {
 		return 1
 	}
 
-	inputExchange, controlExchange, splitWordsExchange, err := createMiddlewares(config)
+	inputExchange, splitWordsExchange, err := createMiddlewares(config)
 	if err != nil {
 		slog.Error("While creating middlewares", "err", err)
 		return 1
 	}
 
-	server := split_words.NewSplitWords(config, inputExchange, controlExchange, splitWordsExchange)
+	server := split_words.NewSplitWords(config, inputExchange, splitWordsExchange)
 
 	slog.Info("node started", "id", config.Id, "partitions_r", config.PartitionsR, "prefix", config.SplitWordsPrefix)
 
