@@ -429,4 +429,7 @@ func main() {
 	if err := server.Start(); err != nil && !errors.Is(err, net.ErrClosed) {
 		log.Printf("[Gateway %s] Server exited with error: %v", cfg.GatewayID, err)
 	}
+	// Ensure graceful Shutdown() completes (draining in-flight batches and flushing
+	// session state to disk and peer gateways) before main() exits the process.
+	server.Shutdown()
 }

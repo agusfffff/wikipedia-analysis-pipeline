@@ -36,6 +36,11 @@ func NewIngestionHandler(publisher middleware.Middleware, sourceID string, sm ..
 // announcing the total amount of batches published.
 func (h *IngestionHandler) HandleClientIngestion(session *ClientSession, alreadySent int) error {
 	session.EnsureSentBatchesAtLeast(uint32(alreadySent))
+	defer func() {
+		if h.sessionManager != nil {
+			h.sessionManager.SyncSession(session)
+		}
+	}()
 
 	reader := io.Reader(session.Conn)
 	if session.Reader != nil {
@@ -44,9 +49,6 @@ func (h *IngestionHandler) HandleClientIngestion(session *ClientSession, already
 
 	for {
 		if session.IsDraining() {
-			if h.sessionManager != nil {
-				h.sessionManager.SyncSession(session)
-			}
 			return io.EOF
 		}
 
@@ -54,21 +56,13 @@ func (h *IngestionHandler) HandleClientIngestion(session *ClientSession, already
 		if err != nil {
 			if errors.Is(err, io.EOF) || session.IsDraining() {
 				log.Printf("[Gateway] Client %s closed/drained before EndOfRecords (sentBatches=%d)", session.ID, session.SentBatches())
-				if h.sessionManager != nil {
-					h.sessionManager.SyncSession(session)
-				}
 				return io.EOF
-			}
-			if h.sessionManager != nil {
-				h.sessionManager.SyncSession(session)
 			}
 			return fmt.Errorf("error reading message type from client %s: %w", session.ID, err)
 		}
 
 		if !session.BeginBatch() {
-			if h.sessionManager != nil {
-				h.sessionManager.SyncSession(session)
-			}
+			log.Printf("[Gateway] Client %s drained at batch boundary (sentBatches=%d)", session.ID, session.SentBatches())
 			return io.EOF
 		}
 
@@ -86,10 +80,10 @@ func (h *IngestionHandler) HandleClientIngestion(session *ClientSession, already
 			}
 
 		case external.MsgEndOfRecords:
-			totalSent := session.SentBatches()
-			log.Printf("[Gateway] Received EndOfRecords from client %s (totalSent=%d). Forwarding EOF to pipeline...", session.ID, totalSent)
-
 			if !session.IsIngestionDone() {
+				totalSent := session.SentBatches()
+				log.Printf("[Gateway] Received EndOfRecords from client %s (totalSent=%d). Forwarding EOF to pipeline...", session.ID, totalSent)
+
 				// Use a deterministic sourceID per client so parser deduplicates if re-sent
 				eofSource := "gateway:" + session.ID
 				eofMsg, err := inner.SerializeArticlesEOF(session.ID, eofSource, totalSent)
@@ -140,7 +134,7 @@ func (h *IngestionHandler) ProcessBatch(session *ClientSession, rawArticles []mo
 		return fmt.Errorf("error publishing article batch for client %s: %w", session.ID, err)
 	}
 
-	if _, shouldSync := session.RecordBatchSent(batchDiskBytes...); shouldSync && h.sessionManager != nil {
+	if _, shouldSync := session.RecordBatchSentBy(h.sourceID, batchDiskBytes...); shouldSync && h.sessionManager != nil {
 		h.sessionManager.SyncSession(session)
 	}
 

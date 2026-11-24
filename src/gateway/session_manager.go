@@ -207,7 +207,7 @@ func (m *SessionManager) Get(clientID string) (*ClientSession, bool) {
 	return session, exists
 }
 
-// Remove closes and unregisters a client session.
+// Remove syncs, closes, and unregisters a client session.
 func (m *SessionManager) Remove(clientID string) {
 	m.mu.Lock()
 	session, exists := m.sessions[clientID]
@@ -217,6 +217,7 @@ func (m *SessionManager) Remove(clientID string) {
 	m.mu.Unlock()
 
 	if exists {
+		m.SyncSession(session)
 		_ = session.Close()
 	}
 }
