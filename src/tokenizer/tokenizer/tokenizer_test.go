@@ -180,3 +180,31 @@ func TestAcksAndDropsUndecodableParsedEOF(t *testing.T) {
 		t.Errorf("%d messages were sent, want 0", got)
 	}
 }
+
+func TestPropagatesParserOriginAndSeqNum(t *testing.T) {
+	input := middlewaretest.New()
+	output := middlewaretest.New()
+	tk := New(7, input, output)
+
+	inMsg, err := inner.SerializeParsedArticlesBatchWithSeq("c1", 2, 91, []model.Article{
+		{URL: "https://en.wikipedia.org/wiki/Go", Language: "en", Abstract: "Go is fast"},
+	}, false)
+	if err != nil {
+		t.Fatalf("SerializeParsedArticlesBatchWithSeq failed: %v", err)
+	}
+
+	acked := false
+	tk.handleMessage(*inMsg, func() { acked = true }, func() { t.Fatal("unexpected nack") })
+	if !acked {
+		t.Fatal("expected ack")
+	}
+
+	sent := output.GetSent()
+	if len(sent) != 1 {
+		t.Fatalf("sent = %d, want 1", len(sent))
+	}
+	cid, origin, seqNum, items, isEOF, _, err := inner.DeserializeWordsBatchWithSeq(&sent[0].Msg)
+	if err != nil || cid != "c1" || origin != 2 || seqNum != 91 || isEOF || len(items) != 1 {
+		t.Fatalf("got (%q, origin=%d, seq=%d, eof=%v, items=%d, err=%v)", cid, origin, seqNum, isEOF, len(items), err)
+	}
+}

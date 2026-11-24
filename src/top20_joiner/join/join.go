@@ -187,7 +187,7 @@ func (join *Join) sendTop20(clientId string, p *partial) error {
 		}
 	}
 
-	msg, err := inner.SerializeQueryResult(clientId, model.Query4, false, payload.String())
+	msg, err := inner.SerializeQueryResultWithSeq(clientId, model.Query4, 1, 1, false, payload.String())
 	if err != nil {
 		return err
 	}

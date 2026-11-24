@@ -264,8 +264,10 @@ func (r *ResultsQ2) flush(clientID string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	var seq uint32
 	err := r.results.ForEach(clientID, func(payload []byte) error {
-		msg, err := inner.SerializeQueryResult(clientID, model.Query2, false, string(payload))
+		seq++
+		msg, err := inner.SerializeQueryResultWithSeq(clientID, model.Query2, r.id, seq, false, string(payload))
 		if err != nil {
 			return fmt.Errorf("serializing Q2 result message: %w", err)
 		}

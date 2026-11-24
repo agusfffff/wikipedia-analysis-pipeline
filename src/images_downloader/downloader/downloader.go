@@ -129,7 +129,7 @@ func (downloader *Downloader) process(msg middleware.Message) error {
 
 	switch msg.Body[0] {
 	case inner.MsgParsedArticlesBatch:
-		clientId, articles, isEOF, err := inner.DeserializeParsedArticlesBatch(&msg)
+		clientId, origin, seqNum, articles, isEOF, err := inner.DeserializeParsedArticlesBatchWithSeq(&msg)
 		if err != nil {
 			return fmt.Errorf("deserializing parsed articles batch: %w", err)
 		}
@@ -138,7 +138,7 @@ func (downloader *Downloader) process(msg middleware.Message) error {
 			return nil
 		}
 		slog.Debug("batch received", "client", clientId, "articles", len(articles))
-		return downloader.handleDataMessage(clientId, articles)
+		return downloader.handleDataMessage(clientId, origin, seqNum, articles)
 
 	case inner.MsgParsedEOF:
 		clientId, replicaId, _, bio, _, err := inner.DeserializeParsedEOF(&msg)
@@ -168,7 +168,7 @@ func (downloader *Downloader) handleControlMessage(msg middleware.Message, ack f
 // message count is what results_q2 matches against the parser's closure
 // reports. Articles whose image is missing or keeps failing are skipped from
 // the payload.
-func (downloader *Downloader) handleDataMessage(clientId string, articles []model.Article) error {
+func (downloader *Downloader) handleDataMessage(clientId string, origin int, seqNum uint32, articles []model.Article) error {
 	var payload bytes.Buffer
 	for _, article := range articles {
 		image, skip, err := downloader.resolveImage(clientId, article)
@@ -185,7 +185,7 @@ func (downloader *Downloader) handleDataMessage(clientId string, articles []mode
 		}
 	}
 
-	msg, err := inner.SerializeQueryResult(clientId, model.Query2, false, payload.String())
+	msg, err := inner.SerializeQueryResultWithSeq(clientId, model.Query2, origin, seqNum, false, payload.String())
 	if err != nil {
 		return err
 	}
