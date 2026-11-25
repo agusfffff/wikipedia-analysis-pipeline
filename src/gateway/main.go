@@ -306,7 +306,7 @@ func (s *Server) handleClient(conn net.Conn) {
 
 	session := s.sessionManager.Register(clientID, conn, br)
 	cleanupOnDisconnect := func() {
-		if session.IsDraining() || s.isShuttingDownNow() {
+		if session.AllQueriesCompleted() || session.IsDraining() || s.isShuttingDownNow() {
 			s.sessionManager.Remove(clientID)
 		} else {
 			s.AbortClient(clientID)

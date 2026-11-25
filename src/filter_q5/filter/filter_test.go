@@ -1,6 +1,7 @@
 package filter
 
 import (
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -239,5 +240,43 @@ func TestFilterRetriesEOFWhenSendFails(t *testing.T) {
 	eofs := eofsQ5(t, sent)
 	if len(eofs[1]) != 1 || eofs[1][0] != 0 {
 		t.Errorf("expected one EOF with 0 batches after the failure, got %v", eofs)
+	}
+}
+
+func TestFilterAbortBeforeAverageDropsPendingAndPropagates(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("STATE_DIR", stateDir)
+
+	results := middlewaretest.New()
+	filter, input, promedio, control := createFilter(t, 1, 1, results)
+	control.Subscribe(control)
+	runFilters(t, []*AvgFilter{filter}, []*middlewaretest.FakeMiddleware{input})
+
+	// Buffered 2021 batch before average arrives
+	input.Deliver(countWordsBatch(t, "c_abort", pair("a", 20)))
+	time.Sleep(40 * time.Millisecond)
+
+	// Abort arrives via promedioExchange
+	abortMsg, _ := inner.SerializeClientAbort("c_abort")
+	promedio.Deliver(*abortMsg)
+
+	sent := middlewaretest.WaitForSent(t, results, 1)
+	cid, err := inner.DeserializeClientAbort(&sent[0].Msg)
+	if err != nil || cid != "c_abort" {
+		t.Fatalf("expected ClientAbort forwarded to results_q5, got cid=%q err=%v", cid, err)
+	}
+
+	// Late average or batch must be discarded without recreating files
+	promedio.Deliver(average(t, "c_abort", 10))
+	input.Deliver(countWordsBatch(t, "c_abort", pair("b", 30)))
+	time.Sleep(50 * time.Millisecond)
+
+	if len(results.GetSent()) != 1 {
+		t.Fatalf("expected no results emitted after abort, got %d", len(results.GetSent()))
+	}
+	pendingFiles, _ := filepath.Glob(filepath.Join(stateDir, "filter_q5_1", "pending", "*"))
+	stateFiles, _ := filepath.Glob(filepath.Join(stateDir, "filter_q5_1", "*", "state_*.bin"))
+	if len(pendingFiles) != 0 || len(stateFiles) != 0 {
+		t.Fatalf("expected 0 pending/state files after abort, got pending=%v state=%v", pendingFiles, stateFiles)
 	}
 }

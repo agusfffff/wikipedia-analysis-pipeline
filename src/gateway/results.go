@@ -69,7 +69,7 @@ func (h *ResultHandler) ProcessResultMessage(msg middleware.Message) error {
 	})
 	if err != nil {
 		log.Printf("[Gateway] Failed to stream result to %s: %v. Removing session.", session.ID, err)
-		if h.onAbort != nil && !session.IsDraining() {
+		if h.onAbort != nil && !session.AllQueriesCompleted() && !session.IsDraining() {
 			h.onAbort(session.ID)
 		} else {
 			h.sessionManager.Remove(session.ID)
@@ -108,7 +108,7 @@ func (h *ResultHandler) handleQueryEnd(session *ClientSession, queryID model.Que
 			return nil
 		})
 		if err != nil {
-			if h.onAbort != nil && !session.IsDraining() {
+			if h.onAbort != nil && !session.AllQueriesCompleted() && !session.IsDraining() {
 				h.onAbort(session.ID)
 			} else {
 				h.sessionManager.Remove(session.ID)

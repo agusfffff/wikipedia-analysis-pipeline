@@ -2,6 +2,7 @@ package q2
 
 import (
 	"bytes"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -307,5 +308,42 @@ func TestDuplicateResultMessageDoesNotDuplicateFlush(t *testing.T) {
 	results := decodeQueryResults(t, sent)
 	if results[0].isEnd {
 		t.Errorf("flush = %+v, want the result once plus the end marker", results)
+	}
+}
+
+func TestResultsQ2AbortDropsFilesAndIgnoresLateResults(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("STATE_DIR", stateDir)
+
+	input := middlewaretest.New()
+	output := middlewaretest.New()
+	control := middlewaretest.New()
+	startAccumulator(t, input, output, control)
+
+	deliverResult(t, input, "c_abort", model.Q2Result{Name: "A", URL: "https://wiki/A", ImageBytes: []byte("a")})
+	time.Sleep(50 * time.Millisecond)
+
+	abortMsg, _ := inner.SerializeClientAbort("c_abort")
+	input.Deliver(*abortMsg)
+	time.Sleep(50 * time.Millisecond)
+
+	// Late result arriving after abort (e.g. from another images_downloader) must not recreate files
+	deliverResult(t, input, "c_abort", model.Q2Result{Name: "B", URL: "https://wiki/B", ImageBytes: []byte("b")})
+	time.Sleep(50 * time.Millisecond)
+
+	bins, _ := filepath.Glob(filepath.Join(stateDir, "results_q2_1", "**"))
+	stateFiles, _ := filepath.Glob(filepath.Join(stateDir, "results_q2_1", "*", "state_*.bin"))
+	recordFiles, _ := filepath.Glob(filepath.Join(stateDir, "results_q2_1", "*.bin"))
+	_ = bins
+	if len(stateFiles) != 0 {
+		t.Fatalf("expected 0 per-client state files after abort, got %v", stateFiles)
+	}
+	for _, f := range recordFiles {
+		if filepath.Base(f) != "aborted_clients.bin" {
+			t.Fatalf("unexpected per-client record file left on disk: %s", f)
+		}
+	}
+	if len(output.GetSent()) != 0 {
+		t.Fatalf("expected 0 output messages for aborted client, got %d", len(output.GetSent()))
 	}
 }
