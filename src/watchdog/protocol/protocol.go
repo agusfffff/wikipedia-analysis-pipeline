@@ -111,8 +111,15 @@ func DecodeControl(data []byte) (Control, error) {
 	if err != nil {
 		return Control{}, err
 	}
+	if !validControlType(t) {
+		return Control{}, fmt.Errorf("unexpected control type %d", t)
+	}
 	c := Control{Type: t, FromID: r.ReadUint32()}
 	return c, r.Err()
+}
+
+func validControlType(t Type) bool {
+	return t >= ElectionType && t <= CoordinatorType
 }
 
 // TypeOf returns the message type of a watchdog datagram.

@@ -90,6 +90,25 @@ func TestDecodeRejectsInvalidInput(t *testing.T) {
 	}
 }
 
+func TestDecodeControlRejectsNonControlTypes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		typ  Type
+	}{
+		{"ping", PingType},
+		{"pong", PongType},
+		{"unknown_zero", 0},
+		{"unknown_high", CoordinatorType + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := EncodeControl(Control{Type: tc.typ, FromID: 5})
+			if _, err := DecodeControl(data); err == nil {
+				t.Fatalf("DecodeControl accepted type %d", tc.typ)
+			}
+		})
+	}
+}
+
 func TestFrameRoundTrip(t *testing.T) {
 	payload := EncodePong(Pong{Seq: 9, SenderID: 3, Generation: 1, HeartbeatSeq: 2})
 	var buf bytes.Buffer
