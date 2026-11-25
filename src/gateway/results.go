@@ -14,6 +14,7 @@ import (
 // ResultHandler routes query results from RabbitMQ to client TCP sockets.
 type ResultHandler struct {
 	sessionManager *SessionManager
+	onAbort        func(string)
 }
 
 // NewResultHandler creates a new ResultHandler instance.
@@ -21,15 +22,24 @@ func NewResultHandler(sm *SessionManager) *ResultHandler {
 	return &ResultHandler{sessionManager: sm}
 }
 
+// SetAbortHandler registers a callback invoked when a socket write fails on a
+// non-draining session (meaning the client itself disconnected).
+func (h *ResultHandler) SetAbortHandler(fn func(string)) {
+	h.onAbort = fn
+}
+
 // ProcessResultMessage deserializes a query result from RabbitMQ and forwards it to the client.
 func (h *ResultHandler) ProcessResultMessage(msg middleware.Message) error {
-	clientID, queryID, isEnd, payload, err := inner.DeserializeQueryResult(&msg)
+	clientID, queryID, producerID, seqNum, isEnd, payload, err := inner.DeserializeQueryResultWithSeq(&msg)
 	if err != nil {
 		return fmt.Errorf("error deserializing query result message: %w", err)
 	}
 
 	session, exists := h.sessionManager.Get(clientID)
 	if !exists {
+		if h.sessionManager.IsAborted(clientID) {
+			return nil
+		}
 		return fmt.Errorf("client session %s is not active; requeueing result", clientID)
 	}
 
@@ -45,15 +55,33 @@ func (h *ResultHandler) ProcessResultMessage(msg middleware.Message) error {
 		return nil
 	}
 
-	// Direct passthrough of result bytes to the client socket
+	if session.IsResultBatchDelivered(queryID, producerID, seqNum) {
+		return nil
+	}
+
 	err = session.WriteSafe(func(w io.Writer) error {
+		if seqNum > 0 {
+			return external.WriteResultBatch(w, uint32(queryID), uint32(producerID), seqNum, []byte(payload))
+		}
+		// Unsequenced legacy payload passthrough
 		_, writeErr := w.Write([]byte(payload))
 		return writeErr
 	})
 	if err != nil {
 		log.Printf("[Gateway] Failed to stream result to %s: %v. Removing session.", session.ID, err)
-		h.sessionManager.Remove(session.ID)
+		if h.onAbort != nil && !session.AllQueriesCompleted() && !session.IsDraining() {
+			h.onAbort(session.ID)
+		} else {
+			h.sessionManager.Remove(session.ID)
+		}
 		return err
+	}
+
+	if seqNum > 0 {
+		session.MarkResultBatchDelivered(queryID, producerID, seqNum)
+		if h.sessionManager != nil {
+			h.sessionManager.SyncSession(session)
+		}
 	}
 
 	return nil
@@ -80,7 +108,11 @@ func (h *ResultHandler) handleQueryEnd(session *ClientSession, queryID model.Que
 			return nil
 		})
 		if err != nil {
-			h.sessionManager.Remove(session.ID)
+			if h.onAbort != nil && !session.AllQueriesCompleted() && !session.IsDraining() {
+				h.onAbort(session.ID)
+			} else {
+				h.sessionManager.Remove(session.ID)
+			}
 			return err
 		}
 	}

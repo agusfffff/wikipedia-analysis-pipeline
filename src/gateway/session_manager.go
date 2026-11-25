@@ -27,15 +27,18 @@ type SessionManager struct {
 	reservations map[string]clientReservation
 	history      map[string]PersistedSession
 	store        *state.ClientStore[PersistedSession]
+	aborted      *state.ExpiringSet
 	controlSync  middleware.Middleware
 }
 
 // NewSessionManager creates a new SessionManager instance.
 func NewSessionManager() *SessionManager {
+	aborted, _ := state.NewExpiringSet("", state.DefaultEntryTTL)
 	return &SessionManager{
 		sessions:     make(map[string]*ClientSession),
 		reservations: make(map[string]clientReservation),
 		history:      make(map[string]PersistedSession),
+		aborted:      aborted,
 	}
 }
 
@@ -44,6 +47,11 @@ func (m *SessionManager) EnablePersistence(dir string, controlSync middleware.Mi
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	aborted, err := state.NewExpiringSet(filepath.Join(dir, "aborted_clients.bin"), state.DefaultEntryTTL)
+	if err != nil {
+		return err
+	}
+	m.aborted = aborted
 	m.controlSync = controlSync
 	m.store = state.NewClientStore[PersistedSession](filepath.Join(dir, "sessions"), encodePersistedSession, decodePersistedSession)
 	loaded, err := m.store.LoadAll()
@@ -51,6 +59,15 @@ func (m *SessionManager) EnablePersistence(dir string, controlSync middleware.Mi
 		return err
 	}
 	for cid, snap := range loaded {
+		if snap.Aborted {
+			m.aborted.Add(cid)
+			_ = m.store.Drop(cid)
+			continue
+		}
+		if snap.Finished {
+			_ = m.store.Drop(cid)
+			continue
+		}
 		m.history[cid] = snap
 	}
 	if len(loaded) > 0 {
@@ -152,16 +169,73 @@ func (m *SessionManager) ApplyRemoteSync(snap PersistedSession) {
 	if snap.ClientID == "" {
 		return
 	}
+	if snap.Aborted {
+		m.dropAbortedLocal(snap.ClientID)
+		return
+	}
+	if m.IsAborted(snap.ClientID) {
+		return
+	}
 	m.persistAndBroadcast(snap, false)
+}
+
+// IsAborted reports whether clientID was recently aborted.
+func (m *SessionManager) IsAborted(clientID string) bool {
+	return m.aborted != nil && m.aborted.Has(clientID)
+}
+
+// MarkAborted marks clientID as aborted, cleans up local state and queues, and
+// notifies peer gateways. Returns false if clientID was already aborted.
+func (m *SessionManager) MarkAborted(clientID string) bool {
+	if clientID == "" {
+		return false
+	}
+	if m.aborted != nil && !m.aborted.Add(clientID) {
+		return false
+	}
+
+	ctrl := m.dropAbortedLocal(clientID)
+	if ctrl != nil {
+		_ = ctrl.Send(SerializeSessionSync(PersistedSession{
+			ClientID: clientID,
+			Aborted:  true,
+		}))
+	}
+	return true
+}
+
+func (m *SessionManager) dropAbortedLocal(clientID string) middleware.Middleware {
+	if m.aborted != nil {
+		m.aborted.Add(clientID)
+	}
+	m.mu.Lock()
+	session := m.sessions[clientID]
+	delete(m.sessions, clientID)
+	delete(m.reservations, clientID)
+	delete(m.history, clientID)
+	store := m.store
+	ctrl := m.controlSync
+	m.mu.Unlock()
+
+	if session != nil {
+		session.DeleteResultsQueue()
+		_ = session.Close()
+	}
+	if store != nil {
+		_ = store.Drop(clientID)
+	}
+	return ctrl
 }
 
 func (m *SessionManager) persistAndBroadcast(snap PersistedSession, broadcast bool) {
 	m.mu.Lock()
 	merged := m.history[snap.ClientID].Clone()
 	merged.Merge(snap)
-	m.history[snap.ClientID] = merged
-	if merged.Finished {
+	if merged.Finished || merged.Aborted {
 		delete(m.reservations, snap.ClientID)
+		delete(m.history, snap.ClientID)
+	} else {
+		m.history[snap.ClientID] = merged
 	}
 	if active, ok := m.sessions[snap.ClientID]; ok && !broadcast {
 		active.queriesMu.Lock()
@@ -173,7 +247,7 @@ func (m *SessionManager) persistAndBroadcast(snap PersistedSession, broadcast bo
 	m.mu.Unlock()
 
 	if store != nil {
-		if merged.Finished {
+		if merged.Finished || merged.Aborted {
 			_ = store.Drop(snap.ClientID)
 		} else {
 			_ = store.Save(snap.ClientID, merged)
@@ -207,7 +281,7 @@ func (m *SessionManager) Get(clientID string) (*ClientSession, bool) {
 	return session, exists
 }
 
-// Remove closes and unregisters a client session.
+// Remove syncs, closes, and unregisters a client session.
 func (m *SessionManager) Remove(clientID string) {
 	m.mu.Lock()
 	session, exists := m.sessions[clientID]
@@ -217,6 +291,7 @@ func (m *SessionManager) Remove(clientID string) {
 	m.mu.Unlock()
 
 	if exists {
+		m.SyncSession(session)
 		_ = session.Close()
 	}
 }

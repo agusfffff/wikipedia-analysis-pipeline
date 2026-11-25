@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"tp-wikimedia/common/messageprotocol/external"
+	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/model"
 	"tp-wikimedia/common/ready"
@@ -31,6 +32,7 @@ type Config struct {
 	ArticlesQueue   string
 	ResultsExchange string
 	ControlExchange string
+	ParserQuantity  int
 }
 
 func getEnvOrDefault(key, fallback string) string {
@@ -45,6 +47,10 @@ func loadConfig() Config {
 	if err != nil {
 		rabbitPort = 5672
 	}
+	parserQty, err := strconv.Atoi(getEnvOrDefault("PARSER_QUANTITY", "1"))
+	if err != nil || parserQty <= 0 {
+		parserQty = 1
+	}
 
 	return Config{
 		GatewayID:       getEnvOrDefault("GATEWAY_ID", "gateway_1"),
@@ -54,6 +60,7 @@ func loadConfig() Config {
 		ArticlesQueue:   getEnvOrDefault("ARTICLES_QUEUE", "articles"),
 		ResultsExchange: getEnvOrDefault("RESULTS_EXCHANGE", "results"),
 		ControlExchange: getEnvOrDefault("CONTROL_EXCHANGE", "gateway_control"),
+		ParserQuantity:  parserQty,
 	}
 }
 
@@ -85,8 +92,8 @@ func NewServer(cfg Config) (*Server, error) {
 		Port:     cfg.RabbitPort,
 	}
 
-	// 1. Articles Queue Producer (Work Queue)
-	articlesProducer, err := middleware.CreateQueueMiddleware(cfg.ArticlesQueue, connSettings)
+	// 1. Articles Direct Exchange Producer (routes deterministically to each parser replica's exclusive queue)
+	articlesProducer, err := middleware.CreateExchangeMiddleware(cfg.ArticlesQueue, nil, connSettings)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create articles queue middleware: %w", err)
 	}
@@ -123,15 +130,63 @@ func NewServerWithMiddleware(cfg Config, articlesProducer middleware.Middleware,
 func NewServerWithFactory(cfg Config, articlesProducer middleware.Middleware, resultsConsumerFactory ResultsConsumerFactory) *Server {
 	sessionManager := NewSessionManager()
 	ingestionHandler := NewIngestionHandler(articlesProducer, cfg.GatewayID, sessionManager)
+	if cfg.ParserQuantity > 0 {
+		ingestionHandler.SetParserQuantity(cfg.ParserQuantity)
+	}
 	resultHandler := NewResultHandler(sessionManager)
 
-	return &Server{
+	srv := &Server{
 		config:                 cfg,
 		sessionManager:         sessionManager,
 		articlesProducer:       articlesProducer,
 		resultsConsumerFactory: resultsConsumerFactory,
 		ingestionHandler:       ingestionHandler,
 		resultHandler:          resultHandler,
+	}
+	resultHandler.SetAbortHandler(func(cid string) {
+		if srv.isShuttingDownNow() {
+			srv.sessionManager.Remove(cid)
+			return
+		}
+		srv.AbortClient(cid)
+	})
+	return srv
+}
+
+func (s *Server) isShuttingDownNow() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.isShuttingDown
+}
+
+// AbortClient cleans up all gateway resources for a disconnected client and
+// broadcasts MsgClientAbort to every parser replica so the pipeline drops its state.
+func (s *Server) AbortClient(clientID string) {
+	if !s.sessionManager.MarkAborted(clientID) {
+		return
+	}
+	log.Printf("[Gateway %s] Client %s disconnected; aborting and cleaning up pipeline", s.config.GatewayID, clientID)
+
+	if s.config.RabbitHost != "" && s.config.ResultsExchange != "" {
+		connSettings := middleware.ConnSettings{Hostname: s.config.RabbitHost, Port: s.config.RabbitPort}
+		_ = middleware.DeleteQueueIfExists(s.config.ResultsExchange+"."+clientID, connSettings)
+	}
+
+	if s.articlesProducer != nil {
+		abortMsg, err := inner.SerializeClientAbort(clientID)
+		if err != nil {
+			log.Printf("[Gateway %s] Failed to serialize ClientAbort for %s: %v", s.config.GatewayID, clientID, err)
+			return
+		}
+		nParsers := s.config.ParserQuantity
+		if nParsers <= 0 {
+			nParsers = 1
+		}
+		for r := 1; r <= nParsers; r++ {
+			if err := s.articlesProducer.SendWithKey(*abortMsg, strconv.Itoa(r)); err != nil {
+				log.Printf("[Gateway %s] Failed to publish ClientAbort for %s to parser %d: %v", s.config.GatewayID, clientID, r, err)
+			}
+		}
 	}
 }
 
@@ -208,6 +263,7 @@ func (s *Server) handleClient(conn net.Conn) {
 	var firstBatchIsPending bool
 	var pendingRawBatch []model.RawArticle
 	var pendingBatchDiskBytes uint64
+	var pendingBatchSeq uint32
 
 	switch msgType {
 	case external.MsgClientHandshake:
@@ -225,7 +281,7 @@ func (s *Server) handleClient(conn net.Conn) {
 
 	case external.MsgArticleBatch:
 		// Client directly streamed first batch without handshake; generate client ID
-		rawBatch, diskBytes, err := external.ReadArticleBatchWithProgress(br)
+		rawBatch, diskBytes, batchSeq, err := external.ReadArticleBatchWithSeq(br)
 		if err != nil {
 			log.Printf("[Gateway %s] Error reading first batch from %s: %v", s.config.GatewayID, conn.RemoteAddr(), err)
 			_ = conn.Close()
@@ -235,6 +291,7 @@ func (s *Server) handleClient(conn net.Conn) {
 		firstBatchIsPending = true
 		pendingRawBatch = rawBatch
 		pendingBatchDiskBytes = diskBytes
+		pendingBatchSeq = batchSeq
 		_ = conn.SetDeadline(time.Time{})
 
 	case external.MsgRouterStatusProbe:
@@ -248,6 +305,13 @@ func (s *Server) handleClient(conn net.Conn) {
 	}
 
 	session := s.sessionManager.Register(clientID, conn, br)
+	cleanupOnDisconnect := func() {
+		if session.AllQueriesCompleted() || session.IsDraining() || s.isShuttingDownNow() {
+			s.sessionManager.Remove(clientID)
+		} else {
+			s.AbortClient(clientID)
+		}
+	}
 
 	if s.resultsConsumerFactory != nil {
 		resultsConsumer, err := s.resultsConsumerFactory(clientID)
@@ -270,7 +334,7 @@ func (s *Server) handleClient(conn net.Conn) {
 		// Acknowledge handshake only after the client's results queue is declared and bound
 		if err := external.WriteAck(conn); err != nil {
 			log.Printf("[Gateway %s] Failed to send handshake ACK to %s: %v", s.config.GatewayID, clientID, err)
-			s.sessionManager.Remove(clientID)
+			cleanupOnDisconnect()
 			return
 		}
 	}
@@ -279,9 +343,9 @@ func (s *Server) handleClient(conn net.Conn) {
 
 	// If there was an already-read first batch, process it now
 	if firstBatchIsPending {
-		if err := s.ingestionHandler.ProcessBatch(session, pendingRawBatch, pendingBatchDiskBytes); err != nil {
+		if err := s.ingestionHandler.ProcessBatchWithSeq(session, pendingRawBatch, pendingBatchSeq, pendingBatchDiskBytes); err != nil {
 			log.Printf("[Gateway %s] Error processing initial batch for %s: %v", s.config.GatewayID, clientID, err)
-			s.sessionManager.Remove(clientID)
+			cleanupOnDisconnect()
 			return
 		}
 	}
@@ -291,11 +355,18 @@ func (s *Server) handleClient(conn net.Conn) {
 		if !errors.Is(err, io.EOF) {
 			log.Printf("[Gateway %s] Ingestion error for client %s: %v", s.config.GatewayID, clientID, err)
 		}
-		s.sessionManager.Remove(clientID)
+		cleanupOnDisconnect()
 		return
 	}
 
 	log.Printf("[Gateway %s] Ingestion completed for client %s. Awaiting query results...", s.config.GatewayID, clientID)
+
+	if session.AllQueriesCompleted() {
+		_ = session.WriteSafe(external.WriteEndOfClient)
+		session.DeleteResultsQueue()
+		s.sessionManager.Remove(clientID)
+		return
+	}
 
 	// While waiting for query results, detect if client terminates or disconnects prematurely
 	disconnectCh := make(chan struct{})
@@ -304,7 +375,7 @@ func (s *Server) handleClient(conn net.Conn) {
 		for {
 			_, readErr := br.Read(buf)
 			if readErr != nil {
-				s.sessionManager.Remove(clientID)
+				cleanupOnDisconnect()
 				close(disconnectCh)
 				return
 			}
@@ -429,4 +500,7 @@ func main() {
 	if err := server.Start(); err != nil && !errors.Is(err, net.ErrClosed) {
 		log.Printf("[Gateway %s] Server exited with error: %v", cfg.GatewayID, err)
 	}
+	// Ensure graceful Shutdown() completes (draining in-flight batches and flushing
+	// session state to disk and peer gateways) before main() exits the process.
+	server.Shutdown()
 }

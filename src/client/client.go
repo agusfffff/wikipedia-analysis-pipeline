@@ -2,12 +2,14 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
+	"sync"
 	"time"
 
 	"tp-wikimedia/common/messageprotocol/external"
@@ -34,18 +36,43 @@ func (g *gatewayConn) close() {
 // Client coordinates discovering the Gateway, streaming article datasets,
 // and receiving query results concurrently over a full-duplex TCP connection.
 type Client struct {
-	cfg    Config
-	reader DatasetReader
-	writer *ResultWriter
+	cfg               Config
+	reader            DatasetReader
+	writer            *ResultWriter
+	seenResultMu      sync.Mutex
+	seenResultBatches map[uint64]map[uint32]struct{}
 }
 
 // NewClient creates a new Client instance.
 func NewClient(cfg Config, reader DatasetReader, writer *ResultWriter) *Client {
 	return &Client{
-		cfg:    cfg,
-		reader: reader,
-		writer: writer,
+		cfg:               cfg,
+		reader:            reader,
+		writer:            writer,
+		seenResultBatches: make(map[uint64]map[uint32]struct{}),
 	}
+}
+
+// markResultBatchSeen returns true if (queryID, producerID, seqNum) has not been
+// seen before (recording it), or false if it is a duplicate redelivery.
+func (c *Client) markResultBatchSeen(queryID, producerID, seqNum uint32) bool {
+	if seqNum == 0 {
+		return true
+	}
+	key := (uint64(queryID) << 32) | uint64(producerID)
+	c.seenResultMu.Lock()
+	defer c.seenResultMu.Unlock()
+	if c.seenResultBatches == nil {
+		c.seenResultBatches = make(map[uint64]map[uint32]struct{})
+	}
+	if _, dup := c.seenResultBatches[key][seqNum]; dup {
+		return false
+	}
+	if c.seenResultBatches[key] == nil {
+		c.seenResultBatches[key] = make(map[uint32]struct{})
+	}
+	c.seenResultBatches[key][seqNum] = struct{}{}
+	return true
 }
 
 func (c *Client) failoverEnabled() bool {
@@ -369,7 +396,7 @@ func (c *Client) streamDataset(ctx context.Context, gwInfo *GatewayInfo, gw *gat
 			c.remainingBytes(consumedBytes, false),
 			fmt.Sprintf("batch %d", batchCount),
 			func(conn net.Conn) error {
-				return external.WriteArticleBatch(conn, batch, item.diskBytes)
+				return external.WriteArticleBatchWithSeq(conn, uint32(batchCount), batch, item.diskBytes)
 			},
 		)
 		if err != nil {
@@ -386,7 +413,7 @@ func (c *Client) streamDataset(ctx context.Context, gwInfo *GatewayInfo, gw *gat
 
 	var err error
 	gw, err = c.sendWithFailover(ctx, gwInfo, gw, 0, "EndOfRecords", func(conn net.Conn) error {
-		return external.WriteEndOfRecords(conn)
+		return external.WriteEndOfRecords(conn, uint32(batchCount))
 	})
 	if err != nil {
 		return gw, err
@@ -431,82 +458,32 @@ func (c *Client) receiveLoop(ctx context.Context, conn net.Conn, ackCh chan<- st
 				return
 			}
 
-		case external.MsgResultQ1:
-			res, err := external.ReadResultQ1(reader)
+		case external.MsgResultBatch:
+			queryID, producerID, seqNum, payload, err := external.ReadResultBatch(reader)
 			if err != nil {
-				loopErr = fmt.Errorf("failed to read Q1 result: %w", err)
+				loopErr = fmt.Errorf("failed to read result batch: %w", err)
 				return
 			}
-			if c.writer != nil {
-				if err := c.writer.WriteQ1(res); err != nil {
-					loopErr = fmt.Errorf("failed to write Q1 result: %w", err)
+			if !c.markResultBatchSeen(queryID, producerID, seqNum) {
+				continue
+			}
+			pr := bytes.NewReader(payload)
+			for pr.Len() > 0 {
+				innerType, err := external.ReadMsgType(pr)
+				if err != nil {
+					loopErr = fmt.Errorf("failed to read inner result type: %w", err)
+					return
+				}
+				if err := c.dispatchResultPacket(innerType, pr); err != nil {
+					loopErr = err
 					return
 				}
 			}
 
-		case external.MsgResultQ2:
-			res, err := external.ReadResultQ2(reader)
-			if err != nil {
-				loopErr = fmt.Errorf("failed to read Q2 result: %w", err)
+		case external.MsgResultQ1, external.MsgResultQ2, external.MsgResultQ3, external.MsgResultQ4, external.MsgResultQ4Top, external.MsgResultQ5:
+			if err := c.dispatchResultPacket(msgType, reader); err != nil {
+				loopErr = err
 				return
-			}
-			if c.writer != nil {
-				if err := c.writer.WriteQ2(res); err != nil {
-					loopErr = fmt.Errorf("failed to write Q2 result: %w", err)
-					return
-				}
-			}
-
-		case external.MsgResultQ3:
-			res, err := external.ReadResultQ3(reader)
-			if err != nil {
-				loopErr = fmt.Errorf("failed to read Q3 result: %w", err)
-				return
-			}
-			if c.writer != nil {
-				if err := c.writer.WriteQ3(res); err != nil {
-					loopErr = fmt.Errorf("failed to write Q3 result: %w", err)
-					return
-				}
-			}
-
-		case external.MsgResultQ4:
-			res, err := external.ReadResultQ4(reader)
-			if err != nil {
-				loopErr = fmt.Errorf("failed to read Q4 result: %w", err)
-				return
-			}
-			if c.writer != nil {
-				if err := c.writer.WriteQ4(res); err != nil {
-					loopErr = fmt.Errorf("failed to write Q4 result: %w", err)
-					return
-				}
-			}
-
-		case external.MsgResultQ4Top:
-			items, err := external.ReadResultQ4Top(reader)
-			if err != nil {
-				loopErr = fmt.Errorf("failed to read Q4Top results: %w", err)
-				return
-			}
-			if c.writer != nil {
-				if err := c.writer.WriteQ4Top(items); err != nil {
-					loopErr = fmt.Errorf("failed to write Q4Top results: %w", err)
-					return
-				}
-			}
-
-		case external.MsgResultQ5:
-			res, err := external.ReadResultQ5(reader)
-			if err != nil {
-				loopErr = fmt.Errorf("failed to read Q5 result: %w", err)
-				return
-			}
-			if c.writer != nil {
-				if err := c.writer.WriteQ5(res); err != nil {
-					loopErr = fmt.Errorf("failed to write Q5 result: %w", err)
-					return
-				}
 			}
 
 		case external.MsgEndOfQuery:
@@ -533,4 +510,78 @@ func (c *Client) receiveLoop(ctx context.Context, conn net.Conn, ackCh chan<- st
 			return
 		}
 	}
+}
+
+func (c *Client) dispatchResultPacket(msgType external.MsgType, reader io.Reader) error {
+	switch msgType {
+	case external.MsgResultQ1:
+		res, err := external.ReadResultQ1(reader)
+		if err != nil {
+			return fmt.Errorf("failed to read Q1 result: %w", err)
+		}
+		if c.writer != nil {
+			if err := c.writer.WriteQ1(res); err != nil {
+				return fmt.Errorf("failed to write Q1 result: %w", err)
+			}
+		}
+
+	case external.MsgResultQ2:
+		res, err := external.ReadResultQ2(reader)
+		if err != nil {
+			return fmt.Errorf("failed to read Q2 result: %w", err)
+		}
+		if c.writer != nil {
+			if err := c.writer.WriteQ2(res); err != nil {
+				return fmt.Errorf("failed to write Q2 result: %w", err)
+			}
+		}
+
+	case external.MsgResultQ3:
+		res, err := external.ReadResultQ3(reader)
+		if err != nil {
+			return fmt.Errorf("failed to read Q3 result: %w", err)
+		}
+		if c.writer != nil {
+			if err := c.writer.WriteQ3(res); err != nil {
+				return fmt.Errorf("failed to write Q3 result: %w", err)
+			}
+		}
+
+	case external.MsgResultQ4:
+		res, err := external.ReadResultQ4(reader)
+		if err != nil {
+			return fmt.Errorf("failed to read Q4 result: %w", err)
+		}
+		if c.writer != nil {
+			if err := c.writer.WriteQ4(res); err != nil {
+				return fmt.Errorf("failed to write Q4 result: %w", err)
+			}
+		}
+
+	case external.MsgResultQ4Top:
+		items, err := external.ReadResultQ4Top(reader)
+		if err != nil {
+			return fmt.Errorf("failed to read Q4Top results: %w", err)
+		}
+		if c.writer != nil {
+			if err := c.writer.WriteQ4Top(items); err != nil {
+				return fmt.Errorf("failed to write Q4Top results: %w", err)
+			}
+		}
+
+	case external.MsgResultQ5:
+		res, err := external.ReadResultQ5(reader)
+		if err != nil {
+			return fmt.Errorf("failed to read Q5 result: %w", err)
+		}
+		if c.writer != nil {
+			if err := c.writer.WriteQ5(res); err != nil {
+				return fmt.Errorf("failed to write Q5 result: %w", err)
+			}
+		}
+
+	default:
+		return fmt.Errorf("unexpected result message type %v", msgType)
+	}
+	return nil
 }

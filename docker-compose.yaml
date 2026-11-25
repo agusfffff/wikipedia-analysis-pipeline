@@ -29,6 +29,7 @@ services:
       - ARTICLES_QUEUE=Articles
       - RESULTS_EXCHANGE=results
       - CONTROL_EXCHANGE=gateway_control
+      - PARSER_QUANTITY=3
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -139,6 +140,7 @@ services:
       - ARTICLES_QUEUE=Articles
       - RESULTS_EXCHANGE=results
       - CONTROL_EXCHANGE=gateway_control
+      - PARSER_QUANTITY=3
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -249,6 +251,7 @@ services:
       - ARTICLES_QUEUE=Articles
       - RESULTS_EXCHANGE=results
       - CONTROL_EXCHANGE=gateway_control
+      - PARSER_QUANTITY=3
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -346,63 +349,17 @@ services:
     networks:
       - distri_net
 
-  router_1:
+  router:
     image: tp-wikimedia
     pull_policy: missing
     entrypoint: ["/app/router"]
-    environment:
-      - ROUTER_PORT=8000
-      - REPLICA_ID=1
-      - "GATEWAY_HOSTS=gateway_1:8001,gateway_2:8002,gateway_3:8003"
-      - STATE_DIR=/var/lib/tp-state
-    depends_on:
-      gateway_1:
-        condition: service_healthy
-      gateway_2:
-        condition: service_healthy
-      gateway_3:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
-      interval: 1s
-      timeout: 1s
-      retries: 60
-    networks:
-      - distri_net
     build:
       context: ./src
-
-  router_2:
-    image: tp-wikimedia
-    pull_policy: never
-    entrypoint: ["/app/router"]
+    container_name: router
+    ports:
+      - "8000:8000"
     environment:
       - ROUTER_PORT=8000
-      - REPLICA_ID=2
-      - "GATEWAY_HOSTS=gateway_1:8001,gateway_2:8002,gateway_3:8003"
-      - STATE_DIR=/var/lib/tp-state
-    depends_on:
-      gateway_1:
-        condition: service_healthy
-      gateway_2:
-        condition: service_healthy
-      gateway_3:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
-      interval: 1s
-      timeout: 1s
-      retries: 60
-    networks:
-      - distri_net
-
-  router_3:
-    image: tp-wikimedia
-    pull_policy: never
-    entrypoint: ["/app/router"]
-    environment:
-      - ROUTER_PORT=8000
-      - REPLICA_ID=3
       - "GATEWAY_HOSTS=gateway_1:8001,gateway_2:8002,gateway_3:8003"
       - STATE_DIR=/var/lib/tp-state
     depends_on:
@@ -433,6 +390,8 @@ services:
       - Q2_QUEUE=Bio
       - Q3_QUEUE=Abstract
       - CONTROL_EXCHANGE=parser_control
+      - PARSER_QUANTITY=3
+      - RESULTS_Q1_QUANTITY=3
       - REPLICA_ID=1
     depends_on:
       rabbitmq:
@@ -458,6 +417,8 @@ services:
       - Q2_QUEUE=Bio
       - Q3_QUEUE=Abstract
       - CONTROL_EXCHANGE=parser_control
+      - PARSER_QUANTITY=3
+      - RESULTS_Q1_QUANTITY=3
       - REPLICA_ID=2
     depends_on:
       rabbitmq:
@@ -483,6 +444,8 @@ services:
       - Q2_QUEUE=Bio
       - Q3_QUEUE=Abstract
       - CONTROL_EXCHANGE=parser_control
+      - PARSER_QUANTITY=3
+      - RESULTS_Q1_QUANTITY=3
       - REPLICA_ID=3
     depends_on:
       rabbitmq:
@@ -579,7 +542,12 @@ services:
       - RABBIT_PORT=5672
       - STATE_DIR=/var/lib/tp-state
       - ABSTRACT_QUEUE=Abstract
-      - WORDS_EXCHANGE=Words
+      - WORDS_Q3_QUEUE=words.split_words
+      - WORDS_Q4_QUEUE=words.sum_q4
+      - WORDS_Q5_QUEUE=words.count_words
+      - SPLIT_WORDS_QUANTITY=3
+      - SUM_Q4_QUANTITY=3
+      - COUNT_WORDS_QUANTITY=3
       - REPLICA_ID=1
     depends_on:
       rabbitmq:
@@ -601,7 +569,12 @@ services:
       - RABBIT_PORT=5672
       - STATE_DIR=/var/lib/tp-state
       - ABSTRACT_QUEUE=Abstract
-      - WORDS_EXCHANGE=Words
+      - WORDS_Q3_QUEUE=words.split_words
+      - WORDS_Q4_QUEUE=words.sum_q4
+      - WORDS_Q5_QUEUE=words.count_words
+      - SPLIT_WORDS_QUANTITY=3
+      - SUM_Q4_QUANTITY=3
+      - COUNT_WORDS_QUANTITY=3
       - REPLICA_ID=2
     depends_on:
       rabbitmq:
@@ -623,7 +596,12 @@ services:
       - RABBIT_PORT=5672
       - STATE_DIR=/var/lib/tp-state
       - ABSTRACT_QUEUE=Abstract
-      - WORDS_EXCHANGE=Words
+      - WORDS_Q3_QUEUE=words.split_words
+      - WORDS_Q4_QUEUE=words.sum_q4
+      - WORDS_Q5_QUEUE=words.count_words
+      - SPLIT_WORDS_QUANTITY=3
+      - SUM_Q4_QUANTITY=3
+      - COUNT_WORDS_QUANTITY=3
       - REPLICA_ID=3
     depends_on:
       rabbitmq:
@@ -646,11 +624,12 @@ services:
       - STATE_DIR=/var/lib/tp-state
       - IMAGES_QUEUE=Bio
       - Q2_RESULTS_QUEUE=q2_results
+      - RESULTS_Q2_QUANTITY=3
       - REPLICA_ID=1
       - IMAGES_DOWNLOADER_PREFIX=images_downloader
       - LOG_LEVEL=info
       - USER_AGENT=WikimediaArticleAnalysisBot/1.0 (contact@fiuba.uba.ar)
-      - MOCK_IMAGE_DOWNLOAD=false
+      - MOCK_IMAGE_DOWNLOAD=true
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -672,11 +651,12 @@ services:
       - STATE_DIR=/var/lib/tp-state
       - IMAGES_QUEUE=Bio
       - Q2_RESULTS_QUEUE=q2_results
+      - RESULTS_Q2_QUANTITY=3
       - REPLICA_ID=2
       - IMAGES_DOWNLOADER_PREFIX=images_downloader
       - LOG_LEVEL=info
       - USER_AGENT=WikimediaArticleAnalysisBot/1.0 (contact@fiuba.uba.ar)
-      - MOCK_IMAGE_DOWNLOAD=false
+      - MOCK_IMAGE_DOWNLOAD=true
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -698,11 +678,12 @@ services:
       - STATE_DIR=/var/lib/tp-state
       - IMAGES_QUEUE=Bio
       - Q2_RESULTS_QUEUE=q2_results
+      - RESULTS_Q2_QUANTITY=3
       - REPLICA_ID=3
       - IMAGES_DOWNLOADER_PREFIX=images_downloader
       - LOG_LEVEL=info
       - USER_AGENT=WikimediaArticleAnalysisBot/1.0 (contact@fiuba.uba.ar)
-      - MOCK_IMAGE_DOWNLOAD=false
+      - MOCK_IMAGE_DOWNLOAD=true
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1128,6 +1109,8 @@ services:
       - QUEUE_2021=2021
       - COUNT_WORDS_PREFIX=count_words
       - PARSER_QUANTITY=3
+      - SUM_Q5_QUANTITY=3
+      - FILTER_Q5_QUANTITY=3
       - REPLICA_ID=1
       - LOG_LEVEL=info
     depends_on:
@@ -1155,6 +1138,8 @@ services:
       - QUEUE_2021=2021
       - COUNT_WORDS_PREFIX=count_words
       - PARSER_QUANTITY=3
+      - SUM_Q5_QUANTITY=3
+      - FILTER_Q5_QUANTITY=3
       - REPLICA_ID=2
       - LOG_LEVEL=info
     depends_on:
@@ -1182,6 +1167,8 @@ services:
       - QUEUE_2021=2021
       - COUNT_WORDS_PREFIX=count_words
       - PARSER_QUANTITY=3
+      - SUM_Q5_QUANTITY=3
+      - FILTER_Q5_QUANTITY=3
       - REPLICA_ID=3
       - LOG_LEVEL=info
     depends_on:
@@ -1358,6 +1345,7 @@ services:
       - Q5_QUEUE=q5_results
       - FILTER_PREFIX=filter_q5
       - COUNT_WORDS_AMOUNT=3
+      - RESULTS_Q5_QUANTITY=3
       - REPLICA_ID=1
       - LOG_LEVEL=info
     depends_on:
@@ -1384,6 +1372,7 @@ services:
       - Q5_QUEUE=q5_results
       - FILTER_PREFIX=filter_q5
       - COUNT_WORDS_AMOUNT=3
+      - RESULTS_Q5_QUANTITY=3
       - REPLICA_ID=2
       - LOG_LEVEL=info
     depends_on:
@@ -1410,6 +1399,7 @@ services:
       - Q5_QUEUE=q5_results
       - FILTER_PREFIX=filter_q5
       - COUNT_WORDS_AMOUNT=3
+      - RESULTS_Q5_QUANTITY=3
       - REPLICA_ID=3
       - LOG_LEVEL=info
     depends_on:
@@ -1503,7 +1493,7 @@ services:
     pull_policy: never
     entrypoint: ["/app/client"]
     environment:
-      - "ROUTER_HOST=router_1:8000,router_2:8000,router_3:8000"
+      - ROUTER_HOST=router
       - ROUTER_PORT=8000
       - DATA_DIR=/data/demo1
       - OUTPUT_DIR=/output
@@ -1514,11 +1504,71 @@ services:
       - "./datasets:/data:ro"
       - "./output/client_1:/output:rw"
     depends_on:
-      router_1:
+      router:
         condition: service_healthy
-      router_2:
+
+  client_2:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/client"]
+    environment:
+      - ROUTER_HOST=router
+      - ROUTER_PORT=8000
+      - DATA_DIR=/data/demo1
+      - OUTPUT_DIR=/output
+      - BATCH_SIZE=500
+    networks:
+      - distri_net
+    volumes:
+      - "./datasets:/data:ro"
+      - "./output/client_2:/output:rw"
+    depends_on:
+      router:
         condition: service_healthy
-      router_3:
+
+  client_3:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/client"]
+    environment:
+      - ROUTER_HOST=router
+      - ROUTER_PORT=8000
+      - DATA_DIR=/data/demo1
+      - OUTPUT_DIR=/output
+      - BATCH_SIZE=500
+    networks:
+      - distri_net
+    volumes:
+      - "./datasets:/data:ro"
+      - "./output/client_3:/output:rw"
+    depends_on:
+      router:
+        condition: service_healthy
+
+  chaos_monkey:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/chaos_monkey"]
+    environment:
+      - DOCKER_SOCKET=/var/run/docker.sock
+      - CHAOS_INTERVAL=1s
+      - CHAOS_INITIAL_DELAY=1s
+      - CHAOS_COOLDOWN=4s
+      - CHAOS_SIGNAL=SIGTERM
+      - CHAOS_CONTROL_PORT=9090
+      - CHAOS_EXCLUDE=rabbitmq,client,chaos_monkey,watcher
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+    container_name: chaos_monkey
+    volumes:
+      - "/var/run/docker.sock:/var/run/docker.sock"
+    depends_on:
+      router:
         condition: service_healthy
 networks:
 

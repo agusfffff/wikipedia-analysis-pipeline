@@ -89,7 +89,7 @@ func main() {
 
 	connSettings := middleware.ConnSettings{Hostname: cfg.momHost, Port: cfg.momPort}
 
-	input, err := middleware.CreateQueueMiddleware(cfg.inputQueue, connSettings)
+	input, err := middleware.CreateExchangeMiddleware(cfg.inputQueue, []string{strconv.Itoa(cfg.replicaID)}, connSettings)
 	if err != nil {
 		logFatal("while creating input middleware", err)
 	}

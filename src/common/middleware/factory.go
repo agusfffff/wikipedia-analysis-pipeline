@@ -208,8 +208,57 @@ type exchangeMiddleware struct {
 }
 
 func (e *exchangeMiddleware) Delete() error {
+	if len(e.keys) == 0 {
+		return nil
+	}
 	name := e.exchange + "." + strings.Join(e.keys, ".")
 	if _, err := e.channel.QueueDelete(name, false, false, false); err != nil {
+		var amqpErr *amqp.Error
+		if errors.As(err, &amqpErr) && amqpErr.Code == 404 {
+			return nil
+		}
+		return classifyError(err)
+	}
+	return nil
+}
+
+// DeleteQueueIfExists deletes queueName in RabbitMQ without declaring it first,
+// ignoring 404 Not Found errors if the queue does not exist.
+func DeleteQueueIfExists(queueName string, connectionSettings ConnSettings) error {
+	conn, ch, err := dialAndConnectCh(connectionSettings.Hostname, connectionSettings.Port)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = closeChAndConn(ch, conn)
+	}()
+
+	if _, err := ch.QueueDelete(queueName, false, false, false); err != nil {
+		var amqpErr *amqp.Error
+		if errors.As(err, &amqpErr) && amqpErr.Code == 404 {
+			return nil
+		}
+		return classifyError(err)
+	}
+	return nil
+}
+
+// DeleteExchangeIfExists deletes exchangeName in RabbitMQ without declaring it first,
+// ignoring 404 Not Found errors if the exchange does not exist.
+func DeleteExchangeIfExists(exchangeName string, connectionSettings ConnSettings) error {
+	conn, ch, err := dialAndConnectCh(connectionSettings.Hostname, connectionSettings.Port)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = closeChAndConn(ch, conn)
+	}()
+
+	if err := ch.ExchangeDelete(exchangeName, false, false); err != nil {
+		var amqpErr *amqp.Error
+		if errors.As(err, &amqpErr) && amqpErr.Code == 404 {
+			return nil
+		}
 		return classifyError(err)
 	}
 	return nil

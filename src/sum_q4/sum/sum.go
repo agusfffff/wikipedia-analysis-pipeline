@@ -40,6 +40,7 @@ type Sum struct {
 	id              int
 	tracker         *stagesync.Tracker
 	partialsStore   *state.ClientStore[map[int]uint32]
+	aborted         *state.ExpiringSet
 	inputExchange   middleware.Middleware
 	controlExchange middleware.Middleware
 	top20Exchange   middleware.Middleware
@@ -66,10 +67,15 @@ func NewSum(config SumConfig, inputExchange, controlExchange, top20Exchange midd
 			slog.Info("recovered sum_q4 partials from disk", "clients", len(clientPartials))
 		}
 	}
+	aborted, err := state.NewExpiringSet(filepath.Join(dir, "aborted_clients.bin"), state.DefaultEntryTTL)
+	if err != nil {
+		aborted, _ = state.NewExpiringSet("", state.DefaultEntryTTL)
+	}
 	return &Sum{
 		id:              config.Id,
 		tracker:         tracker,
 		partialsStore:   partialsStore,
+		aborted:         aborted,
 		inputExchange:   inputExchange,
 		controlExchange: controlExchange,
 		top20Exchange:   top20Exchange,
@@ -109,9 +115,29 @@ func (sum *Sum) Run() error {
 }
 
 func (sum *Sum) handleMessage(msg middleware.Message, ack func(), nack func()) {
-	clientId, origin, items, isEOF, expected, err := inner.DeserializeWordsBatch(&msg)
+	if inner.MessageType(&msg) == inner.MsgClientAbort {
+		clientId, err := inner.DeserializeClientAbort(&msg)
+		if err != nil {
+			slog.Error("While deserializing ClientAbort", "err", err)
+			ack()
+			return
+		}
+		if err := sum.abortClient(clientId); err != nil {
+			slog.Error("While aborting client", "client", clientId, "err", err)
+			nack()
+			return
+		}
+		ack()
+		return
+	}
+
+	clientId, origin, seqNum, items, isEOF, expected, err := inner.DeserializeWordsBatchWithSeq(&msg)
 	if err != nil {
 		slog.Error("While deserializing words batch", "client", clientId, "err", err)
+		ack()
+		return
+	}
+	if sum.aborted != nil && sum.aborted.Has(clientId) {
 		ack()
 		return
 	}
@@ -122,7 +148,7 @@ func (sum *Sum) handleMessage(msg middleware.Message, ack func(), nack func()) {
 		// each tokenizer replica sends its own EOF, so origin deduplicates redeliveries
 		err = sum.act(clientId, sum.tracker.RecordUpstreamEOF(clientId, strconv.Itoa(origin), expected))
 	} else {
-		err = sum.handleDataMessage(clientId, items)
+		err = sum.handleDataMessage(clientId, seqNum, items)
 	}
 	if err != nil {
 		slog.Error("While handling words batch", "client", clientId, "err", err)
@@ -177,6 +203,30 @@ func (sum *Sum) act(clientId string, res stagesync.Result) error {
 	return nil
 }
 
+func (sum *Sum) abortClient(clientId string) error {
+	if sum.aborted != nil && !sum.aborted.Add(clientId) {
+		return nil
+	}
+	slog.Info("aborting client in sum_q4", "client", clientId)
+	sum.mu.Lock()
+	delete(sum.clientPartials, clientId)
+	_ = sum.partialsStore.Drop(clientId)
+	sum.mu.Unlock()
+	sum.tracker.Drop(clientId)
+
+	abortMsg, err := inner.SerializeClientAbort(clientId)
+	if err != nil {
+		return err
+	}
+	for j := 1; j <= sum.top20Amount; j++ {
+		key := fmt.Sprintf("%s_%d", sum.top20Prefix, j)
+		if err := sum.top20Exchange.SendWithKey(*abortMsg, key); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // publishes the count to every replica (including this one)
 func (sum *Sum) sendReport(clientId string, r *stagesync.Report) error {
 	message, err := inner.SerializeStageEOF(clientId, r.ReplicaID, r.Received, r.Eofs, r.Expected)
@@ -204,15 +254,15 @@ func (sum *Sum) sendEOFs(clientId string, p *partial) error {
 	return nil
 }
 
-func (sum *Sum) handleDataMessage(clientId string, items []inner.TokenizedArticle) error {
-	if err := sum.sendCounts(clientId, items); err != nil {
+func (sum *Sum) handleDataMessage(clientId string, seqNum uint32, items []inner.TokenizedArticle) error {
+	if err := sum.sendCounts(clientId, seqNum, items); err != nil {
 		return err
 	}
 	return sum.act(clientId, sum.tracker.RecordData(clientId))
 }
 
 // counts the words of the batch and sends them to their top20 partitions
-func (sum *Sum) sendCounts(clientId string, items []inner.TokenizedArticle) error {
+func (sum *Sum) sendCounts(clientId string, seqNum uint32, items []inner.TokenizedArticle) error {
 	sum.mu.Lock()
 	defer sum.mu.Unlock()
 
@@ -239,7 +289,7 @@ func (sum *Sum) sendCounts(clientId string, items []inner.TokenizedArticle) erro
 		for word, count := range wordCounts {
 			items = append(items, inner.WordCountPair{Word: word, Count: count})
 		}
-		msg, err := inner.SerializeSumQ4Batch(clientId, sum.id, items, false, 0)
+		msg, err := inner.SerializeSumQ4BatchWithSeq(clientId, sum.id, seqNum, items, false, 0)
 		if err != nil {
 			return err
 		}

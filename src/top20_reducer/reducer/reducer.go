@@ -34,6 +34,7 @@ type Reducer struct {
 	id             int
 	tracker        *stagesync.Tracker
 	partialsStore  *state.ClientStore[map[string]uint32]
+	aborted        *state.ExpiringSet
 	inputExchange  middleware.Middleware
 	joinExchange   middleware.Middleware
 	joinPrefix     string
@@ -58,10 +59,15 @@ func NewReducer(config ReducerConfig, inputExchange, joinExchange middleware.Mid
 			slog.Info("recovered top20_reducer partials from disk", "clients", len(clientPartials))
 		}
 	}
+	aborted, err := state.NewExpiringSet(filepath.Join(dir, "aborted_clients.bin"), state.DefaultEntryTTL)
+	if err != nil {
+		aborted, _ = state.NewExpiringSet("", state.DefaultEntryTTL)
+	}
 	return &Reducer{
 		id:             config.Id,
 		tracker:        tracker,
 		partialsStore:  partialsStore,
+		aborted:        aborted,
 		inputExchange:  inputExchange,
 		joinExchange:   joinExchange,
 		joinPrefix:     config.JoinPrefix,
@@ -80,9 +86,29 @@ func (reducer *Reducer) Run() error {
 }
 
 func (reducer *Reducer) handleMessage(msg middleware.Message, ack func(), nack func()) {
+	if inner.MessageType(&msg) == inner.MsgClientAbort {
+		clientId, err := inner.DeserializeClientAbort(&msg)
+		if err != nil {
+			slog.Error("While deserializing ClientAbort", "err", err)
+			ack()
+			return
+		}
+		if err := reducer.abortClient(clientId); err != nil {
+			slog.Error("While aborting client", "client", clientId, "err", err)
+			nack()
+			return
+		}
+		ack()
+		return
+	}
+
 	clientId, replicaId, wordPair, isEOF, expected, err := inner.DeserializeSumQ4Batch(&msg)
 	if err != nil {
 		slog.Error("While deserializing sum q4 batch", "err", err)
+		ack()
+		return
+	}
+	if reducer.aborted != nil && reducer.aborted.Has(clientId) {
 		ack()
 		return
 	}
@@ -121,6 +147,28 @@ func (reducer *Reducer) closeIfDone(clientId string, res stagesync.Result) error
 	_ = reducer.partialsStore.Drop(clientId)
 	delete(reducer.clientPartials, clientId)
 	reducer.tracker.Finish(clientId)
+	return nil
+}
+
+func (reducer *Reducer) abortClient(clientId string) error {
+	if reducer.aborted != nil && !reducer.aborted.Add(clientId) {
+		return nil
+	}
+	slog.Info("aborting client in top20_reducer", "client", clientId)
+	delete(reducer.clientPartials, clientId)
+	_ = reducer.partialsStore.Drop(clientId)
+	reducer.tracker.Drop(clientId)
+
+	abortMsg, err := inner.SerializeClientAbort(clientId)
+	if err != nil {
+		return err
+	}
+	for j := 1; j <= reducer.joinAmount; j++ {
+		key := fmt.Sprintf("%s_%d", reducer.joinPrefix, j)
+		if err := reducer.joinExchange.SendWithKey(*abortMsg, key); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

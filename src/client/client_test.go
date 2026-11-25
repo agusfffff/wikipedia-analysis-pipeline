@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/csv"
 	"errors"
@@ -81,6 +82,7 @@ func TestClient_SendDataset_SuccessFlow(t *testing.T) {
 				mu.Unlock()
 				_ = external.WriteAck(conn)
 			} else if mType == external.MsgEndOfRecords {
+				_, _ = external.ReadEndOfRecords(conn)
 				_ = external.WriteAck(conn)
 				_ = external.WriteEndOfClient(conn)
 				break
@@ -290,6 +292,7 @@ func TestClient_SendDataset_InterleavedResultsAndACKs(t *testing.T) {
 
 		// 4. EndOfRecords
 		_, _ = external.ReadMsgType(conn)
+		_, _ = external.ReadEndOfRecords(conn)
 		_ = external.WriteAck(conn)
 
 		// 5. Send remaining query results after EOF
@@ -408,6 +411,7 @@ func TestClient_GatewayDisconnectsWhileAwaitingResults(t *testing.T) {
 				_, _ = external.ReadArticleBatch(conn)
 				_ = external.WriteAck(conn)
 			} else if mType == external.MsgEndOfRecords {
+				_, _ = external.ReadEndOfRecords(conn)
 				_ = external.WriteAck(conn)
 				break
 			}
@@ -542,6 +546,7 @@ func TestClient_FailoverToAnotherGatewayDuringIngestion(t *testing.T) {
 				mu.Unlock()
 				_ = external.WriteAck(conn)
 			} else if mType == external.MsgEndOfRecords {
+				_, _ = external.ReadEndOfRecords(conn)
 				_ = external.WriteAck(conn)
 				_ = external.WriteEndOfClient(conn)
 				return
@@ -632,6 +637,7 @@ func TestClient_FailoverToAnotherGatewayWhileAwaitingResults(t *testing.T) {
 				_, _ = external.ReadArticleBatch(conn)
 				_ = external.WriteAck(conn)
 			} else if mType == external.MsgEndOfRecords {
+				_, _ = external.ReadEndOfRecords(conn)
 				_ = external.WriteAck(conn)
 				break
 			}
@@ -654,6 +660,7 @@ func TestClient_FailoverToAnotherGatewayWhileAwaitingResults(t *testing.T) {
 		// Expect EndOfRecords on post-ingestion reconnect
 		mType, _ := external.ReadMsgType(conn)
 		if mType == external.MsgEndOfRecords {
+			_, _ = external.ReadEndOfRecords(conn)
 			_ = external.WriteAck(conn)
 		}
 		_ = external.WriteResultQ3(conn, &model.Q3Result{Word: "resilient"})
@@ -681,6 +688,133 @@ func TestClient_FailoverToAnotherGatewayWhileAwaitingResults(t *testing.T) {
 	client := NewClient(cfg, csvReader, writer)
 	if err := client.Run(context.Background()); err != nil {
 		t.Fatalf("Client.Run with results failover failed: %v", err)
+	}
+}
+
+func TestClient_DeduplicatesResultBatchAcrossGatewayFailover(t *testing.T) {
+	gw1Listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Failed to start gw1: %v", err)
+	}
+	defer gw1Listener.Close()
+	_, gw1PortStr, _ := net.SplitHostPort(gw1Listener.Addr().String())
+	gw1Port, _ := strconv.Atoi(gw1PortStr)
+
+	gw2Listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Failed to start gw2: %v", err)
+	}
+	defer gw2Listener.Close()
+	_, gw2PortStr, _ := net.SplitHostPort(gw2Listener.Addr().String())
+	gw2Port, _ := strconv.Atoi(gw2PortStr)
+
+	routerListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Failed to start router: %v", err)
+	}
+	defer routerListener.Close()
+	_, routerPortStr, _ := net.SplitHostPort(routerListener.Addr().String())
+	routerPort, _ := strconv.Atoi(routerPortStr)
+
+	go func() {
+		for i := 0; i < 2; i++ {
+			conn, err := routerListener.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = external.ReadMsgType(conn)
+			reqID, _ := external.ReadRouterRequestGateway(conn)
+			if i == 0 {
+				_ = external.WriteRouterResponseGateway(conn, "127.0.0.1", uint32(gw1Port), "gw1:"+reqID)
+			} else {
+				_ = external.WriteRouterResponseGateway(conn, "127.0.0.1", uint32(gw2Port), reqID)
+			}
+			_ = conn.Close()
+		}
+	}()
+
+	var batch1Payload bytes.Buffer
+	_ = external.WriteResultQ1(&batch1Payload, &model.Q1Result{URL: "https://wiki/1", DateModified: "2020-01-01"})
+
+	// Gateway 1 sends (Q1, producer=1, seq=1) then crashes before ACK/sync
+	go func() {
+		conn, err := gw1Listener.Accept()
+		if err != nil {
+			return
+		}
+		_, _ = external.ReadMsgType(conn)
+		_, _ = external.ReadClientHandshake(conn)
+		_ = external.WriteAck(conn)
+		for {
+			mType, _ := external.ReadMsgType(conn)
+			if mType == external.MsgArticleBatch {
+				_, _ = external.ReadArticleBatch(conn)
+				_ = external.WriteAck(conn)
+			} else if mType == external.MsgEndOfRecords {
+				_, _ = external.ReadEndOfRecords(conn)
+				_ = external.WriteAck(conn)
+				break
+			}
+		}
+		_ = external.WriteResultBatch(conn, uint32(model.Query1), 1, 1, batch1Payload.Bytes())
+		_ = conn.Close()
+	}()
+
+	// Gateway 2 re-sends duplicate (Q1, producer=1, seq=1) plus new (Q1, producer=1, seq=2)
+	go func() {
+		conn, err := gw2Listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = external.ReadMsgType(conn)
+		_, _ = external.ReadClientHandshake(conn)
+		_ = external.WriteAck(conn)
+		mType, _ := external.ReadMsgType(conn)
+		if mType == external.MsgEndOfRecords {
+			_, _ = external.ReadEndOfRecords(conn)
+			_ = external.WriteAck(conn)
+		}
+		_ = external.WriteResultBatch(conn, uint32(model.Query1), 1, 1, batch1Payload.Bytes())
+
+		var batch2Payload bytes.Buffer
+		_ = external.WriteResultQ1(&batch2Payload, &model.Q1Result{URL: "https://wiki/2", DateModified: "2020-01-02"})
+		_ = external.WriteResultBatch(conn, uint32(model.Query1), 1, 2, batch2Payload.Bytes())
+		_ = external.WriteEndOfClient(conn)
+	}()
+
+	tempOutputDir := t.TempDir()
+	writer, err := NewResultWriter(tempOutputDir)
+	if err != nil {
+		t.Fatalf("Failed to create result writer: %v", err)
+	}
+	defer writer.Close()
+
+	client := NewClient(Config{
+		RouterHost:          "127.0.0.1",
+		RouterPort:          routerPort,
+		ReconnectMaxRetries: 3,
+		ReconnectRetryDelay: 15 * time.Millisecond,
+		ClientID:            "dedup-results",
+		BatchSize:           2,
+		OutputDir:           tempOutputDir,
+	}, NewCSVReader(strings.NewReader(sampleCSVContent())), writer)
+
+	if err := client.SendDataset(context.Background()); err != nil {
+		t.Fatalf("SendDataset failed: %v", err)
+	}
+
+	f, err := os.Open(filepath.Join(tempOutputDir, "q1.csv"))
+	if err != nil {
+		t.Fatalf("Failed to open q1.csv: %v", err)
+	}
+	defer f.Close()
+	rows, err := csv.NewReader(f).ReadAll()
+	if err != nil {
+		t.Fatalf("Failed to read q1.csv: %v", err)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("expected header + 2 unique Q1 rows, got %d rows: %+v", len(rows), rows)
 	}
 }
 
