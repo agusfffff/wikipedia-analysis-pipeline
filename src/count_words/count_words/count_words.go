@@ -28,6 +28,8 @@ type CountWordsConfig struct {
 	Queue2021        string
 	CountWordsPrefix string
 	Parsers          int
+	SumQ5Quantity    int
+	FilterQ5Quantity int
 }
 
 type persistedCount struct {
@@ -57,20 +59,30 @@ type partial struct {
 
 type CountWords struct {
 	id              int
-	parsers         int
-	inputExchange   middleware.Middleware
-	controlExchange middleware.Middleware
-	queue2020       middleware.Middleware
-	mu              sync.Mutex
-	tracker         *stagesync.Tracker
-	partialsStore   *state.ClientStore[persistedCount]
-	clientPartials  map[string]*partial
-	createQueue2021 QueueFactory
+	parsers          int
+	sumQ5Quantity    int
+	filterQ5Quantity int
+	inputExchange    middleware.Middleware
+	controlExchange  middleware.Middleware
+	queue2020        middleware.Middleware
+	mu               sync.Mutex
+	tracker          *stagesync.Tracker
+	partialsStore    *state.ClientStore[persistedCount]
+	clientPartials   map[string]*partial
+	createQueue2021  QueueFactory
 }
 
 type QueueFactory func(clientId string) (middleware.Middleware, error)
 
 func NewCountWords(config CountWordsConfig, createQueue2021 QueueFactory, inputExchange, controlExchange, queue2020 middleware.Middleware) *CountWords {
+	sumQ5Qty := config.SumQ5Quantity
+	if sumQ5Qty <= 0 {
+		sumQ5Qty = 1
+	}
+	filterQ5Qty := config.FilterQ5Quantity
+	if filterQ5Qty <= 0 {
+		filterQ5Qty = 1
+	}
 	dir := state.ResolveDir("count_words", config.Id)
 	tracker, err := stagesync.NewPersistent(config.Id, config.Parsers, filepath.Join(dir, "tracker"), stagesync.DefaultFlushEvery)
 	if err != nil {
@@ -91,15 +103,17 @@ func NewCountWords(config CountWordsConfig, createQueue2021 QueueFactory, inputE
 		}
 	}
 	return &CountWords{
-		id:              config.Id,
-		parsers:         config.Parsers,
-		inputExchange:   inputExchange,
-		controlExchange: controlExchange,
-		queue2020:       queue2020,
-		tracker:         tracker,
-		partialsStore:   partialsStore,
-		clientPartials:  clientPartials,
-		createQueue2021: createQueue2021,
+		id:               config.Id,
+		parsers:          config.Parsers,
+		sumQ5Quantity:    sumQ5Qty,
+		filterQ5Quantity: filterQ5Qty,
+		inputExchange:    inputExchange,
+		controlExchange:  controlExchange,
+		queue2020:        queue2020,
+		tracker:          tracker,
+		partialsStore:    partialsStore,
+		clientPartials:   clientPartials,
+		createQueue2021:  createQueue2021,
 	}
 }
 
@@ -234,7 +248,7 @@ func (countwords *CountWords) sendEOFs(clientId string, queue2021 middleware.Mid
 	if err != nil {
 		return err
 	}
-	if err := countwords.queue2020.Send(*msg); err != nil {
+	if err := countwords.queue2020.SendWithKey(*msg, "1"); err != nil {
 		return err
 	}
 
@@ -242,7 +256,7 @@ func (countwords *CountWords) sendEOFs(clientId string, queue2021 middleware.Mid
 	if err != nil {
 		return err
 	}
-	return queue2021.Send(*msg)
+	return queue2021.SendWithKey(*msg, "1")
 }
 
 func (countwords *CountWords) handleDataMessage(clientId string, seqNum uint32, items []inner.TokenizedArticle) error {
@@ -284,7 +298,11 @@ func (countwords *CountWords) handleDataMessage(clientId string, seqNum uint32, 
 		if err != nil {
 			return err
 		}
-		if err := countwords.queue2020.Send(*msg); err != nil {
+		target := 1
+		if seqNum > 0 && countwords.sumQ5Quantity > 1 {
+			target = int((seqNum-1)%uint32(countwords.sumQ5Quantity)) + 1
+		}
+		if err := countwords.queue2020.SendWithKey(*msg, strconv.Itoa(target)); err != nil {
 			return err
 		}
 		p.sent2020++
@@ -295,7 +313,11 @@ func (countwords *CountWords) handleDataMessage(clientId string, seqNum uint32, 
 		if err != nil {
 			return err
 		}
-		if err := p.queue2021.Send(*msg); err != nil {
+		target := 1
+		if seqNum > 0 && countwords.filterQ5Quantity > 1 {
+			target = int((seqNum-1)%uint32(countwords.filterQ5Quantity)) + 1
+		}
+		if err := p.queue2021.SendWithKey(*msg, strconv.Itoa(target)); err != nil {
 			return err
 		}
 		p.sent2021++

@@ -57,16 +57,24 @@ func loadConfig() (filter.FilterConfig, error) {
 		return filter.FilterConfig{}, errors.New("COUNT_WORDS_AMOUNT environment variable is required and must be a positive number")
 	}
 
+	resultsQ5Quantity := 1
+	if raw := os.Getenv("RESULTS_Q5_QUANTITY"); raw != "" {
+		if q, err := strconv.Atoi(raw); err == nil && q > 0 {
+			resultsQ5Quantity = q
+		}
+	}
+
 	return filter.FilterConfig{
-		Id:               id,
-		MomHost:          momHost,
-		MomPort:          momPort,
-		Queue2021:        queue2021,
-		PromedioExchange: promedioExchange,
-		FilterPrefix:     filterPrefix,
-		ControlExchange:  controlExchange,
-		ResultsQueue:     resultsQueue,
-		CountWordsAmount: countWordsAmount,
+		Id:                id,
+		MomHost:           momHost,
+		MomPort:           momPort,
+		Queue2021:         queue2021,
+		PromedioExchange:  promedioExchange,
+		FilterPrefix:      filterPrefix,
+		ControlExchange:   controlExchange,
+		ResultsQueue:      resultsQueue,
+		CountWordsAmount:  countWordsAmount,
+		ResultsQ5Quantity: resultsQ5Quantity,
 	}, nil
 }
 
@@ -85,7 +93,7 @@ func createMiddlewares(config filter.FilterConfig) (middleware.Middleware, middl
 		return nil, nil, nil, err
 	}
 
-	resultsQueue, err := middleware.CreateQueueMiddleware(config.ResultsQueue, connSettings)
+	resultsQueue, err := middleware.CreateExchangeMiddleware(config.ResultsQueue, nil, connSettings)
 	if err != nil {
 		promedioExchange.Close()
 		controlExchange.Close()
@@ -115,7 +123,7 @@ func run() int {
 
 	connSettings := middleware.ConnSettings{Hostname: config.MomHost, Port: config.MomPort}
 	createQueue2021 := func(clientId string) (middleware.Middleware, error) {
-		return middleware.CreateQueueMiddleware(config.Queue2021+"_"+clientId, connSettings)
+		return middleware.CreateExchangeMiddleware(config.Queue2021+"_"+clientId, []string{strconv.Itoa(config.Id)}, connSettings)
 	}
 
 	server := filter.NewFilter(config, createQueue2021, promedioExchange, controlExchange, resultsQueue)

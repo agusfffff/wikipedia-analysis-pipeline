@@ -31,6 +31,7 @@ type Config struct {
 	ArticlesQueue   string
 	ResultsExchange string
 	ControlExchange string
+	ParserQuantity  int
 }
 
 func getEnvOrDefault(key, fallback string) string {
@@ -45,6 +46,10 @@ func loadConfig() Config {
 	if err != nil {
 		rabbitPort = 5672
 	}
+	parserQty, err := strconv.Atoi(getEnvOrDefault("PARSER_QUANTITY", "1"))
+	if err != nil || parserQty <= 0 {
+		parserQty = 1
+	}
 
 	return Config{
 		GatewayID:       getEnvOrDefault("GATEWAY_ID", "gateway_1"),
@@ -54,6 +59,7 @@ func loadConfig() Config {
 		ArticlesQueue:   getEnvOrDefault("ARTICLES_QUEUE", "articles"),
 		ResultsExchange: getEnvOrDefault("RESULTS_EXCHANGE", "results"),
 		ControlExchange: getEnvOrDefault("CONTROL_EXCHANGE", "gateway_control"),
+		ParserQuantity:  parserQty,
 	}
 }
 
@@ -85,8 +91,8 @@ func NewServer(cfg Config) (*Server, error) {
 		Port:     cfg.RabbitPort,
 	}
 
-	// 1. Articles Queue Producer (Work Queue)
-	articlesProducer, err := middleware.CreateQueueMiddleware(cfg.ArticlesQueue, connSettings)
+	// 1. Articles Direct Exchange Producer (routes deterministically to each parser replica's exclusive queue)
+	articlesProducer, err := middleware.CreateExchangeMiddleware(cfg.ArticlesQueue, nil, connSettings)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create articles queue middleware: %w", err)
 	}
@@ -123,6 +129,9 @@ func NewServerWithMiddleware(cfg Config, articlesProducer middleware.Middleware,
 func NewServerWithFactory(cfg Config, articlesProducer middleware.Middleware, resultsConsumerFactory ResultsConsumerFactory) *Server {
 	sessionManager := NewSessionManager()
 	ingestionHandler := NewIngestionHandler(articlesProducer, cfg.GatewayID, sessionManager)
+	if cfg.ParserQuantity > 0 {
+		ingestionHandler.SetParserQuantity(cfg.ParserQuantity)
+	}
 	resultHandler := NewResultHandler(sessionManager)
 
 	return &Server{

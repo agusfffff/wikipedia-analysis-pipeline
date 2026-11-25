@@ -17,15 +17,16 @@ import (
 const ControlEOFKey = "eof"
 
 type FilterConfig struct {
-	Id               int
-	MomHost          string
-	MomPort          int
-	Queue2021        string
-	PromedioExchange string
-	CountWordsAmount int
-	FilterPrefix     string
-	ControlExchange  string
-	ResultsQueue     string
+	Id                int
+	MomHost           string
+	MomPort           int
+	Queue2021         string
+	PromedioExchange  string
+	CountWordsAmount  int
+	FilterPrefix      string
+	ControlExchange   string
+	ResultsQueue      string
+	ResultsQ5Quantity int
 }
 
 type persistedClient struct {
@@ -52,17 +53,18 @@ func decodePersistedClient(r *state.Reader) persistedClient {
 }
 
 type AvgFilter struct {
-	id               int
-	countWordsAmount int
-	promedioExchange middleware.Middleware
-	controlExchange  middleware.Middleware
-	resultsQueue     middleware.Middleware
-	queueFactory     QueueFactory
-	mu               sync.Mutex
-	tracker          *stagesync.Tracker
-	clientsStore     *state.ClientStore[persistedClient]
-	clients          map[string]*client
-	clientsWg        sync.WaitGroup
+	id                int
+	countWordsAmount  int
+	resultsQ5Quantity int
+	promedioExchange  middleware.Middleware
+	controlExchange   middleware.Middleware
+	resultsQueue      middleware.Middleware
+	queueFactory      QueueFactory
+	mu                sync.Mutex
+	tracker           *stagesync.Tracker
+	clientsStore      *state.ClientStore[persistedClient]
+	clients           map[string]*client
+	clientsWg         sync.WaitGroup
 }
 
 type client struct {
@@ -79,6 +81,10 @@ type client struct {
 type QueueFactory func(clientId string) (middleware.Middleware, error)
 
 func NewFilter(config FilterConfig, queueFactory QueueFactory, promedioExchange middleware.Middleware, controlExchange middleware.Middleware, resultsQueue middleware.Middleware) *AvgFilter {
+	resultsQ5Qty := config.ResultsQ5Quantity
+	if resultsQ5Qty <= 0 {
+		resultsQ5Qty = 1
+	}
 	dir := state.ResolveDir("filter_q5", config.Id)
 	tracker, err := stagesync.NewPersistent(config.Id, config.CountWordsAmount, filepath.Join(dir, "tracker"), stagesync.DefaultFlushEvery)
 	if err != nil {
@@ -101,15 +107,16 @@ func NewFilter(config FilterConfig, queueFactory QueueFactory, promedioExchange 
 		}
 	}
 	return &AvgFilter{
-		id:               config.Id,
-		countWordsAmount: config.CountWordsAmount,
-		promedioExchange: promedioExchange,
-		controlExchange:  controlExchange,
-		resultsQueue:     resultsQueue,
-		queueFactory:     queueFactory,
-		tracker:          tracker,
-		clientsStore:     clientsStore,
-		clients:          clients,
+		id:                config.Id,
+		countWordsAmount:  config.CountWordsAmount,
+		resultsQ5Quantity: resultsQ5Qty,
+		promedioExchange:  promedioExchange,
+		controlExchange:   controlExchange,
+		resultsQueue:      resultsQueue,
+		queueFactory:      queueFactory,
+		tracker:           tracker,
+		clientsStore:      clientsStore,
+		clients:           clients,
 	}
 }
 
@@ -229,7 +236,7 @@ func (avgfilter *AvgFilter) act(clientId string, res stagesync.Result) error {
 	if err != nil {
 		return err
 	}
-	if err := avgfilter.resultsQueue.Send(*msg); err != nil {
+	if err := avgfilter.resultsQueue.SendWithKey(*msg, "1"); err != nil {
 		return err
 	}
 	slog.Info("client finished", "client", clientId, "sent", c.sent)
@@ -271,7 +278,11 @@ func (avgfilter *AvgFilter) filterMessage(c *client, clientId string, seqNum uin
 	if err != nil {
 		return err
 	}
-	if err := avgfilter.resultsQueue.Send(*msg); err != nil {
+	target := 1
+	if seqNum > 0 && avgfilter.resultsQ5Quantity > 1 {
+		target = int((seqNum-1)%uint32(avgfilter.resultsQ5Quantity)) + 1
+	}
+	if err := avgfilter.resultsQueue.SendWithKey(*msg, strconv.Itoa(target)); err != nil {
 		return err
 	}
 	c.sent++
