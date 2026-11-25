@@ -51,7 +51,12 @@ DEFAULTS = {
     "CHAOS_COOLDOWN": "30s",
     "CHAOS_SIGNAL": "SIGTERM",
     "CHAOS_TARGETS": "",
-    "CHAOS_EXCLUDE": "rabbitmq,client,chaos_monkey",
+    "CHAOS_EXCLUDE": "rabbitmq,client,chaos_monkey,watchdog",
+    "WD_HEARTBEAT_INTERVAL": "2s",
+    "WD_HEARTBEAT_TIMEOUT": "1s",
+    "WD_MISSED_PINGS": 3,
+    "WD_ELECTION_TIMEOUT": "5s",
+    "WD_REJOIN_OBSERVER_PERIOD": "10s",
 }
 
 OPTIONAL_QUANTITIES = {"CHAOS_MONKEY_QUANTITY"}
@@ -156,6 +161,28 @@ def node(name, env, ports=None, depends_on_rabbit=True, healthcheck=True):
         service["healthcheck"] = ready_healthcheck()
     service["networks"] = [NETWORK]
     return service
+
+
+def watchdogs(cfg):
+    """Three fixed bully-election replicas over UDP heartbeats (M1: the count
+    is not configurable). They do not touch RabbitMQ, so they start
+    independently; peers reach each other over distri_net on port 9101."""
+    peers = "watchdog_1:9101,watchdog_2:9101,watchdog_3:9101"
+    services = {}
+    for i in (1, 2, 3):
+        services[f"watchdog_{i}"] = node("watchdog", [
+            f"WD_ID={i}",
+            f"WD_PEERS={peers}",
+            f"WD_HEARTBEAT_INTERVAL={cfg['WD_HEARTBEAT_INTERVAL']}",
+            f"WD_HEARTBEAT_TIMEOUT={cfg['WD_HEARTBEAT_TIMEOUT']}",
+            f"WD_MISSED_PINGS={cfg['WD_MISSED_PINGS']}",
+            f"WD_ELECTION_TIMEOUT={cfg['WD_ELECTION_TIMEOUT']}",
+            f"WD_REJOIN_OBSERVER_PERIOD={cfg['WD_REJOIN_OBSERVER_PERIOD']}",
+            "WD_CONTROL_PORT=9101",
+            "WD_HEARTBEAT_PORT=9101",
+            "LOG_LEVEL=info",
+        ], ports=None, depends_on_rabbit=False, healthcheck=True)
+    return services
 
 
 def rabbitmq():
@@ -419,6 +446,8 @@ def build_services(cfg):
         chaos["volumes"] = ["/var/run/docker.sock:/var/run/docker.sock"]
         chaos["depends_on"] = {"router": dict(healthy)}
         services["chaos_monkey"] = chaos
+
+    services.update(watchdogs(cfg))
 
     return services
 
