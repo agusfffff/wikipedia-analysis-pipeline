@@ -147,13 +147,25 @@ func newHeaderReader(data []byte, wantType Type) (Type, *binio.Reader, error) {
 
 // WriteFrame writes a uint32 big-endian length prefix followed by the payload.
 func WriteFrame(w io.Writer, payload []byte) error {
-	var prefix [4]byte
-	binary.BigEndian.PutUint32(prefix[:], uint32(len(payload)))
-	if _, err := w.Write(prefix[:]); err != nil {
-		return err
+	frame := make([]byte, 4+len(payload))
+	binary.BigEndian.PutUint32(frame[:4], uint32(len(payload)))
+	copy(frame[4:], payload)
+	return writeFull(w, frame)
+}
+
+// writeFull writes buf entirely, failing on a short write.
+func writeFull(w io.Writer, buf []byte) error {
+	for len(buf) > 0 {
+		n, err := w.Write(buf)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+		buf = buf[n:]
 	}
-	_, err := w.Write(payload)
-	return err
+	return nil
 }
 
 // ReadFrame reads a length-prefixed frame, rejecting payloads over MaxFrameSize.
