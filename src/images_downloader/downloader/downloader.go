@@ -45,14 +45,15 @@ func (e *rateLimitedError) Error() string {
 }
 
 type DownloaderConfig struct {
-	Id               int
-	MomHost          string
-	MomPort          int
-	ImagesQueue      string
-	DownloaderPrefix string
-	ResultsQueue     string
-	UserAgent        string
-	MockImages       bool
+	Id                int
+	MomHost           string
+	MomPort           int
+	ImagesQueue       string
+	DownloaderPrefix  string
+	ResultsQueue      string
+	ResultsQ2Quantity int
+	UserAgent         string
+	MockImages        bool
 }
 
 // Downloader is stateless: for every batch the parser published for Q2 it
@@ -60,26 +61,32 @@ type DownloaderConfig struct {
 // closure reports pass through to results_q2 untouched, so that node can
 // match the announced counts against the messages it received.
 type Downloader struct {
-	id              int
-	userAgent       string
-	httpClient      *http.Client
-	inputQueue      middleware.Middleware
-	controlExchange middleware.Middleware
-	resultsQueue    middleware.Middleware
-	mockImages      bool
-	pauseMu         sync.Mutex
-	pausedUntil     time.Time
+	id                int
+	userAgent         string
+	httpClient        *http.Client
+	inputQueue        middleware.Middleware
+	controlExchange   middleware.Middleware
+	resultsQueue      middleware.Middleware
+	resultsQ2Quantity int
+	mockImages        bool
+	pauseMu           sync.Mutex
+	pausedUntil       time.Time
 }
 
 func NewDownloader(config DownloaderConfig, httpClient *http.Client, inputQueue, controlExchange, resultsQueue middleware.Middleware) *Downloader {
+	resultsQ2Qty := config.ResultsQ2Quantity
+	if resultsQ2Qty <= 0 {
+		resultsQ2Qty = 1
+	}
 	return &Downloader{
-		id:              config.Id,
-		userAgent:       config.UserAgent,
-		httpClient:      httpClient,
-		inputQueue:      inputQueue,
-		controlExchange: controlExchange,
-		resultsQueue:    resultsQueue,
-		mockImages:      config.MockImages,
+		id:                config.Id,
+		userAgent:         config.UserAgent,
+		httpClient:        httpClient,
+		inputQueue:        inputQueue,
+		controlExchange:   controlExchange,
+		resultsQueue:      resultsQueue,
+		resultsQ2Quantity: resultsQ2Qty,
+		mockImages:        config.MockImages,
 	}
 }
 
@@ -146,7 +153,20 @@ func (downloader *Downloader) process(msg middleware.Message) error {
 			return fmt.Errorf("deserializing ParsedEOF: %w", err)
 		}
 		slog.Info("EOF received, forwarding", "client", clientId, "parser", replicaId, "bio", bio)
-		return downloader.resultsQueue.Send(msg)
+		return downloader.resultsQueue.SendWithKey(msg, "1")
+
+	case inner.MsgClientAbort:
+		clientId, err := inner.DeserializeClientAbort(&msg)
+		if err != nil {
+			return fmt.Errorf("deserializing ClientAbort: %w", err)
+		}
+		slog.Info("ClientAbort received, forwarding", "client", clientId)
+		for r := 1; r <= downloader.resultsQ2Quantity; r++ {
+			if err := downloader.resultsQueue.SendWithKey(msg, strconv.Itoa(r)); err != nil {
+				return err
+			}
+		}
+		return nil
 
 	default:
 		slog.Warn("unknown message type, dropping", "type", msg.Body[0])
@@ -189,7 +209,11 @@ func (downloader *Downloader) handleDataMessage(clientId string, origin int, seq
 	if err != nil {
 		return err
 	}
-	return downloader.resultsQueue.Send(*msg)
+	target := 1
+	if seqNum > 0 && downloader.resultsQ2Quantity > 1 {
+		target = int((seqNum-1)%uint32(downloader.resultsQ2Quantity)) + 1
+	}
+	return downloader.resultsQueue.SendWithKey(*msg, strconv.Itoa(target))
 }
 
 // resolveImage retrieves the image bytes for an article.

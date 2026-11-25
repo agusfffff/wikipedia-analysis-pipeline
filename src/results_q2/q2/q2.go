@@ -42,6 +42,7 @@ type ResultsQ2 struct {
 	seenStore *state.ClientStore[map[string]bool]
 	seen      map[string]map[string]struct{}
 	seenDirty map[string]uint32
+	aborted   *state.ExpiringSet
 }
 
 func New(input, output, control middleware.Middleware, replicaID, parserQuantity, resultsQuantity int) *ResultsQ2 {
@@ -62,6 +63,10 @@ func New(input, output, control middleware.Middleware, replicaID, parserQuantity
 			seen[cid] = set
 		}
 	}
+	aborted, err := state.NewExpiringSet(filepath.Join(dir, "aborted_clients.bin"), state.DefaultEntryTTL)
+	if err != nil {
+		aborted, _ = state.NewExpiringSet("", state.DefaultEntryTTL)
+	}
 	return &ResultsQ2{
 		input:     input,
 		output:    output,
@@ -73,6 +78,7 @@ func New(input, output, control middleware.Middleware, replicaID, parserQuantity
 		seenStore: seenStore,
 		seen:      seen,
 		seenDirty: make(map[string]uint32),
+		aborted:   aborted,
 	}
 }
 
@@ -122,6 +128,9 @@ func (r *ResultsQ2) process(msg middleware.Message) error {
 		if err != nil {
 			return fmt.Errorf("deserializing query result: %w", err)
 		}
+		if r.aborted != nil && r.aborted.Has(clientID) {
+			return nil
+		}
 		if queryID != model.Query2 {
 			slog.Warn("result for another query, dropping", "client", clientID, "query", queryID)
 			return nil
@@ -141,12 +150,23 @@ func (r *ResultsQ2) process(msg middleware.Message) error {
 		if err != nil {
 			return fmt.Errorf("deserializing ParsedEOF: %w", err)
 		}
+		if r.aborted != nil && r.aborted.Has(clientID) {
+			return nil
+		}
 		slog.Info("ParsedEOF received", "client", clientID, "parser", replicaID, "bio", bio)
 		// the closure report is forwarded to every replica through the control
 		// broadcast (see act), so each one can match the announced batch
 		// count against the messages it received
 		res := r.tracker.RecordUpstreamEOF(clientID, strconv.Itoa(replicaID), bio)
 		return r.act(clientID, res)
+
+	case inner.MsgClientAbort:
+		clientID, err := inner.DeserializeClientAbort(&msg)
+		if err != nil {
+			return fmt.Errorf("deserializing ClientAbort: %w", err)
+		}
+		r.abortClient(clientID)
+		return nil
 
 	default:
 		slog.Warn("unknown message type, dropping", "type", msg.Body[0])
@@ -160,8 +180,8 @@ func (r *ResultsQ2) accumulate(clientID, payload string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if r.tracker.IsFinished(clientID) {
-		slog.Warn("data for an already finished client, dropping", "client", clientID)
+	if r.tracker.IsFinished(clientID) || (r.aborted != nil && r.aborted.Has(clientID)) {
+		slog.Warn("data for an already finished/aborted client, dropping", "client", clientID)
 		return nil
 	}
 
@@ -318,4 +338,18 @@ func (r *ResultsQ2) publishReport(clientID string, rep *stagesync.Report) error 
 		return err
 	}
 	return r.control.SendWithKey(*msg, ControlEOFKey)
+}
+
+func (r *ResultsQ2) abortClient(clientID string) {
+	if r.aborted != nil && !r.aborted.Add(clientID) {
+		return
+	}
+	slog.Info("aborting client in results_q2", "client", clientID)
+	r.mu.Lock()
+	_ = r.results.Drop(clientID)
+	_ = r.seenStore.Drop(clientID)
+	delete(r.seen, clientID)
+	delete(r.seenDirty, clientID)
+	r.mu.Unlock()
+	r.tracker.Drop(clientID)
 }

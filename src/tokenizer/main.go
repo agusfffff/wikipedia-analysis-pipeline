@@ -14,11 +14,32 @@ import (
 )
 
 type config struct {
-	replicaID     int
-	momHost       string
-	momPort       int
-	abstractQueue string
-	wordsExchange string
+	replicaID          int
+	momHost            string
+	momPort            int
+	abstractQueue      string
+	wordsQ3Queue       string
+	wordsQ4Queue       string
+	wordsQ5Queue       string
+	splitWordsQuantity int
+	sumQ4Quantity      int
+	countWordsQuantity int
+}
+
+func loadQuantity(env string) int {
+	if raw := os.Getenv(env); raw != "" {
+		if q, err := strconv.Atoi(raw); err == nil && q > 0 {
+			return q
+		}
+	}
+	return 1
+}
+
+func loadEnvOrDefault(env, fallback string) string {
+	if v := os.Getenv(env); v != "" {
+		return v
+	}
+	return fallback
 }
 
 func loadConfig() (config, error) {
@@ -42,17 +63,17 @@ func loadConfig() (config, error) {
 		return config{}, errors.New("ABSTRACT_QUEUE environment variable is required")
 	}
 
-	wordsExchange := os.Getenv("WORDS_EXCHANGE")
-	if wordsExchange == "" {
-		return config{}, errors.New("WORDS_EXCHANGE environment variable is required")
-	}
-
 	return config{
-		replicaID:     id,
-		momHost:       momHost,
-		momPort:       momPort,
-		abstractQueue: abstractQueue,
-		wordsExchange: wordsExchange,
+		replicaID:          id,
+		momHost:            momHost,
+		momPort:            momPort,
+		abstractQueue:      abstractQueue,
+		wordsQ3Queue:       loadEnvOrDefault("WORDS_Q3_QUEUE", "words.split_words"),
+		wordsQ4Queue:       loadEnvOrDefault("WORDS_Q4_QUEUE", "words.sum_q4"),
+		wordsQ5Queue:       loadEnvOrDefault("WORDS_Q5_QUEUE", "words.count_words"),
+		splitWordsQuantity: loadQuantity("SPLIT_WORDS_QUANTITY"),
+		sumQ4Quantity:      loadQuantity("SUM_Q4_QUANTITY"),
+		countWordsQuantity: loadQuantity("COUNT_WORDS_QUANTITY"),
 	}, nil
 }
 
@@ -73,16 +94,29 @@ func main() {
 		logFatal("while creating input middleware", err)
 	}
 
-	output, err := middleware.CreateFanoutExchangeMiddleware(cfg.wordsExchange, "", connSettings)
+	outputQ3, err := middleware.CreateExchangeMiddleware(cfg.wordsQ3Queue, nil, connSettings)
 	if err != nil {
-		logFatal("while creating output middleware", err)
+		logFatal("while creating output Q3 middleware", err)
+	}
+	outputQ4, err := middleware.CreateExchangeMiddleware(cfg.wordsQ4Queue, nil, connSettings)
+	if err != nil {
+		logFatal("while creating output Q4 middleware", err)
+	}
+	outputQ5, err := middleware.CreateExchangeMiddleware(cfg.wordsQ5Queue, nil, connSettings)
+	if err != nil {
+		logFatal("while creating output Q5 middleware", err)
 	}
 
 	shutdown.StopConsumingOnSignal(input)
 
-	slog.Info("tokenizer started", "queue", cfg.abstractQueue, "output_exchange", cfg.wordsExchange)
+	slog.Info("tokenizer started", "queue", cfg.abstractQueue, "q3", cfg.wordsQ3Queue, "q4", cfg.wordsQ4Queue, "q5", cfg.wordsQ5Queue)
 	ready.Mark()
-	if err := tokenizer.New(cfg.replicaID, input, output).Run(); err != nil {
+	targets := []tokenizer.OutputTarget{
+		{Middleware: outputQ3, Quantity: cfg.splitWordsQuantity},
+		{Middleware: outputQ4, Quantity: cfg.sumQ4Quantity},
+		{Middleware: outputQ5, Quantity: cfg.countWordsQuantity},
+	}
+	if err := tokenizer.NewWithTargets(cfg.replicaID, input, targets).Run(); err != nil {
 		slog.Error("tokenizer stopped with error", "err", err)
 	}
 }

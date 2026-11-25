@@ -36,6 +36,7 @@ type ResultsQ1 struct {
 	total   int // replicas of this stage, announced in each query end
 	mu      sync.Mutex
 	results *client_record.ClientRecord
+	aborted *state.ExpiringSet
 }
 
 func New(input, output, control middleware.Middleware, replicaID, parserQuantity, resultsQuantity int) *ResultsQ1 {
@@ -45,6 +46,10 @@ func New(input, output, control middleware.Middleware, replicaID, parserQuantity
 		slog.Error("failed to load stagesync state, starting fresh", "err", err)
 		tracker = stagesync.New(replicaID, parserQuantity)
 	}
+	aborted, err := state.NewExpiringSet(filepath.Join(dir, "aborted_clients.bin"), state.DefaultEntryTTL)
+	if err != nil {
+		aborted, _ = state.NewExpiringSet("", state.DefaultEntryTTL)
+	}
 	return &ResultsQ1{
 		input:   input,
 		output:  output,
@@ -53,6 +58,7 @@ func New(input, output, control middleware.Middleware, replicaID, parserQuantity
 		id:      replicaID,
 		total:   resultsQuantity,
 		results: client_record.New(dir),
+		aborted: aborted,
 	}
 }
 
@@ -104,6 +110,9 @@ func (r *ResultsQ1) process(msg middleware.Message) error {
 		if err != nil {
 			return fmt.Errorf("deserializing ParsedEOF: %w", err)
 		}
+		if r.aborted != nil && r.aborted.Has(clientID) {
+			return nil
+		}
 		slog.Info("ParsedEOF received", "client", clientID, "parser", replicaID, "q1", q1)
 		res := r.tracker.RecordUpstreamEOF(clientID, strconv.Itoa(replicaID), q1)
 		return r.act(clientID, res)
@@ -112,6 +121,9 @@ func (r *ResultsQ1) process(msg middleware.Message) error {
 		clientID, articles, isEOF, err := inner.DeserializeParsedArticlesBatch(&msg)
 		if err != nil {
 			return fmt.Errorf("deserializing parsed articles batch: %w", err)
+		}
+		if r.aborted != nil && r.aborted.Has(clientID) {
+			return nil
 		}
 		if isEOF {
 			slog.Warn("legacy batch EOF ignored, waiting for ParsedEOF", "client", clientID)
@@ -122,6 +134,14 @@ func (r *ResultsQ1) process(msg middleware.Message) error {
 		}
 		res := r.tracker.RecordData(clientID)
 		return r.act(clientID, res)
+
+	case inner.MsgClientAbort:
+		clientID, err := inner.DeserializeClientAbort(&msg)
+		if err != nil {
+			return fmt.Errorf("deserializing ClientAbort: %w", err)
+		}
+		r.abortClient(clientID)
+		return nil
 
 	default:
 		if msg.Body[0] == inner.MsgStageEOF {
@@ -138,8 +158,8 @@ func (r *ResultsQ1) accumulate(clientID string, articles []model.Article) error 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if r.tracker.IsFinished(clientID) {
-		slog.Warn("data for an already finished client, dropping", "client", clientID)
+	if r.tracker.IsFinished(clientID) || (r.aborted != nil && r.aborted.Has(clientID)) {
+		slog.Warn("data for an already finished/aborted client, dropping", "client", clientID)
 		return nil
 	}
 	for _, article := range articles {
@@ -253,4 +273,15 @@ func (r *ResultsQ1) publishReport(clientID string, rep *stagesync.Report) error 
 		return err
 	}
 	return r.control.SendWithKey(*msg, ControlEOFKey)
+}
+
+func (r *ResultsQ1) abortClient(clientID string) {
+	if r.aborted != nil && !r.aborted.Add(clientID) {
+		return
+	}
+	slog.Info("aborting client in results_q1", "client", clientID)
+	r.mu.Lock()
+	_ = r.results.Drop(clientID)
+	r.mu.Unlock()
+	r.tracker.Drop(clientID)
 }

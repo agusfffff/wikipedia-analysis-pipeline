@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"strconv"
 
 	"tp-wikimedia/common/messageprotocol/external"
 	"tp-wikimedia/common/messageprotocol/inner"
@@ -17,6 +18,7 @@ type IngestionHandler struct {
 	publisher      middleware.Middleware
 	sourceID       string
 	sessionManager *SessionManager
+	parserQuantity int
 }
 
 // NewIngestionHandler creates a new IngestionHandler instance. sourceID
@@ -27,7 +29,15 @@ func NewIngestionHandler(publisher middleware.Middleware, sourceID string, sm ..
 	if len(sm) > 0 {
 		mgr = sm[0]
 	}
-	return &IngestionHandler{publisher: publisher, sourceID: sourceID, sessionManager: mgr}
+	return &IngestionHandler{publisher: publisher, sourceID: sourceID, sessionManager: mgr, parserQuantity: 1}
+}
+
+// SetParserQuantity configures how many parser replicas exist so batches and EOFs
+// are deterministically routed to each parser's exclusive queue.
+func (h *IngestionHandler) SetParserQuantity(n int) {
+	if n > 0 {
+		h.parserQuantity = n
+	}
 }
 
 // HandleClientIngestion reads raw article batches from the client, transforms them
@@ -93,15 +103,26 @@ func (h *IngestionHandler) HandleClientIngestion(session *ClientSession, already
 
 				// Use a deterministic sourceID per client so parser deduplicates if re-sent
 				eofSource := "gateway:" + session.ID
-				eofMsg, err := inner.SerializeArticlesEOF(session.ID, eofSource, totalSent)
-				if err != nil {
-					session.EndBatch()
-					return fmt.Errorf("error serializing EOF message for client %s: %w", session.ID, err)
+				nParsers := h.parserQuantity
+				if nParsers <= 0 {
+					nParsers = 1
 				}
-
-				if err := h.publisher.Send(*eofMsg); err != nil {
-					session.EndBatch()
-					return fmt.Errorf("error publishing EOF batch for client %s: %w", session.ID, err)
+				base := totalSent / uint32(nParsers)
+				rem := totalSent % uint32(nParsers)
+				for r := 1; r <= nParsers; r++ {
+					expectedForR := base
+					if uint32(r) <= rem {
+						expectedForR++
+					}
+					eofMsg, err := inner.SerializeArticlesEOF(session.ID, eofSource, expectedForR)
+					if err != nil {
+						session.EndBatch()
+						return fmt.Errorf("error serializing EOF message for client %s: %w", session.ID, err)
+					}
+					if err := h.publisher.SendWithKey(*eofMsg, strconv.Itoa(r)); err != nil {
+						session.EndBatch()
+						return fmt.Errorf("error publishing EOF batch for client %s: %w", session.ID, err)
+					}
 				}
 				session.MarkIngestionDone()
 				if h.sessionManager != nil {
@@ -142,7 +163,11 @@ func (h *IngestionHandler) ProcessBatchWithSeq(session *ClientSession, rawArticl
 		return fmt.Errorf("error serializing article batch for client %s: %w", session.ID, err)
 	}
 
-	if err := h.publisher.Send(*innerMsg); err != nil {
+	target := 1
+	if h.parserQuantity > 1 && batchSeq > 0 {
+		target = int((batchSeq-1)%uint32(h.parserQuantity)) + 1
+	}
+	if err := h.publisher.SendWithKey(*innerMsg, strconv.Itoa(target)); err != nil {
 		return fmt.Errorf("error publishing article batch for client %s: %w", session.ID, err)
 	}
 

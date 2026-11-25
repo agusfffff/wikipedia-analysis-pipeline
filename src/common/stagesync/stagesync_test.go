@@ -1,6 +1,9 @@
 package stagesync
 
-import "testing"
+import (
+	"path/filepath"
+	"testing"
+)
 
 // newTracker builds a tracker for replica 1 of a stage fed by two upstreams.
 func newTracker() *Tracker {
@@ -286,5 +289,40 @@ func TestPersistentTrackerFlushSavesUncommittedDataBatches(t *testing.T) {
 	closeRes := echo(tr2, "c1", res.Broadcast)
 	if !closeRes.Closed {
 		t.Fatal("expected c1 to close immediately with recovered Received=2")
+	}
+}
+
+func TestPersistentTrackerFinishDropsPerClientFileAndDropClearsAll(t *testing.T) {
+	dir := t.TempDir()
+
+	tr, err := NewPersistent(1, 1, dir, 1)
+	if err != nil {
+		t.Fatalf("NewPersistent failed: %v", err)
+	}
+	tr.RecordData("c_done")
+	tr.Finish("c_done")
+
+	matches, err := filepath.Glob(filepath.Join(dir, "state_*.bin"))
+	if err != nil {
+		t.Fatalf("Glob failed: %v", err)
+	}
+	if len(matches) != 0 {
+		t.Fatalf("expected 0 per-client state files after Finish, got %v", matches)
+	}
+
+	// Active client aborted via Drop
+	tr.RecordData("c_abort")
+	matches, _ = filepath.Glob(filepath.Join(dir, "state_*.bin"))
+	if len(matches) != 1 {
+		t.Fatalf("expected 1 per-client state file for active client, got %v", matches)
+	}
+
+	tr.Drop("c_abort")
+	matches, _ = filepath.Glob(filepath.Join(dir, "state_*.bin"))
+	if len(matches) != 0 {
+		t.Fatalf("expected 0 per-client state files after Drop, got %v", matches)
+	}
+	if tr.IsFinished("c_abort") {
+		t.Fatal("expected IsFinished(c_abort) to be false after Drop")
 	}
 }

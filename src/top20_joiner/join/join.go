@@ -55,6 +55,8 @@ type Join struct {
 	resultsExchange middleware.Middleware
 	reducersAmount  int
 	partialsStore   *state.ClientStore[partial]
+	recentFinished  *state.ExpiringSet
+	aborted         *state.ExpiringSet
 	clientPartials  map[string]*partial
 	finishedClients map[string]struct{}
 }
@@ -62,12 +64,21 @@ type Join struct {
 func NewJoin(config JoinConfig, inputExchange, resultsExchange middleware.Middleware) *Join {
 	dir := state.ResolveDir("top20_joiner", config.Id)
 	partialsStore := state.NewClientStore[partial](filepath.Join(dir, "partials"), encodePartial, decodePartial)
+	recentFinished, err := state.NewExpiringSet(filepath.Join(dir, "finished_clients.bin"), state.DefaultEntryTTL)
+	if err != nil {
+		recentFinished, _ = state.NewExpiringSet("", state.DefaultEntryTTL)
+	}
+	aborted, err := state.NewExpiringSet(filepath.Join(dir, "aborted_clients.bin"), state.DefaultEntryTTL)
+	if err != nil {
+		aborted, _ = state.NewExpiringSet("", state.DefaultEntryTTL)
+	}
 	clientPartials := make(map[string]*partial)
 	finishedClients := make(map[string]struct{})
 	if loaded, err := partialsStore.LoadAll(); err == nil {
 		for cid, snap := range loaded {
 			if snap.Finished {
-				finishedClients[cid] = struct{}{}
+				recentFinished.Add(cid)
+				_ = partialsStore.Drop(cid)
 				continue
 			}
 			s := snap
@@ -85,6 +96,8 @@ func NewJoin(config JoinConfig, inputExchange, resultsExchange middleware.Middle
 		resultsExchange: resultsExchange,
 		reducersAmount:  config.ReducersAmount,
 		partialsStore:   partialsStore,
+		recentFinished:  recentFinished,
+		aborted:         aborted,
 		clientPartials:  clientPartials,
 		finishedClients: finishedClients,
 	}
@@ -99,14 +112,32 @@ func (join *Join) Run() error {
 }
 
 func (join *Join) isFinished(clientId string) bool {
-	_, ok := join.finishedClients[clientId]
-	return ok
+	if _, ok := join.finishedClients[clientId]; ok {
+		return true
+	}
+	return join.recentFinished != nil && join.recentFinished.Has(clientId)
 }
 
 func (join *Join) handleMessage(msg middleware.Message, ack func(), nack func()) {
+	if inner.MessageType(&msg) == inner.MsgClientAbort {
+		clientId, err := inner.DeserializeClientAbort(&msg)
+		if err != nil {
+			slog.Error("While deserializing ClientAbort", "err", err)
+			ack()
+			return
+		}
+		join.abortClient(clientId)
+		ack()
+		return
+	}
+
 	clientId, replicaId, wordsCount, isEof, err := inner.DeserializeTop20LocalBatch(&msg)
 	if err != nil {
 		slog.Error("While deserializing sum partial", "err", err)
+		ack()
+		return
+	}
+	if join.aborted != nil && join.aborted.Has(clientId) {
 		ack()
 		return
 	}
@@ -155,9 +186,26 @@ func (join *Join) closeIfDone(clientId string, p *partial) error {
 	}
 	slog.Info("client flushed", "client", clientId)
 	delete(join.clientPartials, clientId)
-	join.finishedClients[clientId] = struct{}{}
-	_ = join.partialsStore.Save(clientId, partial{Finished: true})
+	if join.recentFinished != nil {
+		join.recentFinished.Add(clientId)
+	} else {
+		join.finishedClients[clientId] = struct{}{}
+	}
+	_ = join.partialsStore.Drop(clientId)
 	return nil
+}
+
+func (join *Join) abortClient(clientId string) {
+	if join.aborted != nil && !join.aborted.Add(clientId) {
+		return
+	}
+	slog.Info("aborting client in top20_joiner", "client", clientId)
+	delete(join.clientPartials, clientId)
+	delete(join.finishedClients, clientId)
+	if join.recentFinished != nil {
+		join.recentFinished.Remove(clientId)
+	}
+	_ = join.partialsStore.Drop(clientId)
 }
 
 func (join *Join) sendTop20(clientId string, p *partial) error {

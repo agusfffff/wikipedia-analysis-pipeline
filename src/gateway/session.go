@@ -25,6 +25,7 @@ type PersistedSession struct {
 	ProcessedBytesByGateway map[string]uint64
 	IngestionDone           bool
 	Finished                bool
+	Aborted                 bool
 	CompletedQueries        map[model.QueryID]bool
 	EndedReplicas           map[model.QueryID]map[int]bool
 	DeliveredResultBatches  map[uint64]map[uint32]bool
@@ -102,6 +103,9 @@ func (p *PersistedSession) Merge(other PersistedSession) {
 	if other.Finished {
 		p.Finished = true
 	}
+	if other.Aborted {
+		p.Aborted = true
+	}
 	if p.CompletedQueries == nil {
 		p.CompletedQueries = make(map[model.QueryID]bool, len(other.CompletedQueries))
 	}
@@ -145,6 +149,7 @@ func encodePersistedSession(w *state.Writer, p PersistedSession) {
 	w.WriteUint64(p.ProcessedBytes)
 	w.WriteBool(p.IngestionDone)
 	w.WriteBool(p.Finished)
+	w.WriteBool(p.Aborted)
 
 	w.WriteUint32(uint32(len(p.CompletedQueries)))
 	for qid, done := range p.CompletedQueries {
@@ -183,6 +188,7 @@ func decodePersistedSession(r *state.Reader) PersistedSession {
 	p.ProcessedBytes = r.ReadUint64()
 	p.IngestionDone = r.ReadBool()
 	p.Finished = r.ReadBool()
+	p.Aborted = r.ReadBool()
 
 	for range r.ReadCount() {
 		qid := model.QueryID(r.ReadUint32())

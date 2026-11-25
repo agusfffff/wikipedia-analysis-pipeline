@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -97,27 +98,37 @@ func (c *classCounts) get(class articleClass) uint32 {
 }
 
 type Parser struct {
-	queues      [ClassCount]middleware.Middleware
-	control     middleware.Middleware
-	tracker     *stagesync.Tracker
-	countsStore *state.ClientStore[classCounts]
-	replicaID   int
-	mu          sync.Mutex
-	counts      map[string]*classCounts
+	queues            [ClassCount]middleware.Middleware
+	control           middleware.Middleware
+	tracker           *stagesync.Tracker
+	countsStore       *state.ClientStore[classCounts]
+	aborted           *state.ExpiringSet
+	replicaID         int
+	resultsQ1Quantity int
+	mu                sync.Mutex
+	counts            map[string]*classCounts
 }
 
-// NewParser creates a Parser that coordinates client closure with its
-// replicas through the control exchange and publishes each article to every
-// downstream query queue it qualifies for. A client sends exactly one EOF
-// (via the gateway that handled it), so the stage closes after consuming
-// that single EOF and every announced batch, no matter how many gateways
-// serve the system.
+// NewParser creates a Parser with default single-upstream and single-Q1-target settings.
 func NewParser(queues [ClassCount]middleware.Middleware, control middleware.Middleware, replicaID int) *Parser {
+	return NewParserWithQuantities(queues, control, replicaID, 1, 1)
+}
+
+// NewParserWithQuantities creates a Parser configured with the cluster's parser
+// replica count (upstreams for stagesync when each replica owns an exclusive queue)
+// and results_q1 replica count for deterministic Q1 routing.
+func NewParserWithQuantities(queues [ClassCount]middleware.Middleware, control middleware.Middleware, replicaID, parserQuantity, resultsQ1Quantity int) *Parser {
+	if parserQuantity <= 0 {
+		parserQuantity = 1
+	}
+	if resultsQ1Quantity <= 0 {
+		resultsQ1Quantity = 1
+	}
 	dir := state.ResolveDir("parser", replicaID)
-	tracker, err := stagesync.NewPersistent(replicaID, 1, filepath.Join(dir, "tracker"), stagesync.DefaultFlushEvery)
+	tracker, err := stagesync.NewPersistent(replicaID, parserQuantity, filepath.Join(dir, "tracker"), stagesync.DefaultFlushEvery)
 	if err != nil {
 		slog.Error("failed to load stagesync state, starting fresh", "err", err)
-		tracker = stagesync.New(replicaID, 1)
+		tracker = stagesync.New(replicaID, parserQuantity)
 	}
 	countsStore := state.NewClientStore[classCounts](filepath.Join(dir, "counts"), encodeClassCounts, decodeClassCounts)
 	counts := make(map[string]*classCounts)
@@ -130,13 +141,20 @@ func NewParser(queues [ClassCount]middleware.Middleware, control middleware.Midd
 			slog.Info("recovered parser counts from disk", "clients", len(counts))
 		}
 	}
+	aborted, err := state.NewExpiringSet(filepath.Join(dir, "aborted_clients.bin"), state.DefaultEntryTTL)
+	if err != nil {
+		slog.Error("failed to load aborted clients set, using in-memory", "err", err)
+		aborted, _ = state.NewExpiringSet("", state.DefaultEntryTTL)
+	}
 	return &Parser{
-		queues:      queues,
-		control:     control,
-		tracker:     tracker,
-		countsStore: countsStore,
-		replicaID:   replicaID,
-		counts:      counts,
+		queues:            queues,
+		control:           control,
+		tracker:           tracker,
+		countsStore:       countsStore,
+		aborted:           aborted,
+		replicaID:         replicaID,
+		resultsQ1Quantity: resultsQ1Quantity,
+		counts:            counts,
 	}
 }
 
@@ -171,9 +189,20 @@ func (p *Parser) handleMessage(msg middleware.Message, ack func(), nack func()) 
 }
 
 func (p *Parser) process(msg middleware.Message) error {
+	if inner.MessageType(&msg) == inner.MsgClientAbort {
+		clientID, err := inner.DeserializeClientAbort(&msg)
+		if err != nil {
+			return fmt.Errorf("deserializing ClientAbort: %w", err)
+		}
+		return p.abortClient(clientID)
+	}
+
 	clientID, articles, isEOF, expected, sourceID, seqNum, err := inner.DeserializeArticlesBatchWithSeq(&msg)
 	if err != nil {
 		return fmt.Errorf("deserializing articles batch: %w", err)
+	}
+	if p.aborted != nil && p.aborted.Has(clientID) {
+		return nil
 	}
 
 	if isEOF {
@@ -228,6 +257,16 @@ func (p *Parser) publishGroups(clientID string, seqNum uint32, articles []model.
 			batch, err := inner.SerializeParsedArticlesBatchWithSeq(clientID, p.replicaID, seqNum, group, false)
 			if err != nil {
 				errs <- fmt.Errorf("serializing %s batch: %w", class, err)
+				return
+			}
+			if class == classQ1 {
+				target := 1
+				if p.resultsQ1Quantity > 1 && seqNum > 0 {
+					target = int((seqNum-1)%uint32(p.resultsQ1Quantity)) + 1
+				}
+				if err := p.queues[class].SendWithKey(*batch, strconv.Itoa(target)); err != nil {
+					errs <- fmt.Errorf("publishing %s batch: %w", class, err)
+				}
 				return
 			}
 			if err := p.queues[class].Send(*batch); err != nil {
@@ -294,7 +333,7 @@ func (p *Parser) act(clientID string, res stagesync.Result) error {
 			if err != nil {
 				return fmt.Errorf("serializing %s closure: %w", class, err)
 			}
-			if err := p.queues[class].Send(*msg); err != nil {
+			if err := p.queues[class].SendWithKey(*msg, "1"); err != nil {
 				return fmt.Errorf("publishing %s closure: %w", class, err)
 			}
 			return nil
@@ -321,6 +360,33 @@ func (p *Parser) act(clientID string, res stagesync.Result) error {
 	_ = p.countsStore.Drop(clientID)
 	p.tracker.Finish(clientID)
 	return nil
+}
+
+func (p *Parser) abortClient(clientID string) error {
+	if p.aborted != nil && !p.aborted.Add(clientID) {
+		return nil
+	}
+	slog.Info("aborting client in parser", "client", clientID)
+
+	p.mu.Lock()
+	delete(p.counts, clientID)
+	_ = p.countsStore.Drop(clientID)
+	p.mu.Unlock()
+	p.tracker.Drop(clientID)
+
+	abortMsg, err := inner.SerializeClientAbort(clientID)
+	if err != nil {
+		return err
+	}
+	for r := 1; r <= p.resultsQ1Quantity; r++ {
+		if err := p.queues[classQ1].SendWithKey(*abortMsg, strconv.Itoa(r)); err != nil {
+			return err
+		}
+	}
+	if err := p.queues[classBio].SendWithKey(*abortMsg, "1"); err != nil {
+		return err
+	}
+	return p.queues[classAbstract].SendWithKey(*abortMsg, "1")
 }
 
 func (p *Parser) flushState() {

@@ -64,15 +64,23 @@ func loadConfig() (downloader.DownloaderConfig, error) {
 
 	mockImages := os.Getenv("MOCK_IMAGE_DOWNLOAD") == "true" || os.Getenv("WIKIMEDIA_STUB") == "true"
 
+	resultsQ2Quantity := 1
+	if raw := os.Getenv("RESULTS_Q2_QUANTITY"); raw != "" {
+		if q, err := strconv.Atoi(raw); err == nil && q > 0 {
+			resultsQ2Quantity = q
+		}
+	}
+
 	return downloader.DownloaderConfig{
-		Id:               id,
-		MomHost:          momHost,
-		MomPort:          momPort,
-		ImagesQueue:      imagesQueue,
-		DownloaderPrefix: downloaderPrefix,
-		ResultsQueue:     resultsQueue,
-		UserAgent:        userAgent,
-		MockImages:       mockImages,
+		Id:                id,
+		MomHost:           momHost,
+		MomPort:           momPort,
+		ImagesQueue:       imagesQueue,
+		DownloaderPrefix:  downloaderPrefix,
+		ResultsQueue:      resultsQueue,
+		ResultsQ2Quantity: resultsQ2Quantity,
+		UserAgent:         userAgent,
+		MockImages:        mockImages,
 	}, nil
 }
 
@@ -91,7 +99,7 @@ func createMiddlewares(config downloader.DownloaderConfig) (middleware.Middlewar
 		return nil, nil, nil, err
 	}
 
-	resultsQueue, err := middleware.CreateQueueMiddleware(config.ResultsQueue, connSettings)
+	resultsQueue, err := middleware.CreateExchangeMiddleware(config.ResultsQueue, nil, connSettings)
 	if err != nil {
 		inputQueue.Close()
 		controlExchange.Close()

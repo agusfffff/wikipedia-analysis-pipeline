@@ -90,7 +90,7 @@ func loadConfig() (split_words.SplitWordsConfig, error) {
 func createMiddlewares(config split_words.SplitWordsConfig) (middleware.Middleware, middleware.Middleware, middleware.Middleware, error) {
 	connSettings := middleware.ConnSettings{Hostname: config.MomHost, Port: config.MomPort}
 
-	inputExchange, err := middleware.CreateFanoutExchangeMiddleware(config.WordsExchange, config.WordsQueue, connSettings)
+	inputExchange, err := middleware.CreateExchangeMiddleware(config.WordsQueue, []string{strconv.Itoa(config.Id)}, connSettings)
 	if err != nil {
 		return nil, nil, nil, err
 	}
