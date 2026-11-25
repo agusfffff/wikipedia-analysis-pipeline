@@ -197,4 +197,13 @@ Los watchdogs no usan `STATE_DIR` (son stateless); los nodos monitoreados sí, p
 
 ## 12. Fuera de alcance
 
-- Replicación de estado entre gateways (ya existe `gateway_control`), failover de RabbitMQ, re-partición dinámica de slices, métricas por tipo de nodo en el pong (solo contador genérico + generation), y UI/monitor externo.
+- Replicación de estado entre gateways (ya existe `gateway_control`), failover de RabbitMQ, métricas por tipo de nodo en el pong (solo contador genérico + generation), y UI/monitor externo.
+
+## 13. Hoja de ruta de implementación (milestones)
+
+La implementación se divide en cuatro milestones, cada uno con su spec propio (`docs/superpowers/specs/`):
+
+1. **M1** (`2026-11-25-watchdog-m1-bully-heartbeats-design.md`): binario watchdog dummy — bully + supervisión mutua por heartbeats, con logs completos del proceso de elección. Sin acciones.
+2. **M2** (`2026-11-25-watchdog-m2-watchdog-restart-design.md`): el líder levanta watchdogs caídos (kill + start vía socket de Docker).
+3. **M3** (`2026-11-25-watchdog-m3-node-pingpong-restart-design.md`): ping/pong a los nodos de procesamiento y acción correctiva sobre ellos (caídos y colgados).
+4. **M4** (`2026-11-25-watchdog-m4-dynamic-partition-design.md`): reparto dinámico de la supervisión ante la caída de un watchdog. **Supersede la partición fija de la sección 3** y elimina la limitación de slice huérfana; al cerrarse M4 se actualiza este documento.
