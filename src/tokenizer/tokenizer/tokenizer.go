@@ -54,6 +54,8 @@ func (t *Tokenizer) handleMessage(msg middleware.Message, ack func(), nack func(
 		err = t.forwardBatch(&msg)
 	case inner.MsgParsedEOF:
 		err = t.forwardEOF(&msg)
+	case inner.MsgClientAbort:
+		err = t.forwardAbort(&msg)
 	default:
 		slog.Warn("unknown message type, dropping", "type", msgType)
 		ack()
@@ -127,6 +129,23 @@ func (t *Tokenizer) forwardEOF(msg *middleware.Message) error {
 	for _, target := range t.targets {
 		if err := target.Middleware.SendWithKey(*message, "1"); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func (t *Tokenizer) forwardAbort(msg *middleware.Message) error {
+	clientID, err := inner.DeserializeClientAbort(msg)
+	if err != nil {
+		slog.Error("undecodable ClientAbort, dropping", "err", err)
+		return nil
+	}
+	slog.Info("ClientAbort received, forwarding", "client", clientID)
+	for _, target := range t.targets {
+		for r := 1; r <= target.Quantity; r++ {
+			if err := target.Middleware.SendWithKey(*msg, strconv.Itoa(r)); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

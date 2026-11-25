@@ -51,30 +51,28 @@ func decodePersistedCount(r *state.Reader) persistedCount {
 
 // partial is the state of a client
 type partial struct {
-	queue2021 middleware.Middleware
-	sent2020  uint32
-	sent2021  uint32
-	dirty     uint32
+	sent2020 uint32
+	sent2021 uint32
+	dirty    uint32
 }
 
 type CountWords struct {
-	id              int
+	id               int
 	parsers          int
 	sumQ5Quantity    int
 	filterQ5Quantity int
 	inputExchange    middleware.Middleware
 	controlExchange  middleware.Middleware
 	queue2020        middleware.Middleware
+	queue2021        middleware.Middleware
 	mu               sync.Mutex
 	tracker          *stagesync.Tracker
 	partialsStore    *state.ClientStore[persistedCount]
+	aborted          *state.ExpiringSet
 	clientPartials   map[string]*partial
-	createQueue2021  QueueFactory
 }
 
-type QueueFactory func(clientId string) (middleware.Middleware, error)
-
-func NewCountWords(config CountWordsConfig, createQueue2021 QueueFactory, inputExchange, controlExchange, queue2020 middleware.Middleware) *CountWords {
+func NewCountWords(config CountWordsConfig, inputExchange, controlExchange, queue2020, queue2021 middleware.Middleware) *CountWords {
 	sumQ5Qty := config.SumQ5Quantity
 	if sumQ5Qty <= 0 {
 		sumQ5Qty = 1
@@ -102,6 +100,10 @@ func NewCountWords(config CountWordsConfig, createQueue2021 QueueFactory, inputE
 			slog.Info("recovered count_words partials from disk", "clients", len(clientPartials))
 		}
 	}
+	aborted, err := state.NewExpiringSet(filepath.Join(dir, "aborted_clients.bin"), state.DefaultEntryTTL)
+	if err != nil {
+		aborted, _ = state.NewExpiringSet("", state.DefaultEntryTTL)
+	}
 	return &CountWords{
 		id:               config.Id,
 		parsers:          config.Parsers,
@@ -110,10 +112,11 @@ func NewCountWords(config CountWordsConfig, createQueue2021 QueueFactory, inputE
 		inputExchange:    inputExchange,
 		controlExchange:  controlExchange,
 		queue2020:        queue2020,
+		queue2021:        queue2021,
 		tracker:          tracker,
 		partialsStore:    partialsStore,
+		aborted:          aborted,
 		clientPartials:   clientPartials,
-		createQueue2021:  createQueue2021,
 	}
 }
 
@@ -147,9 +150,29 @@ func (countwords *CountWords) Run() error {
 }
 
 func (countwords *CountWords) handleMessage(msg middleware.Message, ack func(), nack func()) {
+	if inner.MessageType(&msg) == inner.MsgClientAbort {
+		clientId, err := inner.DeserializeClientAbort(&msg)
+		if err != nil {
+			slog.Error("While deserializing ClientAbort", "err", err)
+			ack()
+			return
+		}
+		if err := countwords.abortClient(clientId); err != nil {
+			slog.Error("While aborting client", "client", clientId, "err", err)
+			nack()
+			return
+		}
+		ack()
+		return
+	}
+
 	clientId, origin, seqNum, items, isEOF, expected, err := inner.DeserializeWordsBatchWithSeq(&msg)
 	if err != nil {
 		slog.Error("While deserializing words batch", "client", clientId, "err", err)
+		ack()
+		return
+	}
+	if countwords.aborted != nil && countwords.aborted.Has(clientId) {
 		ack()
 		return
 	}
@@ -207,21 +230,13 @@ func (countwords *CountWords) act(clientId string, res stagesync.Result) error {
 	}
 
 	countwords.mu.Lock()
-	p, err := countwords.getPartial(clientId)
-	if err != nil {
-		countwords.mu.Unlock()
-		return err
-	}
+	p := countwords.getPartial(clientId)
 	slog.Info("client flushed", "client", clientId, "sent2020", p.sent2020, "sent2021", p.sent2021)
 	sent2020, sent2021 := p.sent2020, p.sent2021
-	queue2021 := p.queue2021
 	countwords.mu.Unlock()
 
-	if err := countwords.sendEOFs(clientId, queue2021, sent2020, sent2021); err != nil {
+	if err := countwords.sendEOFs(clientId, sent2020, sent2021); err != nil {
 		return err
-	}
-	if err := queue2021.Close(); err != nil {
-		slog.Error("While closing 2021 queue", "client", clientId, "err", err)
 	}
 
 	countwords.mu.Lock()
@@ -229,6 +244,30 @@ func (countwords *CountWords) act(clientId string, res stagesync.Result) error {
 	delete(countwords.clientPartials, clientId)
 	countwords.mu.Unlock()
 	countwords.tracker.Finish(clientId)
+	return nil
+}
+
+func (countwords *CountWords) abortClient(clientId string) error {
+	if countwords.aborted != nil && !countwords.aborted.Add(clientId) {
+		return nil
+	}
+	slog.Info("aborting client in count_words", "client", clientId)
+
+	countwords.mu.Lock()
+	delete(countwords.clientPartials, clientId)
+	_ = countwords.partialsStore.Drop(clientId)
+	countwords.mu.Unlock()
+	countwords.tracker.Drop(clientId)
+
+	abortMsg, err := inner.SerializeClientAbort(clientId)
+	if err != nil {
+		return err
+	}
+	for r := 1; r <= countwords.sumQ5Quantity; r++ {
+		if err := countwords.queue2020.SendWithKey(*abortMsg, strconv.Itoa(r)); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -243,7 +282,7 @@ func (countwords *CountWords) sendReport(clientId string, r *stagesync.Report) e
 }
 
 // sends the EOF of this replica to both queues with the number of batches sent to each one
-func (countwords *CountWords) sendEOFs(clientId string, queue2021 middleware.Middleware, sent2020, sent2021 uint32) error {
+func (countwords *CountWords) sendEOFs(clientId string, sent2020, sent2021 uint32) error {
 	msg, err := inner.SerializeCountWordsSum(clientId, countwords.id, 0, 0, true, sent2020)
 	if err != nil {
 		return err
@@ -256,7 +295,7 @@ func (countwords *CountWords) sendEOFs(clientId string, queue2021 middleware.Mid
 	if err != nil {
 		return err
 	}
-	return queue2021.SendWithKey(*msg, "1")
+	return countwords.queue2021.SendWithKey(*msg, "1")
 }
 
 func (countwords *CountWords) handleDataMessage(clientId string, seqNum uint32, items []inner.TokenizedArticle) error {
@@ -268,10 +307,7 @@ func (countwords *CountWords) handleDataMessage(clientId string, seqNum uint32, 
 		return nil
 	}
 
-	p, err := countwords.getPartial(clientId)
-	if err != nil {
-		return err
-	}
+	p := countwords.getPartial(clientId)
 
 	var sum2020 uint64
 	var cant2020 uint64
@@ -317,7 +353,7 @@ func (countwords *CountWords) handleDataMessage(clientId string, seqNum uint32, 
 		if seqNum > 0 && countwords.filterQ5Quantity > 1 {
 			target = int((seqNum-1)%uint32(countwords.filterQ5Quantity)) + 1
 		}
-		if err := p.queue2021.SendWithKey(*msg, strconv.Itoa(target)); err != nil {
+		if err := countwords.queue2021.SendWithKey(*msg, strconv.Itoa(target)); err != nil {
 			return err
 		}
 		p.sent2021++
@@ -349,34 +385,17 @@ func (countwords *CountWords) flushState() {
 }
 
 // must be called with mu held
-func (countwords *CountWords) getPartial(clientId string) (*partial, error) {
+func (countwords *CountWords) getPartial(clientId string) *partial {
 	p, ok := countwords.clientPartials[clientId]
 	if !ok {
-		queue, err := countwords.createQueue2021(clientId)
-		if err != nil {
-			return nil, err
-		}
-		p = &partial{queue2021: queue}
+		p = &partial{}
 		countwords.clientPartials[clientId] = p
-		return p, nil
 	}
-	if p.queue2021 == nil {
-		queue, err := countwords.createQueue2021(clientId)
-		if err != nil {
-			return nil, err
-		}
-		p.queue2021 = queue
-	}
-	return p, nil
+	return p
 }
 
 func (countwords *CountWords) closeAll() {
-	middlewares := []middleware.Middleware{countwords.inputExchange, countwords.controlExchange, countwords.queue2020}
-	for _, c := range countwords.clientPartials {
-		if c.queue2021 != nil {
-			middlewares = append(middlewares, c.queue2021)
-		}
-	}
+	middlewares := []middleware.Middleware{countwords.inputExchange, countwords.controlExchange, countwords.queue2020, countwords.queue2021}
 
 	for _, m := range middlewares {
 		err := m.Close()

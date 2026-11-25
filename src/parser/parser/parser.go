@@ -102,6 +102,7 @@ type Parser struct {
 	control           middleware.Middleware
 	tracker           *stagesync.Tracker
 	countsStore       *state.ClientStore[classCounts]
+	aborted           *state.ExpiringSet
 	replicaID         int
 	resultsQ1Quantity int
 	mu                sync.Mutex
@@ -140,11 +141,17 @@ func NewParserWithQuantities(queues [ClassCount]middleware.Middleware, control m
 			slog.Info("recovered parser counts from disk", "clients", len(counts))
 		}
 	}
+	aborted, err := state.NewExpiringSet(filepath.Join(dir, "aborted_clients.bin"), state.DefaultEntryTTL)
+	if err != nil {
+		slog.Error("failed to load aborted clients set, using in-memory", "err", err)
+		aborted, _ = state.NewExpiringSet("", state.DefaultEntryTTL)
+	}
 	return &Parser{
 		queues:            queues,
 		control:           control,
 		tracker:           tracker,
 		countsStore:       countsStore,
+		aborted:           aborted,
 		replicaID:         replicaID,
 		resultsQ1Quantity: resultsQ1Quantity,
 		counts:            counts,
@@ -182,9 +189,20 @@ func (p *Parser) handleMessage(msg middleware.Message, ack func(), nack func()) 
 }
 
 func (p *Parser) process(msg middleware.Message) error {
+	if inner.MessageType(&msg) == inner.MsgClientAbort {
+		clientID, err := inner.DeserializeClientAbort(&msg)
+		if err != nil {
+			return fmt.Errorf("deserializing ClientAbort: %w", err)
+		}
+		return p.abortClient(clientID)
+	}
+
 	clientID, articles, isEOF, expected, sourceID, seqNum, err := inner.DeserializeArticlesBatchWithSeq(&msg)
 	if err != nil {
 		return fmt.Errorf("deserializing articles batch: %w", err)
+	}
+	if p.aborted != nil && p.aborted.Has(clientID) {
+		return nil
 	}
 
 	if isEOF {
@@ -342,6 +360,33 @@ func (p *Parser) act(clientID string, res stagesync.Result) error {
 	_ = p.countsStore.Drop(clientID)
 	p.tracker.Finish(clientID)
 	return nil
+}
+
+func (p *Parser) abortClient(clientID string) error {
+	if p.aborted != nil && !p.aborted.Add(clientID) {
+		return nil
+	}
+	slog.Info("aborting client in parser", "client", clientID)
+
+	p.mu.Lock()
+	delete(p.counts, clientID)
+	_ = p.countsStore.Drop(clientID)
+	p.mu.Unlock()
+	p.tracker.Drop(clientID)
+
+	abortMsg, err := inner.SerializeClientAbort(clientID)
+	if err != nil {
+		return err
+	}
+	for r := 1; r <= p.resultsQ1Quantity; r++ {
+		if err := p.queues[classQ1].SendWithKey(*abortMsg, strconv.Itoa(r)); err != nil {
+			return err
+		}
+	}
+	if err := p.queues[classBio].SendWithKey(*abortMsg, "1"); err != nil {
+		return err
+	}
+	return p.queues[classAbstract].SendWithKey(*abortMsg, "1")
 }
 
 func (p *Parser) flushState() {

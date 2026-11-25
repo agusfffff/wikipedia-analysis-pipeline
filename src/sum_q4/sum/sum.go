@@ -40,6 +40,7 @@ type Sum struct {
 	id              int
 	tracker         *stagesync.Tracker
 	partialsStore   *state.ClientStore[map[int]uint32]
+	aborted         *state.ExpiringSet
 	inputExchange   middleware.Middleware
 	controlExchange middleware.Middleware
 	top20Exchange   middleware.Middleware
@@ -66,10 +67,15 @@ func NewSum(config SumConfig, inputExchange, controlExchange, top20Exchange midd
 			slog.Info("recovered sum_q4 partials from disk", "clients", len(clientPartials))
 		}
 	}
+	aborted, err := state.NewExpiringSet(filepath.Join(dir, "aborted_clients.bin"), state.DefaultEntryTTL)
+	if err != nil {
+		aborted, _ = state.NewExpiringSet("", state.DefaultEntryTTL)
+	}
 	return &Sum{
 		id:              config.Id,
 		tracker:         tracker,
 		partialsStore:   partialsStore,
+		aborted:         aborted,
 		inputExchange:   inputExchange,
 		controlExchange: controlExchange,
 		top20Exchange:   top20Exchange,
@@ -109,9 +115,29 @@ func (sum *Sum) Run() error {
 }
 
 func (sum *Sum) handleMessage(msg middleware.Message, ack func(), nack func()) {
+	if inner.MessageType(&msg) == inner.MsgClientAbort {
+		clientId, err := inner.DeserializeClientAbort(&msg)
+		if err != nil {
+			slog.Error("While deserializing ClientAbort", "err", err)
+			ack()
+			return
+		}
+		if err := sum.abortClient(clientId); err != nil {
+			slog.Error("While aborting client", "client", clientId, "err", err)
+			nack()
+			return
+		}
+		ack()
+		return
+	}
+
 	clientId, origin, seqNum, items, isEOF, expected, err := inner.DeserializeWordsBatchWithSeq(&msg)
 	if err != nil {
 		slog.Error("While deserializing words batch", "client", clientId, "err", err)
+		ack()
+		return
+	}
+	if sum.aborted != nil && sum.aborted.Has(clientId) {
 		ack()
 		return
 	}
@@ -174,6 +200,30 @@ func (sum *Sum) act(clientId string, res stagesync.Result) error {
 	_ = sum.partialsStore.Drop(clientId)
 	delete(sum.clientPartials, clientId)
 	sum.tracker.Finish(clientId)
+	return nil
+}
+
+func (sum *Sum) abortClient(clientId string) error {
+	if sum.aborted != nil && !sum.aborted.Add(clientId) {
+		return nil
+	}
+	slog.Info("aborting client in sum_q4", "client", clientId)
+	sum.mu.Lock()
+	delete(sum.clientPartials, clientId)
+	_ = sum.partialsStore.Drop(clientId)
+	sum.mu.Unlock()
+	sum.tracker.Drop(clientId)
+
+	abortMsg, err := inner.SerializeClientAbort(clientId)
+	if err != nil {
+		return err
+	}
+	for j := 1; j <= sum.top20Amount; j++ {
+		key := fmt.Sprintf("%s_%d", sum.top20Prefix, j)
+		if err := sum.top20Exchange.SendWithKey(*abortMsg, key); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

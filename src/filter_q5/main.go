@@ -78,29 +78,37 @@ func loadConfig() (filter.FilterConfig, error) {
 	}, nil
 }
 
-func createMiddlewares(config filter.FilterConfig) (middleware.Middleware, middleware.Middleware, middleware.Middleware, error) {
+func createMiddlewares(config filter.FilterConfig) (middleware.Middleware, middleware.Middleware, middleware.Middleware, middleware.Middleware, error) {
 	connSettings := middleware.ConnSettings{Hostname: config.MomHost, Port: config.MomPort}
+
+	inputQueue, err := middleware.CreateExchangeMiddleware(config.Queue2021, []string{strconv.Itoa(config.Id)}, connSettings)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
 
 	promedioExchange, err := middleware.CreateFanoutExchangeMiddleware(config.PromedioExchange, config.PromedioExchange+"_"+strconv.Itoa(config.Id), connSettings)
 	if err != nil {
-		return nil, nil, nil, err
+		inputQueue.Close()
+		return nil, nil, nil, nil, err
 	}
 
 	controlKeys := []string{filter.ControlEOFKey, strconv.Itoa(config.Id)}
 	controlExchange, err := middleware.CreateExchangeMiddleware(config.ControlExchange, controlKeys, connSettings)
 	if err != nil {
+		inputQueue.Close()
 		promedioExchange.Close()
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 
 	resultsQueue, err := middleware.CreateExchangeMiddleware(config.ResultsQueue, nil, connSettings)
 	if err != nil {
+		inputQueue.Close()
 		promedioExchange.Close()
 		controlExchange.Close()
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 
-	return promedioExchange, controlExchange, resultsQueue, nil
+	return inputQueue, promedioExchange, controlExchange, resultsQueue, nil
 }
 
 func run() int {
@@ -115,18 +123,13 @@ func run() int {
 		return 1
 	}
 
-	promedioExchange, controlExchange, resultsQueue, err := createMiddlewares(config)
+	inputQueue, promedioExchange, controlExchange, resultsQueue, err := createMiddlewares(config)
 	if err != nil {
 		slog.Error("While creating middlewares", "err", err)
 		return 1
 	}
 
-	connSettings := middleware.ConnSettings{Hostname: config.MomHost, Port: config.MomPort}
-	createQueue2021 := func(clientId string) (middleware.Middleware, error) {
-		return middleware.CreateExchangeMiddleware(config.Queue2021+"_"+clientId, []string{strconv.Itoa(config.Id)}, connSettings)
-	}
-
-	server := filter.NewFilter(config, createQueue2021, promedioExchange, controlExchange, resultsQueue)
+	server := filter.NewFilter(config, inputQueue, promedioExchange, controlExchange, resultsQueue)
 
 	slog.Info("node started")
 

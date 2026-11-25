@@ -155,6 +155,19 @@ func (downloader *Downloader) process(msg middleware.Message) error {
 		slog.Info("EOF received, forwarding", "client", clientId, "parser", replicaId, "bio", bio)
 		return downloader.resultsQueue.SendWithKey(msg, "1")
 
+	case inner.MsgClientAbort:
+		clientId, err := inner.DeserializeClientAbort(&msg)
+		if err != nil {
+			return fmt.Errorf("deserializing ClientAbort: %w", err)
+		}
+		slog.Info("ClientAbort received, forwarding", "client", clientId)
+		for r := 1; r <= downloader.resultsQ2Quantity; r++ {
+			if err := downloader.resultsQueue.SendWithKey(msg, strconv.Itoa(r)); err != nil {
+				return err
+			}
+		}
+		return nil
+
 	default:
 		slog.Warn("unknown message type, dropping", "type", msg.Body[0])
 		return nil

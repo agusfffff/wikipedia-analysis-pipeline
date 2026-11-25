@@ -86,6 +86,8 @@ type WordsShared struct {
 	resultsExchange  middleware.Middleware
 	results          *client_record.ClientRecord
 	partialsStore    *state.ClientStore[partial]
+	recentFinished   *state.ExpiringSet
+	aborted          *state.ExpiringSet
 	mu               sync.Mutex
 	clientPartials   map[string]*partial
 	finishedClients  map[string]struct{}
@@ -106,12 +108,21 @@ func NewWordsShared(
 
 	dir := state.ResolveDir("words_shared", config.PartitionID)
 	partialsStore := state.NewClientStore[partial](filepath.Join(dir, "partials"), encodePartial, decodePartial)
+	recentFinished, err := state.NewExpiringSet(filepath.Join(dir, "finished_clients.bin"), state.DefaultEntryTTL)
+	if err != nil {
+		recentFinished, _ = state.NewExpiringSet("", state.DefaultEntryTTL)
+	}
+	aborted, err := state.NewExpiringSet(filepath.Join(dir, "aborted_clients.bin"), state.DefaultEntryTTL)
+	if err != nil {
+		aborted, _ = state.NewExpiringSet("", state.DefaultEntryTTL)
+	}
 	clientPartials := make(map[string]*partial)
 	finishedClients := make(map[string]struct{})
 	if loaded, err := partialsStore.LoadAll(); err == nil {
 		for cid, snap := range loaded {
 			if snap.Finished {
-				finishedClients[cid] = struct{}{}
+				recentFinished.Add(cid)
+				_ = partialsStore.Drop(cid)
 				continue
 			}
 			s := snap
@@ -136,6 +147,8 @@ func NewWordsShared(
 		resultsExchange:  resultsExchange,
 		results:          client_record.New(dir),
 		partialsStore:    partialsStore,
+		recentFinished:   recentFinished,
+		aborted:          aborted,
 		clientPartials:   clientPartials,
 		finishedClients:  finishedClients,
 	}
@@ -152,9 +165,25 @@ func (ws *WordsShared) Run() error {
 }
 
 func (ws *WordsShared) handleMessage(msg middleware.Message, ack func(), nack func()) {
+	if inner.MessageType(&msg) == inner.MsgClientAbort {
+		clientId, err := inner.DeserializeClientAbort(&msg)
+		if err != nil {
+			slog.Error("While deserializing ClientAbort", "err", err)
+			ack()
+			return
+		}
+		ws.abortClient(clientId)
+		ack()
+		return
+	}
+
 	clientId, origin, pairs, isEOF, expected, err := inner.DeserializeSplitWordsBatch(&msg)
 	if err != nil {
 		slog.Error("While deserializing split words batch", "client", clientId, "err", err)
+		ack()
+		return
+	}
+	if ws.aborted != nil && ws.aborted.Has(clientId) {
 		ack()
 		return
 	}
@@ -281,9 +310,29 @@ func (ws *WordsShared) finishClient(clientId string) error {
 		slog.Error("while dropping Q3 results", "client", clientId, "err", err)
 	}
 	delete(ws.clientPartials, clientId)
-	ws.finishedClients[clientId] = struct{}{}
-	_ = ws.partialsStore.Save(clientId, partial{Finished: true})
+	if ws.recentFinished != nil {
+		ws.recentFinished.Add(clientId)
+	} else {
+		ws.finishedClients[clientId] = struct{}{}
+	}
+	_ = ws.partialsStore.Drop(clientId)
 	return nil
+}
+
+func (ws *WordsShared) abortClient(clientId string) {
+	if ws.aborted != nil && !ws.aborted.Add(clientId) {
+		return
+	}
+	slog.Info("aborting client in words_shared", "client", clientId)
+	ws.mu.Lock()
+	_ = ws.results.Drop(clientId)
+	_ = ws.partialsStore.Drop(clientId)
+	delete(ws.clientPartials, clientId)
+	delete(ws.finishedClients, clientId)
+	if ws.recentFinished != nil {
+		ws.recentFinished.Remove(clientId)
+	}
+	ws.mu.Unlock()
 }
 
 func (ws *WordsShared) flushState() {
