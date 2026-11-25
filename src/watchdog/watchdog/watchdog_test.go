@@ -3,6 +3,7 @@ package watchdog
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -158,6 +159,52 @@ func waitFor(t *testing.T, desc string, cond func() bool) {
 		<-timer.C
 	}
 	t.Fatalf("timed out waiting for %s", desc)
+}
+
+func TestConsumeEventsClassifiesFatalErrors(t *testing.T) {
+	redirectReady(t)
+	wd := New(Config{ID: 1}, 1, slog.New(slog.NewTextHandler(&syncBuffer{}, nil)))
+
+	t.Run("component error while parent alive is fatal", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		boom := errors.New("listener exploded")
+		errs := make(chan error, 2)
+		errs <- boom
+		events := make(chan PeerEvent)
+		changes := make(chan LeaderChange)
+		close(events)
+		close(changes)
+
+		runErr, fatal := wd.consumeEvents(ctx, cancel, events, changes, nil, map[int]string{}, errs, 1)
+
+		if !fatal {
+			t.Fatalf("expected fatal classification, runErr=%v", runErr)
+		}
+		if !errors.Is(runErr, boom) {
+			t.Fatalf("expected component error %v, got %v", boom, runErr)
+		}
+	})
+
+	t.Run("context error after parent cancel is graceful", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		errs := make(chan error, 2)
+		errs <- context.Canceled
+		events := make(chan PeerEvent)
+		changes := make(chan LeaderChange)
+		close(events)
+		close(changes)
+
+		runErr, fatal := wd.consumeEvents(ctx, cancel, events, changes, nil, map[int]string{}, errs, 1)
+
+		if fatal {
+			t.Fatalf("expected graceful classification, runErr=%v", runErr)
+		}
+		if !errors.Is(runErr, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", runErr)
+		}
+	})
 }
 
 func TestWatchdogElectsAndReelectsOverRealNetwork(t *testing.T) {

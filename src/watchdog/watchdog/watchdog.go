@@ -101,7 +101,7 @@ func (w *Watchdog) run(ctx context.Context, control net.Listener, heartbeatConn 
 	w.readyCreated = true
 
 	peerStates := initialPeerStates(peers)
-	runErr := w.consumeEvents(ctx, cancel, hb.Events(), el.LeaderChanges(), el, peerStates, errs)
+	runErr, fatal := w.consumeEvents(ctx, cancel, hb.Events(), el.LeaderChanges(), el, peerStates, errs, 2)
 
 	wg.Wait()
 
@@ -111,20 +111,27 @@ func (w *Watchdog) run(ctx context.Context, control net.Listener, heartbeatConn 
 		}
 	}
 
-	if runErr != nil && ctx.Err() == nil {
+	if fatal {
 		return fmt.Errorf("watchdog component failed: %w", runErr)
 	}
 	return nil
 }
 
 // consumeEvents is the single event loop: heartbeat peer events feed the
-// election and the leader-change stream feeds the local leader snapshot. It
-// returns the first component error, if any, once every channel is closed.
+// election and the leader-change stream feeds the local leader snapshot.
+// Each component sends exactly one error when it returns; the loop drains
+// them all (componentCount) before exiting, so a component failure is never
+// lost behind closed event channels. It returns the first component error
+// and whether it was fatal: a component ending while the parent context is
+// still alive failed on its own, while one ending after parent cancellation
+// is a graceful shutdown.
 func (w *Watchdog) consumeEvents(ctx context.Context, cancel context.CancelFunc,
 	events <-chan PeerEvent, changes <-chan LeaderChange,
-	el *Election, peerStates map[int]string, errs <-chan error) error {
+	el *Election, peerStates map[int]string, errs <-chan error, componentCount int) (error, bool) {
 	var runErr error
-	for events != nil || changes != nil {
+	fatal := false
+	pending := componentCount
+	for events != nil || changes != nil || pending > 0 {
 		select {
 		case ev, ok := <-events:
 			if !ok {
@@ -139,13 +146,15 @@ func (w *Watchdog) consumeEvents(ctx context.Context, cancel context.CancelFunc,
 			}
 			w.handleLeaderChange(change, peerStates)
 		case err := <-errs:
+			pending--
 			if runErr == nil {
 				runErr = err
+				fatal = err != nil && ctx.Err() == nil
 			}
 			cancel()
 		}
 	}
-	return runErr
+	return runErr, fatal
 }
 
 // handlePeerEvent forwards liveness transitions into the election so it can
