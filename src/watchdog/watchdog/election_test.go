@@ -118,6 +118,62 @@ func expectNoLeaderChange(t *testing.T, changes <-chan LeaderChange, window time
 	}
 }
 
+// expectNoLeaderChangeTo consume los cambios de la ventana y falla solo si
+// alguno transita hacia newLeader; los demás se descartan.
+func expectNoLeaderChangeTo(t *testing.T, changes <-chan LeaderChange, newLeader int, window time.Duration) {
+	t.Helper()
+	timer := time.NewTimer(window)
+	defer timer.Stop()
+	for {
+		select {
+		case lc, ok := <-changes:
+			if !ok {
+				return
+			}
+			if lc.NewLeader == newLeader {
+				t.Fatalf("unexpected leader change towards %d: %+v", newLeader, lc)
+			}
+		case <-timer.C:
+			return
+		}
+	}
+}
+
+// waitLeaderCleared espera hasta que el líder queda vacío (0).
+func waitLeaderCleared(t *testing.T, e *Election) {
+	t.Helper()
+	deadline := time.Now().Add(elTestDeadline)
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for e.Leader() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("leader = %d, want 0", e.Leader())
+		}
+		select {
+		case <-ticker.C:
+		case <-time.After(time.Until(deadline)):
+		}
+	}
+}
+
+// sendRawControl entrega un control arbitrario a un listener, imitando un
+// mensaje de un peer cuyo proceso ya no corre (p. ej. un COORDINATOR
+// duplicado en vuelo cuando el emisor murió).
+func sendRawControl(t *testing.T, addr string, msg protocol.Control) {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp4", addr, time.Second)
+	if err != nil {
+		t.Fatalf("dial %s: %v", addr, err)
+	}
+	defer conn.Close()
+	if err := conn.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatalf("SetWriteDeadline: %v", err)
+	}
+	if err := protocol.WriteFrame(conn, protocol.EncodeControl(msg)); err != nil {
+		t.Fatalf("WriteFrame: %v", err)
+	}
+}
+
 func waitRunStopped(t *testing.T, n *electionNode) {
 	t.Helper()
 	select {
@@ -189,6 +245,62 @@ func TestCoordinatorDownTriggersReelection(t *testing.T) {
 
 	waitLeader(t, cluster.nodes[1].e, 2)
 	waitLeader(t, cluster.nodes[2].e, 2)
+}
+
+func TestCoordinatorFromDownPeerIsRejected(t *testing.T) {
+	cluster := startElectionCluster(t, []int{1, 2, 3}, discardLogger())
+	for _, node := range cluster.nodes {
+		waitLeader(t, node.e, 3)
+		change := nextLeaderChange(t, node.e.LeaderChanges())
+		if change.OldLeader != 0 || change.NewLeader != 3 {
+			t.Fatalf("first change = %+v, want {0 3}", change)
+		}
+	}
+
+	// 3 muere; su último COORDINATOR queda duplicado/en vuelo.
+	cluster.nodes[3].cancel()
+	waitRunStopped(t, cluster.nodes[3])
+	stale := protocol.Control{Type: protocol.CoordinatorType, FromID: 3}
+
+	cluster.nodes[1].e.NotifyCoordinatorDown(3)
+	cluster.nodes[2].e.NotifyCoordinatorDown(3)
+
+	// Se inyecta el COORDINATOR atrasado una vez que cada nodo ya limpió
+	// al líder (leader == 0) y tiene la re-elección en curso: no debe
+	// restaurar al líder caído ni cancelar la elección.
+	waitLeaderCleared(t, cluster.nodes[1].e)
+	waitLeaderCleared(t, cluster.nodes[2].e)
+	sendRawControl(t, cluster.addrs[1], stale)
+	sendRawControl(t, cluster.addrs[2], stale)
+
+	waitLeader(t, cluster.nodes[1].e, 2)
+	waitLeader(t, cluster.nodes[2].e, 2)
+	// Un COORDINATOR atrasado aceptado produciría un cambio hacia 3;
+	// durante la ventana solo pueden aparecer cambios legítimos previos.
+	expectNoLeaderChangeTo(t, cluster.nodes[1].e.LeaderChanges(), 3, 2*elTestTimeout)
+	if got := cluster.nodes[1].e.Leader(); got != 2 {
+		t.Fatalf("leader = %d after stale coordinator, want 2", got)
+	}
+
+	// Tras el PeerUp, el marcador se limpia y 3 (recuperado) puede
+	// anunciar COORDINATOR válidamente otra vez.
+	deadline := time.Now().Add(elTestDeadline)
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		cluster.nodes[1].e.NotifyPeerUp(3)
+		cluster.nodes[2].e.NotifyPeerUp(3)
+		sendRawControl(t, cluster.addrs[1], stale)
+		sendRawControl(t, cluster.addrs[2], stale)
+		if cluster.nodes[1].e.Leader() == 3 && cluster.nodes[2].e.Leader() == 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("coordinator from recovered peer not accepted: leaders = %d, %d",
+				cluster.nodes[1].e.Leader(), cluster.nodes[2].e.Leader())
+		}
+		<-ticker.C
+	}
 }
 
 func TestSimultaneousElectionsConverge(t *testing.T) {

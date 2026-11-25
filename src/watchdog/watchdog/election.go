@@ -124,7 +124,7 @@ func (e *Election) Run(ctx context.Context) error {
 	e.wg.Add(1)
 	go e.acceptLoop(ctx)
 
-	state := electionState{e: e, timer: time.NewTimer(time.Hour)}
+	state := electionState{e: e, timer: time.NewTimer(time.Hour), down: make(map[int]bool)}
 	if !state.timer.Stop() {
 		<-state.timer.C
 	}
@@ -166,6 +166,12 @@ type electionState struct {
 	electionActive bool
 	okReceived     bool
 	lastReason     string
+
+	// down marca los peers reportados caídos por heartbeats. Un COORDINATOR
+	// de un peer marcado se rechaza: como PeerDown se emite una sola vez
+	// por caída, aceptarlo de nuevo dejaría al cluster atado a un líder
+	// muerto. El marcador se limpia con NotifyPeerUp.
+	down map[int]bool
 }
 
 // enterObserver arranca el período de observación anti-flap: no se lanza
@@ -304,11 +310,15 @@ func (s *electionState) handleOK(fromID int) {
 	s.scheduleTimer(s.e.electionTimeout, phaseWaitCoordinator)
 }
 
-// handleCoordinator applies an announcement from fromID. Durante el modo
-// observador se acepta incluso de un ID menor. Fuera de él, un ID mayor
+// handleCoordinator applies an announcement from fromID. Un COORDINATOR de
+// un peer reportado caído se rechaza siempre. En el resto, durante el modo
+// observador se acepta incluso de un ID menor; fuera de él, un ID mayor
 // desplaza al líder, uno igual solo confirma, y uno menor no desplaza al
 // líder actual y dispara elección.
 func (s *electionState) handleCoordinator(fromID int) {
+	if s.down[fromID] {
+		return
+	}
 	leader := s.e.Leader()
 	switch {
 	case s.observer || leader == 0 || fromID > leader:
@@ -334,9 +344,12 @@ func (s *electionState) acceptLeader(fromID int) {
 	s.setLeader(fromID)
 }
 
-// handleCoordinatorDown clears the leader and re-elects, but only when the
-// report refers to the current leader.
+// handleCoordinatorDown marca al peer como caído y, si era el líder,
+// limpia el líder y re-elege (salvo en observador o con elección activa).
+// Se marca siempre: NotifyCoordinatorDown se llama por cada PeerDown, no
+// solo por el líder.
 func (s *electionState) handleCoordinatorDown(peerID int) {
+	s.down[peerID] = true
 	if peerID != s.e.Leader() {
 		return
 	}
@@ -347,9 +360,11 @@ func (s *electionState) handleCoordinatorDown(peerID int) {
 	s.startElection(reasonCoordinatorDown)
 }
 
-// handlePeerUp makes the current leader re-announce COORDINATOR to the
-// recovered peer so it learns the coordinator during its observer period.
+// handlePeerUp clears the down marker and, si self es el líder, reenvía
+// COORDINATOR al peer recuperado para que conozca al coordinador durante
+// su período de observación.
 func (s *electionState) handlePeerUp(peerID int) {
+	delete(s.down, peerID)
 	if s.e.Leader() != s.e.id {
 		return
 	}
