@@ -29,21 +29,45 @@ services:
       - ARTICLES_QUEUE=Articles
       - RESULTS_EXCHANGE=results
       - CONTROL_EXCHANGE=gateway_control
-      - PARSER_QUANTITY=1
+      - PARSER_QUANTITY=3
     depends_on:
       rabbitmq:
         condition: service_healthy
       parser_1:
         condition: service_healthy
+      parser_2:
+        condition: service_healthy
+      parser_3:
+        condition: service_healthy
       results_q1_1:
+        condition: service_healthy
+      results_q1_2:
+        condition: service_healthy
+      results_q1_3:
         condition: service_healthy
       tokenizer_1:
         condition: service_healthy
+      tokenizer_2:
+        condition: service_healthy
+      tokenizer_3:
+        condition: service_healthy
       images_downloader_1:
+        condition: service_healthy
+      images_downloader_2:
+        condition: service_healthy
+      images_downloader_3:
         condition: service_healthy
       results_q2_1:
         condition: service_healthy
+      results_q2_2:
+        condition: service_healthy
+      results_q2_3:
+        condition: service_healthy
       split_words_1:
+        condition: service_healthy
+      split_words_2:
+        condition: service_healthy
+      split_words_3:
         condition: service_healthy
       words_shared_0:
         condition: service_healthy
@@ -51,21 +75,271 @@ services:
         condition: service_healthy
       sum_q4_1:
         condition: service_healthy
+      sum_q4_2:
+        condition: service_healthy
+      sum_q4_3:
+        condition: service_healthy
       top20_reducer_0:
         condition: service_healthy
       top20_reducer_1:
         condition: service_healthy
       top20_joiner_1:
         condition: service_healthy
+      top20_joiner_2:
+        condition: service_healthy
+      top20_joiner_3:
+        condition: service_healthy
       count_words_1:
+        condition: service_healthy
+      count_words_2:
+        condition: service_healthy
+      count_words_3:
         condition: service_healthy
       sum_q5_1:
         condition: service_healthy
+      sum_q5_2:
+        condition: service_healthy
+      sum_q5_3:
+        condition: service_healthy
       avg_joiner_1:
+        condition: service_healthy
+      avg_joiner_2:
+        condition: service_healthy
+      avg_joiner_3:
         condition: service_healthy
       filter_q5_1:
         condition: service_healthy
+      filter_q5_2:
+        condition: service_healthy
+      filter_q5_3:
+        condition: service_healthy
       results_q5_1:
+        condition: service_healthy
+      results_q5_2:
+        condition: service_healthy
+      results_q5_3:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+
+  gateway_2:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/gateway"]
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - STATE_DIR=/var/lib/tp-state
+      - GATEWAY_PORT=8002
+      - GATEWAY_ID=gateway_2
+      - ARTICLES_QUEUE=Articles
+      - RESULTS_EXCHANGE=results
+      - CONTROL_EXCHANGE=gateway_control
+      - PARSER_QUANTITY=3
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      parser_1:
+        condition: service_healthy
+      parser_2:
+        condition: service_healthy
+      parser_3:
+        condition: service_healthy
+      results_q1_1:
+        condition: service_healthy
+      results_q1_2:
+        condition: service_healthy
+      results_q1_3:
+        condition: service_healthy
+      tokenizer_1:
+        condition: service_healthy
+      tokenizer_2:
+        condition: service_healthy
+      tokenizer_3:
+        condition: service_healthy
+      images_downloader_1:
+        condition: service_healthy
+      images_downloader_2:
+        condition: service_healthy
+      images_downloader_3:
+        condition: service_healthy
+      results_q2_1:
+        condition: service_healthy
+      results_q2_2:
+        condition: service_healthy
+      results_q2_3:
+        condition: service_healthy
+      split_words_1:
+        condition: service_healthy
+      split_words_2:
+        condition: service_healthy
+      split_words_3:
+        condition: service_healthy
+      words_shared_0:
+        condition: service_healthy
+      words_shared_1:
+        condition: service_healthy
+      sum_q4_1:
+        condition: service_healthy
+      sum_q4_2:
+        condition: service_healthy
+      sum_q4_3:
+        condition: service_healthy
+      top20_reducer_0:
+        condition: service_healthy
+      top20_reducer_1:
+        condition: service_healthy
+      top20_joiner_1:
+        condition: service_healthy
+      top20_joiner_2:
+        condition: service_healthy
+      top20_joiner_3:
+        condition: service_healthy
+      count_words_1:
+        condition: service_healthy
+      count_words_2:
+        condition: service_healthy
+      count_words_3:
+        condition: service_healthy
+      sum_q5_1:
+        condition: service_healthy
+      sum_q5_2:
+        condition: service_healthy
+      sum_q5_3:
+        condition: service_healthy
+      avg_joiner_1:
+        condition: service_healthy
+      avg_joiner_2:
+        condition: service_healthy
+      avg_joiner_3:
+        condition: service_healthy
+      filter_q5_1:
+        condition: service_healthy
+      filter_q5_2:
+        condition: service_healthy
+      filter_q5_3:
+        condition: service_healthy
+      results_q5_1:
+        condition: service_healthy
+      results_q5_2:
+        condition: service_healthy
+      results_q5_3:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+
+  gateway_3:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/gateway"]
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - STATE_DIR=/var/lib/tp-state
+      - GATEWAY_PORT=8003
+      - GATEWAY_ID=gateway_3
+      - ARTICLES_QUEUE=Articles
+      - RESULTS_EXCHANGE=results
+      - CONTROL_EXCHANGE=gateway_control
+      - PARSER_QUANTITY=3
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      parser_1:
+        condition: service_healthy
+      parser_2:
+        condition: service_healthy
+      parser_3:
+        condition: service_healthy
+      results_q1_1:
+        condition: service_healthy
+      results_q1_2:
+        condition: service_healthy
+      results_q1_3:
+        condition: service_healthy
+      tokenizer_1:
+        condition: service_healthy
+      tokenizer_2:
+        condition: service_healthy
+      tokenizer_3:
+        condition: service_healthy
+      images_downloader_1:
+        condition: service_healthy
+      images_downloader_2:
+        condition: service_healthy
+      images_downloader_3:
+        condition: service_healthy
+      results_q2_1:
+        condition: service_healthy
+      results_q2_2:
+        condition: service_healthy
+      results_q2_3:
+        condition: service_healthy
+      split_words_1:
+        condition: service_healthy
+      split_words_2:
+        condition: service_healthy
+      split_words_3:
+        condition: service_healthy
+      words_shared_0:
+        condition: service_healthy
+      words_shared_1:
+        condition: service_healthy
+      sum_q4_1:
+        condition: service_healthy
+      sum_q4_2:
+        condition: service_healthy
+      sum_q4_3:
+        condition: service_healthy
+      top20_reducer_0:
+        condition: service_healthy
+      top20_reducer_1:
+        condition: service_healthy
+      top20_joiner_1:
+        condition: service_healthy
+      top20_joiner_2:
+        condition: service_healthy
+      top20_joiner_3:
+        condition: service_healthy
+      count_words_1:
+        condition: service_healthy
+      count_words_2:
+        condition: service_healthy
+      count_words_3:
+        condition: service_healthy
+      sum_q5_1:
+        condition: service_healthy
+      sum_q5_2:
+        condition: service_healthy
+      sum_q5_3:
+        condition: service_healthy
+      avg_joiner_1:
+        condition: service_healthy
+      avg_joiner_2:
+        condition: service_healthy
+      avg_joiner_3:
+        condition: service_healthy
+      filter_q5_1:
+        condition: service_healthy
+      filter_q5_2:
+        condition: service_healthy
+      filter_q5_3:
+        condition: service_healthy
+      results_q5_1:
+        condition: service_healthy
+      results_q5_2:
+        condition: service_healthy
+      results_q5_3:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "test", "-f", "/tmp/ready"]
@@ -86,10 +360,14 @@ services:
       - "8000:8000"
     environment:
       - ROUTER_PORT=8000
-      - "GATEWAY_HOSTS=gateway_1:8001"
+      - "GATEWAY_HOSTS=gateway_1:8001,gateway_2:8002,gateway_3:8003"
       - STATE_DIR=/var/lib/tp-state
     depends_on:
       gateway_1:
+        condition: service_healthy
+      gateway_2:
+        condition: service_healthy
+      gateway_3:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "test", "-f", "/tmp/ready"]
@@ -112,9 +390,63 @@ services:
       - Q2_QUEUE=Bio
       - Q3_QUEUE=Abstract
       - CONTROL_EXCHANGE=parser_control
-      - PARSER_QUANTITY=1
-      - RESULTS_Q1_QUANTITY=1
+      - PARSER_QUANTITY=3
+      - RESULTS_Q1_QUANTITY=3
       - REPLICA_ID=1
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+
+  parser_2:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/parser"]
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - STATE_DIR=/var/lib/tp-state
+      - ARTICLES_QUEUE=Articles
+      - Q1_QUEUE=q1_results
+      - Q2_QUEUE=Bio
+      - Q3_QUEUE=Abstract
+      - CONTROL_EXCHANGE=parser_control
+      - PARSER_QUANTITY=3
+      - RESULTS_Q1_QUANTITY=3
+      - REPLICA_ID=2
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+
+  parser_3:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/parser"]
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - STATE_DIR=/var/lib/tp-state
+      - ARTICLES_QUEUE=Articles
+      - Q1_QUEUE=q1_results
+      - Q2_QUEUE=Bio
+      - Q3_QUEUE=Abstract
+      - CONTROL_EXCHANGE=parser_control
+      - PARSER_QUANTITY=3
+      - RESULTS_Q1_QUANTITY=3
+      - REPLICA_ID=3
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -137,9 +469,59 @@ services:
       - Q1_QUEUE=q1_results
       - RESULTS_EXCHANGE=results
       - CONTROL_EXCHANGE=q1_control
-      - PARSER_QUANTITY=1
-      - RESULTS_QUANTITY=1
+      - PARSER_QUANTITY=3
+      - RESULTS_QUANTITY=3
       - REPLICA_ID=1
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+
+  results_q1_2:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/results_q1"]
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - STATE_DIR=/var/lib/tp-state
+      - Q1_QUEUE=q1_results
+      - RESULTS_EXCHANGE=results
+      - CONTROL_EXCHANGE=q1_control
+      - PARSER_QUANTITY=3
+      - RESULTS_QUANTITY=3
+      - REPLICA_ID=2
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+
+  results_q1_3:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/results_q1"]
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - STATE_DIR=/var/lib/tp-state
+      - Q1_QUEUE=q1_results
+      - RESULTS_EXCHANGE=results
+      - CONTROL_EXCHANGE=q1_control
+      - PARSER_QUANTITY=3
+      - RESULTS_QUANTITY=3
+      - REPLICA_ID=3
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -163,10 +545,64 @@ services:
       - WORDS_Q3_QUEUE=words.split_words
       - WORDS_Q4_QUEUE=words.sum_q4
       - WORDS_Q5_QUEUE=words.count_words
-      - SPLIT_WORDS_QUANTITY=1
-      - SUM_Q4_QUANTITY=1
-      - COUNT_WORDS_QUANTITY=1
+      - SPLIT_WORDS_QUANTITY=3
+      - SUM_Q4_QUANTITY=3
+      - COUNT_WORDS_QUANTITY=3
       - REPLICA_ID=1
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+
+  tokenizer_2:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/tokenizer"]
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - STATE_DIR=/var/lib/tp-state
+      - ABSTRACT_QUEUE=Abstract
+      - WORDS_Q3_QUEUE=words.split_words
+      - WORDS_Q4_QUEUE=words.sum_q4
+      - WORDS_Q5_QUEUE=words.count_words
+      - SPLIT_WORDS_QUANTITY=3
+      - SUM_Q4_QUANTITY=3
+      - COUNT_WORDS_QUANTITY=3
+      - REPLICA_ID=2
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+
+  tokenizer_3:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/tokenizer"]
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - STATE_DIR=/var/lib/tp-state
+      - ABSTRACT_QUEUE=Abstract
+      - WORDS_Q3_QUEUE=words.split_words
+      - WORDS_Q4_QUEUE=words.sum_q4
+      - WORDS_Q5_QUEUE=words.count_words
+      - SPLIT_WORDS_QUANTITY=3
+      - SUM_Q4_QUANTITY=3
+      - COUNT_WORDS_QUANTITY=3
+      - REPLICA_ID=3
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -188,12 +624,66 @@ services:
       - STATE_DIR=/var/lib/tp-state
       - IMAGES_QUEUE=Bio
       - Q2_RESULTS_QUEUE=q2_results
-      - RESULTS_Q2_QUANTITY=1
+      - RESULTS_Q2_QUANTITY=3
       - REPLICA_ID=1
       - IMAGES_DOWNLOADER_PREFIX=images_downloader
       - LOG_LEVEL=info
       - USER_AGENT=WikimediaArticleAnalysisBot/1.0 (contact@fiuba.uba.ar)
-      - MOCK_IMAGE_DOWNLOAD=false
+      - MOCK_IMAGE_DOWNLOAD=true
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+
+  images_downloader_2:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/images_downloader"]
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - STATE_DIR=/var/lib/tp-state
+      - IMAGES_QUEUE=Bio
+      - Q2_RESULTS_QUEUE=q2_results
+      - RESULTS_Q2_QUANTITY=3
+      - REPLICA_ID=2
+      - IMAGES_DOWNLOADER_PREFIX=images_downloader
+      - LOG_LEVEL=info
+      - USER_AGENT=WikimediaArticleAnalysisBot/1.0 (contact@fiuba.uba.ar)
+      - MOCK_IMAGE_DOWNLOAD=true
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+
+  images_downloader_3:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/images_downloader"]
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - STATE_DIR=/var/lib/tp-state
+      - IMAGES_QUEUE=Bio
+      - Q2_RESULTS_QUEUE=q2_results
+      - RESULTS_Q2_QUANTITY=3
+      - REPLICA_ID=3
+      - IMAGES_DOWNLOADER_PREFIX=images_downloader
+      - LOG_LEVEL=info
+      - USER_AGENT=WikimediaArticleAnalysisBot/1.0 (contact@fiuba.uba.ar)
+      - MOCK_IMAGE_DOWNLOAD=true
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -216,9 +706,59 @@ services:
       - Q2_RESULTS_QUEUE=q2_results
       - RESULTS_EXCHANGE=results
       - CONTROL_EXCHANGE=q2_control
-      - PARSER_QUANTITY=1
-      - RESULTS_QUANTITY=1
+      - PARSER_QUANTITY=3
+      - RESULTS_QUANTITY=3
       - REPLICA_ID=1
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+
+  results_q2_2:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/results_q2"]
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - STATE_DIR=/var/lib/tp-state
+      - Q2_RESULTS_QUEUE=q2_results
+      - RESULTS_EXCHANGE=results
+      - CONTROL_EXCHANGE=q2_control
+      - PARSER_QUANTITY=3
+      - RESULTS_QUANTITY=3
+      - REPLICA_ID=2
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+
+  results_q2_3:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/results_q2"]
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - STATE_DIR=/var/lib/tp-state
+      - Q2_RESULTS_QUEUE=q2_results
+      - RESULTS_EXCHANGE=results
+      - CONTROL_EXCHANGE=q2_control
+      - PARSER_QUANTITY=3
+      - RESULTS_QUANTITY=3
+      - REPLICA_ID=3
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -241,8 +781,56 @@ services:
       - WORDS_EXCHANGE=Words
       - SPLIT_WORDS_EXCHANGE=split_words
       - PARTITIONS_R=2
-      - PARSER_QUANTITY=1
+      - PARSER_QUANTITY=3
       - REPLICA_ID=1
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+
+  split_words_2:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/split_words"]
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - STATE_DIR=/var/lib/tp-state
+      - WORDS_EXCHANGE=Words
+      - SPLIT_WORDS_EXCHANGE=split_words
+      - PARTITIONS_R=2
+      - PARSER_QUANTITY=3
+      - REPLICA_ID=2
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+
+  split_words_3:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/split_words"]
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - STATE_DIR=/var/lib/tp-state
+      - WORDS_EXCHANGE=Words
+      - SPLIT_WORDS_EXCHANGE=split_words
+      - PARTITIONS_R=2
+      - PARSER_QUANTITY=3
+      - REPLICA_ID=3
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -266,7 +854,7 @@ services:
       - PARTITIONS_R=2
       - QUEUE_NAME=q3_0
       - SPLIT_WORDS_EXCHANGE=split_words
-      - SPLIT_WORDS_AMOUNT=1
+      - SPLIT_WORDS_AMOUNT=3
       - RESULTS_EXCHANGE=results
     depends_on:
       rabbitmq:
@@ -291,7 +879,7 @@ services:
       - PARTITIONS_R=2
       - QUEUE_NAME=q3_1
       - SPLIT_WORDS_EXCHANGE=split_words
-      - SPLIT_WORDS_AMOUNT=1
+      - SPLIT_WORDS_AMOUNT=3
       - RESULTS_EXCHANGE=results
     depends_on:
       rabbitmq:
@@ -315,10 +903,64 @@ services:
       - WORDS_EXCHANGE=Words
       - WORDS_QUEUE=words.sum_q4
       - SUM_PREFIX=sum_q4
-      - PARSER_QUANTITY=1
+      - PARSER_QUANTITY=3
       - TOP20_PREFIX=top20
       - TOP20_AMOUNT=2
       - REPLICA_ID=1
+      - LOG_LEVEL=info
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+
+  sum_q4_2:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/sum_q4"]
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - STATE_DIR=/var/lib/tp-state
+      - WORDS_EXCHANGE=Words
+      - WORDS_QUEUE=words.sum_q4
+      - SUM_PREFIX=sum_q4
+      - PARSER_QUANTITY=3
+      - TOP20_PREFIX=top20
+      - TOP20_AMOUNT=2
+      - REPLICA_ID=2
+      - LOG_LEVEL=info
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+
+  sum_q4_3:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/sum_q4"]
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - STATE_DIR=/var/lib/tp-state
+      - WORDS_EXCHANGE=Words
+      - WORDS_QUEUE=words.sum_q4
+      - SUM_PREFIX=sum_q4
+      - PARSER_QUANTITY=3
+      - TOP20_PREFIX=top20
+      - TOP20_AMOUNT=2
+      - REPLICA_ID=3
       - LOG_LEVEL=info
     depends_on:
       rabbitmq:
@@ -341,9 +983,9 @@ services:
       - STATE_DIR=/var/lib/tp-state
       - REPLICA_ID=1
       - TOP20_PREFIX=top20
-      - SUM_AMOUNT=1
+      - SUM_AMOUNT=3
       - JOIN_PREFIX=top20_join
-      - JOIN_AMOUNT=1
+      - JOIN_AMOUNT=3
       - LOG_LEVEL=info
     depends_on:
       rabbitmq:
@@ -366,9 +1008,9 @@ services:
       - STATE_DIR=/var/lib/tp-state
       - REPLICA_ID=2
       - TOP20_PREFIX=top20
-      - SUM_AMOUNT=1
+      - SUM_AMOUNT=3
       - JOIN_PREFIX=top20_join
-      - JOIN_AMOUNT=1
+      - JOIN_AMOUNT=3
       - LOG_LEVEL=info
     depends_on:
       rabbitmq:
@@ -405,6 +1047,54 @@ services:
     networks:
       - distri_net
 
+  top20_joiner_2:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/top20_joiner"]
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - STATE_DIR=/var/lib/tp-state
+      - REPLICA_ID=2
+      - JOIN_PREFIX=top20_join
+      - RESULTS_EXCHANGE=results
+      - TOP20REDUCERS_AMOUNT=2
+      - LOG_LEVEL=info
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+
+  top20_joiner_3:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/top20_joiner"]
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - STATE_DIR=/var/lib/tp-state
+      - REPLICA_ID=3
+      - JOIN_PREFIX=top20_join
+      - RESULTS_EXCHANGE=results
+      - TOP20REDUCERS_AMOUNT=2
+      - LOG_LEVEL=info
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+
   count_words_1:
     image: tp-wikimedia
     pull_policy: never
@@ -418,10 +1108,68 @@ services:
       - QUEUE_2020=2020
       - QUEUE_2021=2021
       - COUNT_WORDS_PREFIX=count_words
-      - PARSER_QUANTITY=1
-      - SUM_Q5_QUANTITY=1
-      - FILTER_Q5_QUANTITY=1
+      - PARSER_QUANTITY=3
+      - SUM_Q5_QUANTITY=3
+      - FILTER_Q5_QUANTITY=3
       - REPLICA_ID=1
+      - LOG_LEVEL=info
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+
+  count_words_2:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/count_words"]
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - STATE_DIR=/var/lib/tp-state
+      - WORDS_EXCHANGE=Words
+      - WORDS_QUEUE=words.count_words
+      - QUEUE_2020=2020
+      - QUEUE_2021=2021
+      - COUNT_WORDS_PREFIX=count_words
+      - PARSER_QUANTITY=3
+      - SUM_Q5_QUANTITY=3
+      - FILTER_Q5_QUANTITY=3
+      - REPLICA_ID=2
+      - LOG_LEVEL=info
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+
+  count_words_3:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/count_words"]
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - STATE_DIR=/var/lib/tp-state
+      - WORDS_EXCHANGE=Words
+      - WORDS_QUEUE=words.count_words
+      - QUEUE_2020=2020
+      - QUEUE_2021=2021
+      - COUNT_WORDS_PREFIX=count_words
+      - PARSER_QUANTITY=3
+      - SUM_Q5_QUANTITY=3
+      - FILTER_Q5_QUANTITY=3
+      - REPLICA_ID=3
       - LOG_LEVEL=info
     depends_on:
       rabbitmq:
@@ -445,10 +1193,62 @@ services:
       - QUEUE_2020=2020
       - JOIN_PREFIX=agg
       - SUM_PREFIX=sum_q5
-      - JOIN_QUANTITY=1
-      - COUNT_WORDS_QUANTITY=1
+      - JOIN_QUANTITY=3
+      - COUNT_WORDS_QUANTITY=3
       - LOG_LEVEL=info
       - REPLICA_ID=1
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+
+  sum_q5_2:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/sum_q5"]
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - STATE_DIR=/var/lib/tp-state
+      - QUEUE_2020=2020
+      - JOIN_PREFIX=agg
+      - SUM_PREFIX=sum_q5
+      - JOIN_QUANTITY=3
+      - COUNT_WORDS_QUANTITY=3
+      - LOG_LEVEL=info
+      - REPLICA_ID=2
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+
+  sum_q5_3:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/sum_q5"]
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - STATE_DIR=/var/lib/tp-state
+      - QUEUE_2020=2020
+      - JOIN_PREFIX=agg
+      - SUM_PREFIX=sum_q5
+      - JOIN_QUANTITY=3
+      - COUNT_WORDS_QUANTITY=3
+      - LOG_LEVEL=info
+      - REPLICA_ID=3
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -470,9 +1270,57 @@ services:
       - STATE_DIR=/var/lib/tp-state
       - JOIN_PREFIX=agg
       - PROMEDIO_EXCHANGE=promedio
-      - SUM_QUANTITY=1
+      - SUM_QUANTITY=3
       - LOG_LEVEL=info
       - REPLICA_ID=1
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+
+  avg_joiner_2:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/avg_joiner"]
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - STATE_DIR=/var/lib/tp-state
+      - JOIN_PREFIX=agg
+      - PROMEDIO_EXCHANGE=promedio
+      - SUM_QUANTITY=3
+      - LOG_LEVEL=info
+      - REPLICA_ID=2
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+
+  avg_joiner_3:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/avg_joiner"]
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - STATE_DIR=/var/lib/tp-state
+      - JOIN_PREFIX=agg
+      - PROMEDIO_EXCHANGE=promedio
+      - SUM_QUANTITY=3
+      - LOG_LEVEL=info
+      - REPLICA_ID=3
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -496,9 +1344,63 @@ services:
       - PROMEDIO_EXCHANGE=promedio
       - Q5_QUEUE=q5_results
       - FILTER_PREFIX=filter_q5
-      - COUNT_WORDS_AMOUNT=1
-      - RESULTS_Q5_QUANTITY=1
+      - COUNT_WORDS_AMOUNT=3
+      - RESULTS_Q5_QUANTITY=3
       - REPLICA_ID=1
+      - LOG_LEVEL=info
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+
+  filter_q5_2:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/filter_q5"]
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - STATE_DIR=/var/lib/tp-state
+      - QUEUE_2021=2021
+      - PROMEDIO_EXCHANGE=promedio
+      - Q5_QUEUE=q5_results
+      - FILTER_PREFIX=filter_q5
+      - COUNT_WORDS_AMOUNT=3
+      - RESULTS_Q5_QUANTITY=3
+      - REPLICA_ID=2
+      - LOG_LEVEL=info
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+
+  filter_q5_3:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/filter_q5"]
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - STATE_DIR=/var/lib/tp-state
+      - QUEUE_2021=2021
+      - PROMEDIO_EXCHANGE=promedio
+      - Q5_QUEUE=q5_results
+      - FILTER_PREFIX=filter_q5
+      - COUNT_WORDS_AMOUNT=3
+      - RESULTS_Q5_QUANTITY=3
+      - REPLICA_ID=3
       - LOG_LEVEL=info
     depends_on:
       rabbitmq:
@@ -522,9 +1424,59 @@ services:
       - Q5_QUEUE=q5_results
       - RESULTS_EXCHANGE=results
       - CONTROL_EXCHANGE=q5_control
-      - FILTER_QUANTITY=1
-      - RESULTS_QUANTITY=1
+      - FILTER_QUANTITY=3
+      - RESULTS_QUANTITY=3
       - REPLICA_ID=1
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+
+  results_q5_2:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/results_q5"]
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - STATE_DIR=/var/lib/tp-state
+      - Q5_QUEUE=q5_results
+      - RESULTS_EXCHANGE=results
+      - CONTROL_EXCHANGE=q5_control
+      - FILTER_QUANTITY=3
+      - RESULTS_QUANTITY=3
+      - REPLICA_ID=2
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+
+  results_q5_3:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/results_q5"]
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - STATE_DIR=/var/lib/tp-state
+      - Q5_QUEUE=q5_results
+      - RESULTS_EXCHANGE=results
+      - CONTROL_EXCHANGE=q5_control
+      - FILTER_QUANTITY=3
+      - RESULTS_QUANTITY=3
+      - REPLICA_ID=3
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -543,7 +1495,7 @@ services:
     environment:
       - ROUTER_HOST=router
       - ROUTER_PORT=8000
-      - DATA_DIR=/data/full
+      - DATA_DIR=/data/demo1
       - OUTPUT_DIR=/output
       - BATCH_SIZE=500
     networks:
@@ -551,6 +1503,70 @@ services:
     volumes:
       - "./datasets:/data:ro"
       - "./output/client_1:/output:rw"
+    depends_on:
+      router:
+        condition: service_healthy
+
+  client_2:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/client"]
+    environment:
+      - ROUTER_HOST=router
+      - ROUTER_PORT=8000
+      - DATA_DIR=/data/demo1
+      - OUTPUT_DIR=/output
+      - BATCH_SIZE=500
+    networks:
+      - distri_net
+    volumes:
+      - "./datasets:/data:ro"
+      - "./output/client_2:/output:rw"
+    depends_on:
+      router:
+        condition: service_healthy
+
+  client_3:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/client"]
+    environment:
+      - ROUTER_HOST=router
+      - ROUTER_PORT=8000
+      - DATA_DIR=/data/demo1
+      - OUTPUT_DIR=/output
+      - BATCH_SIZE=500
+    networks:
+      - distri_net
+    volumes:
+      - "./datasets:/data:ro"
+      - "./output/client_3:/output:rw"
+    depends_on:
+      router:
+        condition: service_healthy
+
+  chaos_monkey:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/chaos_monkey"]
+    environment:
+      - DOCKER_SOCKET=/var/run/docker.sock
+      - CHAOS_INTERVAL=1s
+      - CHAOS_INITIAL_DELAY=1s
+      - CHAOS_COOLDOWN=4s
+      - CHAOS_SIGNAL=SIGTERM
+      - CHAOS_CONTROL_PORT=9090
+      - CHAOS_EXCLUDE=rabbitmq,client,chaos_monkey,watcher,watchdog
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+    container_name: chaos_monkey
+    volumes:
+      - "/var/run/docker.sock:/var/run/docker.sock"
     depends_on:
       router:
         condition: service_healthy
