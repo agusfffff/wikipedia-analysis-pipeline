@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"tp-wikimedia/common/messageprotocol/external"
+	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/model"
 	"tp-wikimedia/common/ready"
@@ -134,13 +135,58 @@ func NewServerWithFactory(cfg Config, articlesProducer middleware.Middleware, re
 	}
 	resultHandler := NewResultHandler(sessionManager)
 
-	return &Server{
+	srv := &Server{
 		config:                 cfg,
 		sessionManager:         sessionManager,
 		articlesProducer:       articlesProducer,
 		resultsConsumerFactory: resultsConsumerFactory,
 		ingestionHandler:       ingestionHandler,
 		resultHandler:          resultHandler,
+	}
+	resultHandler.SetAbortHandler(func(cid string) {
+		if srv.isShuttingDownNow() {
+			srv.sessionManager.Remove(cid)
+			return
+		}
+		srv.AbortClient(cid)
+	})
+	return srv
+}
+
+func (s *Server) isShuttingDownNow() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.isShuttingDown
+}
+
+// AbortClient cleans up all gateway resources for a disconnected client and
+// broadcasts MsgClientAbort to every parser replica so the pipeline drops its state.
+func (s *Server) AbortClient(clientID string) {
+	if !s.sessionManager.MarkAborted(clientID) {
+		return
+	}
+	log.Printf("[Gateway %s] Client %s disconnected; aborting and cleaning up pipeline", s.config.GatewayID, clientID)
+
+	if s.config.RabbitHost != "" && s.config.ResultsExchange != "" {
+		connSettings := middleware.ConnSettings{Hostname: s.config.RabbitHost, Port: s.config.RabbitPort}
+		_ = middleware.DeleteQueueIfExists(s.config.ResultsExchange+"."+clientID, connSettings)
+	}
+
+	if s.articlesProducer != nil {
+		abortMsg, err := inner.SerializeClientAbort(clientID)
+		if err != nil {
+			log.Printf("[Gateway %s] Failed to serialize ClientAbort for %s: %v", s.config.GatewayID, clientID, err)
+			return
+		}
+		nParsers := s.config.ParserQuantity
+		if nParsers <= 0 {
+			nParsers = 1
+		}
+		for r := 1; r <= nParsers; r++ {
+			if err := s.articlesProducer.SendWithKey(*abortMsg, strconv.Itoa(r)); err != nil {
+				log.Printf("[Gateway %s] Failed to publish ClientAbort for %s to parser %d: %v", s.config.GatewayID, clientID, r, err)
+			}
+		}
 	}
 }
 
@@ -259,6 +305,13 @@ func (s *Server) handleClient(conn net.Conn) {
 	}
 
 	session := s.sessionManager.Register(clientID, conn, br)
+	cleanupOnDisconnect := func() {
+		if session.IsDraining() || s.isShuttingDownNow() {
+			s.sessionManager.Remove(clientID)
+		} else {
+			s.AbortClient(clientID)
+		}
+	}
 
 	if s.resultsConsumerFactory != nil {
 		resultsConsumer, err := s.resultsConsumerFactory(clientID)
@@ -281,7 +334,7 @@ func (s *Server) handleClient(conn net.Conn) {
 		// Acknowledge handshake only after the client's results queue is declared and bound
 		if err := external.WriteAck(conn); err != nil {
 			log.Printf("[Gateway %s] Failed to send handshake ACK to %s: %v", s.config.GatewayID, clientID, err)
-			s.sessionManager.Remove(clientID)
+			cleanupOnDisconnect()
 			return
 		}
 	}
@@ -292,7 +345,7 @@ func (s *Server) handleClient(conn net.Conn) {
 	if firstBatchIsPending {
 		if err := s.ingestionHandler.ProcessBatchWithSeq(session, pendingRawBatch, pendingBatchSeq, pendingBatchDiskBytes); err != nil {
 			log.Printf("[Gateway %s] Error processing initial batch for %s: %v", s.config.GatewayID, clientID, err)
-			s.sessionManager.Remove(clientID)
+			cleanupOnDisconnect()
 			return
 		}
 	}
@@ -302,7 +355,7 @@ func (s *Server) handleClient(conn net.Conn) {
 		if !errors.Is(err, io.EOF) {
 			log.Printf("[Gateway %s] Ingestion error for client %s: %v", s.config.GatewayID, clientID, err)
 		}
-		s.sessionManager.Remove(clientID)
+		cleanupOnDisconnect()
 		return
 	}
 
@@ -322,7 +375,7 @@ func (s *Server) handleClient(conn net.Conn) {
 		for {
 			_, readErr := br.Read(buf)
 			if readErr != nil {
-				s.sessionManager.Remove(clientID)
+				cleanupOnDisconnect()
 				close(disconnectCh)
 				return
 			}

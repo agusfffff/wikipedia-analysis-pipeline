@@ -7,6 +7,7 @@ import (
 
 	"tp-wikimedia/common/messageprotocol/external"
 	"tp-wikimedia/common/messageprotocol/inner"
+	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/middleware/middlewaretest"
 	"tp-wikimedia/common/model"
 )
@@ -232,5 +233,72 @@ func TestResultHandlerDeduplicatesSequencedResultBatchesAcrossFailover(t *testin
 	// Redelivery on Gateway 2 must also be skipped without writing to s2Conn!
 	if err := rh2.ProcessResultMessage(*msg); err != nil {
 		t.Fatalf("failover duplicate ProcessResultMessage failed: %v", err)
+	}
+}
+
+func TestAbortClientBroadcastsToAllParsersAndDropsState(t *testing.T) {
+	articlesProd := middlewaretest.New()
+	resultsCons := middlewaretest.New()
+	controlBus := middlewaretest.New()
+
+	srv := NewServerWithFactory(Config{
+		GatewayID:      "gw1",
+		ParserQuantity: 3,
+	}, articlesProd, func(_ string) (middleware.Middleware, error) {
+		return resultsCons, nil
+	})
+	dir := t.TempDir()
+	if err := srv.sessionManager.EnablePersistence(dir, controlBus); err != nil {
+		t.Fatalf("EnablePersistence failed: %v", err)
+	}
+
+	cConn, sConn := net.Pipe()
+	defer cConn.Close()
+	defer sConn.Close()
+
+	sess := srv.sessionManager.Register("gw1:c_abort", sConn)
+	sess.SetResultsConsumer(resultsCons)
+	srv.sessionManager.SyncSession(sess)
+
+	// AbortClient must delete results queue, drop disk state, broadcast sync, and send MsgClientAbort to 1..3
+	srv.AbortClient("gw1:c_abort")
+
+	if !resultsCons.IsDeleted() {
+		t.Fatal("expected results consumer queue to be deleted on abort")
+	}
+	if _, ok := srv.sessionManager.Get("gw1:c_abort"); ok {
+		t.Fatal("expected aborted session to be removed")
+	}
+	if !srv.sessionManager.IsAborted("gw1:c_abort") {
+		t.Fatal("expected IsAborted to be true")
+	}
+
+	sent := articlesProd.GetSent()
+	if len(sent) != 3 {
+		t.Fatalf("expected 3 MsgClientAbort messages (one per parser), got %d", len(sent))
+	}
+	for i, s := range sent {
+		if s.Key != string(rune('1'+i)) {
+			t.Fatalf("expected routing key %d, got %q", i+1, s.Key)
+		}
+		cid, err := inner.DeserializeClientAbort(&s.Msg)
+		if err != nil || cid != "gw1:c_abort" {
+			t.Fatalf("unexpected ClientAbort payload: cid=%q err=%v", cid, err)
+		}
+	}
+
+	// Second call is a no-op (idempotent)
+	srv.AbortClient("gw1:c_abort")
+	if len(articlesProd.GetSent()) != 3 {
+		t.Fatalf("expected idempotent AbortClient, got %d messages", len(articlesProd.GetSent()))
+	}
+
+	// Stray result message for aborted client should be discarded (nil error, acked)
+	resMsg, err := inner.SerializeQueryResult("gw1:c_abort", model.Query1, false, "late-payload")
+	if err != nil {
+		t.Fatalf("SerializeQueryResult failed: %v", err)
+	}
+	if err := srv.resultHandler.ProcessResultMessage(*resMsg); err != nil {
+		t.Fatalf("expected nil (discard) for aborted client result, got %v", err)
 	}
 }
