@@ -2,6 +2,7 @@ package stagesync
 
 import (
 	"log/slog"
+	"path/filepath"
 	"sync"
 
 	"tp-wikimedia/common/state"
@@ -82,13 +83,14 @@ func decodePersistedClient(r *state.Reader) persistedClient {
 }
 
 type Tracker struct {
-	mu         sync.Mutex
-	replicaID  int
-	upstreams  int
-	flushEvery uint32
-	store      *state.ClientStore[persistedClient]
-	clients    map[string]*clientState
-	finished   map[string]struct{}
+	mu             sync.Mutex
+	replicaID      int
+	upstreams      int
+	flushEvery     uint32
+	store          *state.ClientStore[persistedClient]
+	recentFinished *state.ExpiringSet
+	clients        map[string]*clientState
+	finished       map[string]struct{}
 }
 
 func New(replicaID, upstreams int) *Tracker {
@@ -124,13 +126,20 @@ func (t *Tracker) EnablePersistence(dir string, flushEvery uint32) error {
 	t.flushEvery = flushEvery
 	t.store = state.NewClientStore[persistedClient](dir, encodePersistedClient, decodePersistedClient)
 
+	recentFinished, err := state.NewExpiringSet(filepath.Join(dir, "finished_clients.bin"), state.DefaultEntryTTL)
+	if err != nil {
+		return err
+	}
+	t.recentFinished = recentFinished
+
 	all, err := t.store.LoadAll()
 	if err != nil {
 		return err
 	}
 	for clientID, snap := range all {
 		if snap.Finished {
-			t.finished[clientID] = struct{}{}
+			t.recentFinished.Add(clientID)
+			_ = t.store.Drop(clientID)
 			delete(t.clients, clientID)
 			continue
 		}
@@ -246,9 +255,33 @@ func (t *Tracker) HandleReport(clientID string, r Report) Result {
 func (t *Tracker) Finish(clientID string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.finished[clientID] = struct{}{}
 	delete(t.clients, clientID)
-	t.persistFinishedLocked(clientID)
+	if t.store != nil {
+		if err := t.store.Drop(clientID); err != nil {
+			slog.Error("failed to drop stagesync client state on finish", "client", clientID, "err", err)
+		}
+	}
+	if t.recentFinished != nil {
+		t.recentFinished.Add(clientID)
+	} else {
+		t.finished[clientID] = struct{}{}
+	}
+}
+
+// Drop deletes all in-memory and on-disk state for clientID (used on client abort/cancellation).
+func (t *Tracker) Drop(clientID string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.clients, clientID)
+	delete(t.finished, clientID)
+	if t.recentFinished != nil {
+		t.recentFinished.Remove(clientID)
+	}
+	if t.store != nil {
+		if err := t.store.Drop(clientID); err != nil {
+			slog.Error("failed to drop stagesync client state", "client", clientID, "err", err)
+		}
+	}
 }
 
 // Flush persists all active clients with pending uncommitted batch counts to disk.
@@ -284,8 +317,10 @@ func (t *Tracker) IsFinished(clientID string) bool {
 }
 
 func (t *Tracker) isFinished(clientID string) bool {
-	_, ok := t.finished[clientID]
-	return ok
+	if _, ok := t.finished[clientID]; ok {
+		return true
+	}
+	return t.recentFinished != nil && t.recentFinished.Has(clientID)
 }
 
 func (t *Tracker) getClient(clientID string) *clientState {
@@ -338,13 +373,4 @@ func (t *Tracker) saveClientLocked(clientID string, c *clientState) error {
 	}
 	c.dirtyCount = 0
 	return nil
-}
-
-func (t *Tracker) persistFinishedLocked(clientID string) {
-	if t.store == nil {
-		return
-	}
-	if err := t.store.Save(clientID, persistedClient{Finished: true}); err != nil {
-		slog.Error("failed to persist stagesync finished marker", "client", clientID, "err", err)
-	}
 }

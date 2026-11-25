@@ -24,6 +24,7 @@ const (
 	MsgParsedEOF           byte = 0x11
 	MsgCountWordsSum       byte = 0x12
 	MsgDownloadPause       byte = 0x13
+	MsgClientAbort         byte = 0x14
 )
 
 // MessageType returns the type identifier of a message, so a consumer that receives
@@ -936,4 +937,28 @@ func DeserializeDownloadPause(message *middleware.Message) (int, int64, error) {
 		return 0, 0, err
 	}
 	return replicaID, until, nil
+}
+
+// Client Abort (Gateway -> pipeline stages)
+
+// SerializeClientAbort serializes a cancellation signal for clientID so every
+// downstream stage drops its in-memory state, disk files, and dynamic queues.
+func SerializeClientAbort(clientID string) (*middleware.Message, error) {
+	w := newBinaryWriter()
+	w.WriteByte(MsgClientAbort)
+	w.WriteString(clientID)
+	return w.ToMessage(), nil
+}
+
+// DeserializeClientAbort extracts the aborted clientID from a MsgClientAbort message.
+func DeserializeClientAbort(message *middleware.Message) (string, error) {
+	r := newBinaryReader([]byte(message.Body))
+	if err := r.ExpectByte(MsgClientAbort); err != nil {
+		return "", err
+	}
+	clientID := r.ReadString()
+	if err := r.Err(); err != nil {
+		return "", err
+	}
+	return clientID, nil
 }
