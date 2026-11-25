@@ -109,7 +109,7 @@ func (sum *Sum) Run() error {
 }
 
 func (sum *Sum) handleMessage(msg middleware.Message, ack func(), nack func()) {
-	clientId, origin, items, isEOF, expected, err := inner.DeserializeWordsBatch(&msg)
+	clientId, origin, seqNum, items, isEOF, expected, err := inner.DeserializeWordsBatchWithSeq(&msg)
 	if err != nil {
 		slog.Error("While deserializing words batch", "client", clientId, "err", err)
 		ack()
@@ -122,7 +122,7 @@ func (sum *Sum) handleMessage(msg middleware.Message, ack func(), nack func()) {
 		// each tokenizer replica sends its own EOF, so origin deduplicates redeliveries
 		err = sum.act(clientId, sum.tracker.RecordUpstreamEOF(clientId, strconv.Itoa(origin), expected))
 	} else {
-		err = sum.handleDataMessage(clientId, items)
+		err = sum.handleDataMessage(clientId, seqNum, items)
 	}
 	if err != nil {
 		slog.Error("While handling words batch", "client", clientId, "err", err)
@@ -204,15 +204,15 @@ func (sum *Sum) sendEOFs(clientId string, p *partial) error {
 	return nil
 }
 
-func (sum *Sum) handleDataMessage(clientId string, items []inner.TokenizedArticle) error {
-	if err := sum.sendCounts(clientId, items); err != nil {
+func (sum *Sum) handleDataMessage(clientId string, seqNum uint32, items []inner.TokenizedArticle) error {
+	if err := sum.sendCounts(clientId, seqNum, items); err != nil {
 		return err
 	}
 	return sum.act(clientId, sum.tracker.RecordData(clientId))
 }
 
 // counts the words of the batch and sends them to their top20 partitions
-func (sum *Sum) sendCounts(clientId string, items []inner.TokenizedArticle) error {
+func (sum *Sum) sendCounts(clientId string, seqNum uint32, items []inner.TokenizedArticle) error {
 	sum.mu.Lock()
 	defer sum.mu.Unlock()
 
@@ -239,7 +239,7 @@ func (sum *Sum) sendCounts(clientId string, items []inner.TokenizedArticle) erro
 		for word, count := range wordCounts {
 			items = append(items, inner.WordCountPair{Word: word, Count: count})
 		}
-		msg, err := inner.SerializeSumQ4Batch(clientId, sum.id, items, false, 0)
+		msg, err := inner.SerializeSumQ4BatchWithSeq(clientId, sum.id, seqNum, items, false, 0)
 		if err != nil {
 			return err
 		}

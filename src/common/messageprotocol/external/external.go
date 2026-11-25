@@ -35,6 +35,9 @@ const (
 	MsgRouterStatusProbe
 	MsgRouterStatusResponse
 	MsgRouterProbeDecision
+
+	// Gateway -> Client (Sequenced Result Batch for SIGKILL deduplication)
+	MsgResultBatch
 )
 
 func writeMsgType(writer io.Writer, msgType MsgType) error {
@@ -324,6 +327,31 @@ func ReadArticleBatchWithSeq(reader io.Reader) ([]model.RawArticle, uint64, uint
 		return nil, 0, 0, err
 	}
 	return articles, consumedDiskBytes, batchSeq, nil
+}
+
+// WriteResultBatch wraps a sequenced query result batch with its protocol identity:
+// [MsgResultBatch][queryID][producerID][seqNum][payload].
+func WriteResultBatch(writer io.Writer, queryID, producerID, seqNum uint32, payload []byte) error {
+	pw := newPacketWriter()
+	pw.writeMsgType(MsgResultBatch)
+	pw.writeUint32(queryID)
+	pw.writeUint32(producerID)
+	pw.writeUint32(seqNum)
+	pw.writeString(string(payload))
+	return pw.flushTo(writer)
+}
+
+// ReadResultBatch reads a sequenced query result batch from the stream.
+func ReadResultBatch(reader io.Reader) (queryID, producerID, seqNum uint32, payload []byte, err error) {
+	pr := newPacketReader(reader)
+	queryID = pr.readUint32()
+	producerID = pr.readUint32()
+	seqNum = pr.readUint32()
+	raw := pr.readString()
+	if err := pr.err(); err != nil {
+		return 0, 0, 0, nil, err
+	}
+	return queryID, producerID, seqNum, []byte(raw), nil
 }
 
 // WriteResultQ1 writes a Query 1 result: [MsgResultQ1][URL][DateModified].

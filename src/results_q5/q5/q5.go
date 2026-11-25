@@ -187,8 +187,10 @@ func (r *ResultsQ5) flush(clientID string) error {
 
 	var batch bytes.Buffer
 	pending := 0
+	var seq uint32
 	send := func() error {
-		msg, err := inner.SerializeQueryResult(clientID, model.Query5, false, batch.String())
+		seq++
+		msg, err := inner.SerializeQueryResultWithSeq(clientID, model.Query5, r.id, seq, false, batch.String())
 		if err != nil {
 			return fmt.Errorf("serializing Q5 result message: %w", err)
 		}

@@ -50,7 +50,7 @@ func (t *Tokenizer) handleMessage(msg middleware.Message, ack func(), nack func(
 }
 
 func (t *Tokenizer) forwardBatch(msg *middleware.Message) error {
-	clientID, articles, isEOF, err := inner.DeserializeParsedArticlesBatch(msg)
+	clientID, origin, seqNum, articles, isEOF, err := inner.DeserializeParsedArticlesBatchWithSeq(msg)
 	if err != nil {
 		slog.Error("undecodable parsed articles batch, dropping", "err", err)
 		return nil
@@ -58,6 +58,9 @@ func (t *Tokenizer) forwardBatch(msg *middleware.Message) error {
 	if isEOF {
 		slog.Warn("legacy batch EOF ignored, waiting for ParsedEOF", "client", clientID)
 		return nil
+	}
+	if origin == 0 {
+		origin = t.id
 	}
 
 	items := make([]inner.TokenizedArticle, 0, len(articles))
@@ -71,7 +74,7 @@ func (t *Tokenizer) forwardBatch(msg *middleware.Message) error {
 	}
 
 	slog.Debug("parsed articles batch received", "client", clientID, "articles", len(articles))
-	message, err := inner.SerializeWordsBatch(clientID, t.id, items, false, 0)
+	message, err := inner.SerializeWordsBatchWithSeq(clientID, origin, seqNum, items, false, 0)
 	if err != nil {
 		return err
 	}

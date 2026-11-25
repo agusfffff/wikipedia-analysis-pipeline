@@ -128,7 +128,7 @@ func (sw *SplitWords) Run() error {
 }
 
 func (sw *SplitWords) handleMessage(msg middleware.Message, ack func(), nack func()) {
-	clientId, origin, items, isEOF, expected, err := inner.DeserializeWordsBatch(&msg)
+	clientId, origin, seqNum, items, isEOF, expected, err := inner.DeserializeWordsBatchWithSeq(&msg)
 	if err != nil {
 		slog.Error("While deserializing words batch", "client", clientId, "err", err)
 		ack()
@@ -141,7 +141,7 @@ func (sw *SplitWords) handleMessage(msg middleware.Message, ack func(), nack fun
 		res := sw.tracker.RecordUpstreamEOF(clientId, strconv.Itoa(origin), expected)
 		err = sw.act(clientId, res)
 	} else {
-		err = sw.handleDataMessage(clientId, items)
+		err = sw.handleDataMessage(clientId, seqNum, items)
 		if err == nil {
 			res := sw.tracker.RecordData(clientId)
 			err = sw.act(clientId, res)
@@ -232,7 +232,7 @@ func (sw *SplitWords) sendEOFs(clientId string, sentPartition map[int]uint32) er
 	return nil
 }
 
-func (sw *SplitWords) handleDataMessage(clientId string, items []inner.TokenizedArticle) error {
+func (sw *SplitWords) handleDataMessage(clientId string, seqNum uint32, items []inner.TokenizedArticle) error {
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
 
@@ -292,7 +292,7 @@ func (sw *SplitWords) handleDataMessage(clientId string, items []inner.Tokenized
 			return pairs[i].Word < pairs[j].Word
 		})
 
-		msg, err := inner.SerializeSplitWordsBatch(clientId, sw.id, pairs, false, 0)
+		msg, err := inner.SerializeSplitWordsBatchWithSeq(clientId, sw.id, seqNum, pairs, false, 0)
 		if err != nil {
 			return err
 		}

@@ -255,8 +255,10 @@ func (ws *WordsShared) checkLocalFinish(clientId string, p *partial) error {
 }
 
 func (ws *WordsShared) finishClient(clientId string) error {
+	var seq uint32
 	err := ws.results.ForEach(clientId, func(payload []byte) error {
-		msg, err := inner.SerializeQueryResult(clientId, model.Query3, false, string(payload))
+		seq++
+		msg, err := inner.SerializeQueryResultWithSeq(clientId, model.Query3, ws.partitionID, seq, false, string(payload))
 		if err != nil {
 			return err
 		}

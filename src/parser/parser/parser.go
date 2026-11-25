@@ -171,7 +171,7 @@ func (p *Parser) handleMessage(msg middleware.Message, ack func(), nack func()) 
 }
 
 func (p *Parser) process(msg middleware.Message) error {
-	clientID, articles, isEOF, expected, sourceID, err := inner.DeserializeArticlesBatch(&msg)
+	clientID, articles, isEOF, expected, sourceID, seqNum, err := inner.DeserializeArticlesBatchWithSeq(&msg)
 	if err != nil {
 		return fmt.Errorf("deserializing articles batch: %w", err)
 	}
@@ -182,7 +182,7 @@ func (p *Parser) process(msg middleware.Message) error {
 		return p.act(clientID, res)
 	}
 
-	if err := p.publishGroups(clientID, articles); err != nil {
+	if err := p.publishGroups(clientID, seqNum, articles); err != nil {
 		return err
 	}
 	// count the batch only after its groups were published, so a closed client
@@ -193,7 +193,7 @@ func (p *Parser) process(msg middleware.Message) error {
 
 // publishGroups classifies the batch and publishes one message per non-empty
 // query class, each in its own goroutine so the queues are fed in parallel.
-func (p *Parser) publishGroups(clientID string, articles []model.Article) error {
+func (p *Parser) publishGroups(clientID string, seqNum uint32, articles []model.Article) error {
 	groups := groupByClass(articles)
 
 	// count before publishing so the counts are visible as soon as the
@@ -225,7 +225,7 @@ func (p *Parser) publishGroups(clientID string, articles []model.Article) error 
 		wg.Add(1)
 		go func(class articleClass, group []model.Article) {
 			defer wg.Done()
-			batch, err := inner.SerializeParsedArticlesBatch(clientID, group, false)
+			batch, err := inner.SerializeParsedArticlesBatchWithSeq(clientID, p.replicaID, seqNum, group, false)
 			if err != nil {
 				errs <- fmt.Errorf("serializing %s batch: %w", class, err)
 				return

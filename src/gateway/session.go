@@ -27,6 +27,7 @@ type PersistedSession struct {
 	Finished                bool
 	CompletedQueries        map[model.QueryID]bool
 	EndedReplicas           map[model.QueryID]map[int]bool
+	DeliveredResultBatches  map[uint64]map[uint32]bool
 }
 
 func newPersistedSession(clientID string) PersistedSession {
@@ -36,6 +37,7 @@ func newPersistedSession(clientID string) PersistedSession {
 		ProcessedBytesByGateway: make(map[string]uint64),
 		CompletedQueries:        make(map[model.QueryID]bool),
 		EndedReplicas:           make(map[model.QueryID]map[int]bool),
+		DeliveredResultBatches:  make(map[uint64]map[uint32]bool),
 	}
 }
 
@@ -121,6 +123,19 @@ func (p *PersistedSession) Merge(other PersistedSession) {
 			}
 		}
 	}
+	if p.DeliveredResultBatches == nil {
+		p.DeliveredResultBatches = make(map[uint64]map[uint32]bool, len(other.DeliveredResultBatches))
+	}
+	for prodKey, seqs := range other.DeliveredResultBatches {
+		if p.DeliveredResultBatches[prodKey] == nil {
+			p.DeliveredResultBatches[prodKey] = make(map[uint32]bool, len(seqs))
+		}
+		for seq, v := range seqs {
+			if v {
+				p.DeliveredResultBatches[prodKey][seq] = true
+			}
+		}
+	}
 }
 
 func encodePersistedSession(w *state.Writer, p PersistedSession) {
@@ -149,6 +164,16 @@ func encodePersistedSession(w *state.Writer, p PersistedSession) {
 		w.WriteString(gw)
 		w.WriteUint64(b)
 	}
+	w.WriteUint32(uint32(len(p.DeliveredResultBatches)))
+	for prodKey, seqs := range p.DeliveredResultBatches {
+		w.WriteUint64(prodKey)
+		w.WriteUint32(uint32(len(seqs)))
+		for seq, v := range seqs {
+			if v {
+				w.WriteUint32(seq)
+			}
+		}
+	}
 }
 
 func decodePersistedSession(r *state.Reader) PersistedSession {
@@ -173,6 +198,17 @@ func decodePersistedSession(r *state.Reader) PersistedSession {
 	for range nBytes {
 		gw := r.ReadString()
 		p.ProcessedBytesByGateway[gw] = r.ReadUint64()
+	}
+	nDelivered := r.ReadCount()
+	p.DeliveredResultBatches = make(map[uint64]map[uint32]bool, nDelivered)
+	for range nDelivered {
+		prodKey := r.ReadUint64()
+		nSeqs := r.ReadCount()
+		seqs := make(map[uint32]bool, nSeqs)
+		for range nSeqs {
+			seqs[r.ReadUint32()] = true
+		}
+		p.DeliveredResultBatches[prodKey] = seqs
 	}
 	return p
 }
@@ -334,6 +370,40 @@ func (s *ClientSession) AllQueriesCompleted() bool {
 	s.queriesMu.Lock()
 	defer s.queriesMu.Unlock()
 	return s.state.Finished || len(s.state.CompletedQueries) >= 5
+}
+
+func resultBatchKey(qid model.QueryID, producerID int) uint64 {
+	return (uint64(uint32(qid)) << 32) | uint64(uint32(producerID))
+}
+
+// IsResultBatchDelivered reports whether (qid, producerID, seqNum) has already
+// been written to the client socket and persisted/replicated.
+func (s *ClientSession) IsResultBatchDelivered(qid model.QueryID, producerID int, seqNum uint32) bool {
+	if seqNum == 0 {
+		return false
+	}
+	key := resultBatchKey(qid, producerID)
+	s.queriesMu.Lock()
+	defer s.queriesMu.Unlock()
+	return s.state.DeliveredResultBatches[key][seqNum]
+}
+
+// MarkResultBatchDelivered records that (qid, producerID, seqNum) has been delivered
+// to the client socket so duplicate redeliveries across gateways are skipped.
+func (s *ClientSession) MarkResultBatchDelivered(qid model.QueryID, producerID int, seqNum uint32) {
+	if seqNum == 0 {
+		return
+	}
+	key := resultBatchKey(qid, producerID)
+	s.queriesMu.Lock()
+	defer s.queriesMu.Unlock()
+	if s.state.DeliveredResultBatches == nil {
+		s.state.DeliveredResultBatches = make(map[uint64]map[uint32]bool)
+	}
+	if s.state.DeliveredResultBatches[key] == nil {
+		s.state.DeliveredResultBatches[key] = make(map[uint32]bool)
+	}
+	s.state.DeliveredResultBatches[key][seqNum] = true
 }
 
 // BeginBatch marks that an ingestion message is actively being read/processed so

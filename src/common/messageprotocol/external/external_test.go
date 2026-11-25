@@ -475,6 +475,20 @@ func TestExternal_BatchSeqAndEndOfRecordsTotal(t *testing.T) {
 	if err != nil || total != 1471 {
 		t.Fatalf("ReadEndOfRecords = (%d, %v), want (1471, nil)", total, err)
 	}
+
+	buf.Reset()
+	payload := []byte("encoded-q1-rows")
+	if err := external.WriteResultBatch(&buf, 1, 2, 7, payload); err != nil {
+		t.Fatalf("WriteResultBatch failed: %v", err)
+	}
+	mt, err = external.ReadMsgType(&buf)
+	if err != nil || mt != external.MsgResultBatch {
+		t.Fatalf("ReadMsgType = (%v, %v), want MsgResultBatch", mt, err)
+	}
+	qid, pid, bseq, gotPayload, err := external.ReadResultBatch(&buf)
+	if err != nil || qid != 1 || pid != 2 || bseq != 7 || string(gotPayload) != string(payload) {
+		t.Fatalf("ReadResultBatch = (%d, %d, %d, %q, %v)", qid, pid, bseq, gotPayload, err)
+	}
 }
 
 

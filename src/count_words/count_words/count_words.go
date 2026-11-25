@@ -133,7 +133,7 @@ func (countwords *CountWords) Run() error {
 }
 
 func (countwords *CountWords) handleMessage(msg middleware.Message, ack func(), nack func()) {
-	clientId, origin, items, isEOF, expected, err := inner.DeserializeWordsBatch(&msg)
+	clientId, origin, seqNum, items, isEOF, expected, err := inner.DeserializeWordsBatchWithSeq(&msg)
 	if err != nil {
 		slog.Error("While deserializing words batch", "client", clientId, "err", err)
 		ack()
@@ -147,7 +147,7 @@ func (countwords *CountWords) handleMessage(msg middleware.Message, ack func(), 
 		res := countwords.tracker.RecordUpstreamEOF(clientId, strconv.Itoa(origin), expected)
 		err = countwords.act(clientId, res)
 	} else {
-		err = countwords.handleDataMessage(clientId, items)
+		err = countwords.handleDataMessage(clientId, seqNum, items)
 		if err == nil {
 			res := countwords.tracker.RecordData(clientId)
 			err = countwords.act(clientId, res)
@@ -245,7 +245,7 @@ func (countwords *CountWords) sendEOFs(clientId string, queue2021 middleware.Mid
 	return queue2021.Send(*msg)
 }
 
-func (countwords *CountWords) handleDataMessage(clientId string, items []inner.TokenizedArticle) error {
+func (countwords *CountWords) handleDataMessage(clientId string, seqNum uint32, items []inner.TokenizedArticle) error {
 	countwords.mu.Lock()
 	defer countwords.mu.Unlock()
 
@@ -280,7 +280,7 @@ func (countwords *CountWords) handleDataMessage(clientId string, items []inner.T
 	}
 
 	if cant2020 > 0 {
-		msg, err := inner.SerializeCountWordsSum(clientId, countwords.id, int64(sum2020), int64(cant2020), false, 0)
+		msg, err := inner.SerializeCountWordsSumWithSeq(clientId, countwords.id, seqNum, int64(sum2020), int64(cant2020), false, 0)
 		if err != nil {
 			return err
 		}
@@ -291,7 +291,7 @@ func (countwords *CountWords) handleDataMessage(clientId string, items []inner.T
 	}
 
 	if len(items2021) > 0 {
-		msg, err := inner.SerializeCountWordsBatch(clientId, countwords.id, "2021", items2021, false, 0)
+		msg, err := inner.SerializeCountWordsBatchWithSeq(clientId, countwords.id, seqNum, "2021", items2021, false, 0)
 		if err != nil {
 			return err
 		}
