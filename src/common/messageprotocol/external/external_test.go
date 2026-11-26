@@ -203,12 +203,15 @@ func TestExternal_ControlMessages(t *testing.T) {
 	}
 
 	// EndOfRecords
-	if err := external.WriteEndOfRecords(&buf); err != nil {
+	if err := external.WriteEndOfRecords(&buf, 12); err != nil {
 		t.Fatalf("WriteEndOfRecords error: %v", err)
 	}
 	msgType, err = external.ReadMsgType(&buf)
 	if err != nil || msgType != external.MsgEndOfRecords {
 		t.Fatalf("ReadMsgType for EndOfRecords failed: %v, %v", msgType, err)
+	}
+	if total, err := external.ReadEndOfRecords(&buf); err != nil || total != 12 {
+		t.Fatalf("ReadEndOfRecords failed: total=%d, err=%v", total, err)
 	}
 
 	// EndOfQuery
@@ -399,6 +402,92 @@ func TestExternal_ClientHandshake(t *testing.T) {
 	}
 	if readID != clientID {
 		t.Fatalf("Expected clientID %q, got %q", clientID, readID)
+	}
+}
+
+func TestExternal_RouterTransactionalProbe(t *testing.T) {
+	var buf bytes.Buffer
+
+	if err := external.WriteRouterRequestGateway(&buf, "c1", 1048576); err != nil {
+		t.Fatalf("WriteRouterRequestGateway with load failed: %v", err)
+	}
+	mt, err := external.ReadMsgType(&buf)
+	if err != nil || mt != external.MsgRouterRequestGateway {
+		t.Fatalf("ReadMsgType failed: %v, %v", mt, err)
+	}
+	cid, est, err := external.ReadRouterRequestGatewayWithLoad(&buf)
+	if err != nil || cid != "c1" || est != 1048576 {
+		t.Fatalf("ReadRouterRequestGatewayWithLoad = (%q, %d, %v), want (c1, 1048576, nil)", cid, est, err)
+	}
+
+	buf.Reset()
+	if err := external.WriteRouterStatusResponse(&buf, 524288, 3); err != nil {
+		t.Fatalf("WriteRouterStatusResponse failed: %v", err)
+	}
+	mt, err = external.ReadMsgType(&buf)
+	if err != nil || mt != external.MsgRouterStatusResponse {
+		t.Fatalf("ReadMsgType status response failed: %v, %v", mt, err)
+	}
+	rem, act, err := external.ReadRouterStatusResponse(&buf)
+	if err != nil || rem != 524288 || act != 3 {
+		t.Fatalf("ReadRouterStatusResponse = (%d, %d, %v), want (524288, 3, nil)", rem, act, err)
+	}
+
+	buf.Reset()
+	if err := external.WriteRouterProbeDecision(&buf, true, "gw1:c1", 1048576); err != nil {
+		t.Fatalf("WriteRouterProbeDecision failed: %v", err)
+	}
+	mt, err = external.ReadMsgType(&buf)
+	if err != nil || mt != external.MsgRouterProbeDecision {
+		t.Fatalf("ReadMsgType probe decision failed: %v, %v", mt, err)
+	}
+	commit, dCid, dEst, err := external.ReadRouterProbeDecision(&buf)
+	if err != nil || !commit || dCid != "gw1:c1" || dEst != 1048576 {
+		t.Fatalf("ReadRouterProbeDecision = (%v, %q, %d, %v)", commit, dCid, dEst, err)
+	}
+}
+
+func TestExternal_BatchSeqAndEndOfRecordsTotal(t *testing.T) {
+	var buf bytes.Buffer
+	arts := []model.RawArticle{sampleRawArticle("seq", 7)}
+
+	if err := external.WriteArticleBatchWithSeq(&buf, 42, arts, 4096); err != nil {
+		t.Fatalf("WriteArticleBatchWithSeq failed: %v", err)
+	}
+	mt, err := external.ReadMsgType(&buf)
+	if err != nil || mt != external.MsgArticleBatch {
+		t.Fatalf("ReadMsgType = (%v, %v), want MsgArticleBatch", mt, err)
+	}
+	gotArts, diskBytes, seq, err := external.ReadArticleBatchWithSeq(&buf)
+	if err != nil || len(gotArts) != 1 || diskBytes != 4096 || seq != 42 {
+		t.Fatalf("ReadArticleBatchWithSeq = (%d arts, disk=%d, seq=%d, err=%v)", len(gotArts), diskBytes, seq, err)
+	}
+
+	buf.Reset()
+	if err := external.WriteEndOfRecords(&buf, 1471); err != nil {
+		t.Fatalf("WriteEndOfRecords failed: %v", err)
+	}
+	mt, err = external.ReadMsgType(&buf)
+	if err != nil || mt != external.MsgEndOfRecords {
+		t.Fatalf("ReadMsgType = (%v, %v), want MsgEndOfRecords", mt, err)
+	}
+	total, err := external.ReadEndOfRecords(&buf)
+	if err != nil || total != 1471 {
+		t.Fatalf("ReadEndOfRecords = (%d, %v), want (1471, nil)", total, err)
+	}
+
+	buf.Reset()
+	payload := []byte("encoded-q1-rows")
+	if err := external.WriteResultBatch(&buf, 1, 2, 7, payload); err != nil {
+		t.Fatalf("WriteResultBatch failed: %v", err)
+	}
+	mt, err = external.ReadMsgType(&buf)
+	if err != nil || mt != external.MsgResultBatch {
+		t.Fatalf("ReadMsgType = (%v, %v), want MsgResultBatch", mt, err)
+	}
+	qid, pid, bseq, gotPayload, err := external.ReadResultBatch(&buf)
+	if err != nil || qid != 1 || pid != 2 || bseq != 7 || string(gotPayload) != string(payload) {
+		t.Fatalf("ReadResultBatch = (%d, %d, %d, %q, %v)", qid, pid, bseq, gotPayload, err)
 	}
 }
 

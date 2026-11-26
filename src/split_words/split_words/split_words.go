@@ -61,7 +61,23 @@ func (sw *SplitWords) Run() error {
 }
 
 func (sw *SplitWords) handleMessage(msg middleware.Message, ack func(), nack func()) {
-	clientId, origin, items, isEOF, expected, err := inner.DeserializeWordsBatch(&msg)
+	if inner.MessageType(&msg) == inner.MsgClientAbort {
+		clientId, err := inner.DeserializeClientAbort(&msg)
+		if err != nil {
+			slog.Error("While deserializing ClientAbort", "err", err)
+			ack()
+			return
+		}
+		if err := sw.forwardAbort(&msg); err != nil {
+			slog.Error("While aborting client", "client", clientId, "err", err)
+			nack()
+			return
+		}
+		ack()
+		return
+	}
+
+	clientId, origin, seqNum, items, isEOF, expected, err := inner.DeserializeWordsBatchWithSeq(&msg)
 	if err != nil {
 		slog.Error("While deserializing words batch", "client", clientId, "err", err)
 		ack()
@@ -72,7 +88,7 @@ func (sw *SplitWords) handleMessage(msg middleware.Message, ack func(), nack fun
 	if isEOF {
 		slog.Info("EOF received", "client", clientId, "expected", expected, "origin", origin)
 	} else {
-		err = sw.handleDataMessage(clientId, items)
+		err = sw.handleDataMessage(clientId, seqNum, items)
 	}
 	if err != nil {
 		slog.Error("While handling words batch", "client", clientId, "err", err)
@@ -82,7 +98,17 @@ func (sw *SplitWords) handleMessage(msg middleware.Message, ack func(), nack fun
 	ack()
 }
 
-func (sw *SplitWords) handleDataMessage(clientId string, items []inner.TokenizedArticle) error {
+// forwardAbort sends the client's abort to every partition.
+func (sw *SplitWords) forwardAbort(msg *middleware.Message) error {
+	for partition := 0; partition < sw.partitionsR; partition++ {
+		if err := sw.splitWordsExchange.SendWithKey(*msg, sw.partitionKey(partition)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (sw *SplitWords) handleDataMessage(clientId string, seqNum uint32, items []inner.TokenizedArticle) error {
 	// partition -> word -> set of languages seen in this batch
 	partitionWords := make(map[int]map[string]map[string]struct{})
 
@@ -129,7 +155,7 @@ func (sw *SplitWords) handleDataMessage(clientId string, items []inner.Tokenized
 			return pairs[i].Word < pairs[j].Word
 		})
 
-		msg, err := inner.SerializeSplitWordsBatch(clientId, sw.id, pairs, false, 0)
+		msg, err := inner.SerializeSplitWordsBatchWithSeq(clientId, sw.id, seqNum, pairs, false, 0)
 		if err != nil {
 			return err
 		}

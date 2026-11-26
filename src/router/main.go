@@ -42,13 +42,13 @@ func handleClient(conn net.Conn, lb *LoadBalancer) {
 		return
 	}
 
-	requestedClientID, err := external.ReadRouterRequestGateway(conn)
+	requestedClientID, estimatedBytes, err := external.ReadRouterRequestGatewayWithLoad(conn)
 	if err != nil {
 		log.Printf("[Router] Error reading gateway request from %s: %v", conn.RemoteAddr(), err)
 		return
 	}
 
-	endpoint, assignedClientID, err := lb.AssignGateway(requestedClientID)
+	endpoint, assignedClientID, err := lb.AssignGatewayWithLoad(requestedClientID, estimatedBytes)
 	if err != nil {
 		log.Printf("[Router] Failed to assign gateway for %s: %v", conn.RemoteAddr(), err)
 		return
@@ -60,31 +60,37 @@ func handleClient(conn net.Conn, lb *LoadBalancer) {
 		return
 	}
 
-	log.Printf("[Router] Assigned client %s (from %s) -> Gateway %s:%d",
-		assignedClientID, conn.RemoteAddr(), endpoint.Host, endpoint.Port)
+	log.Printf("[Router] Assigned client %s (estBytes=%d, from %s) -> Gateway %s:%d",
+		assignedClientID, estimatedBytes, conn.RemoteAddr(), endpoint.Host, endpoint.Port)
 }
 
 func main() {
+	replicaID, err := strconv.Atoi(getEnvOrDefault("REPLICA_ID", "1"))
+	if err != nil || replicaID <= 0 {
+		replicaID = 1
+	}
 	port := getEnvOrDefault("ROUTER_PORT", "8000")
 	gatewayHosts := getEnvOrDefault("GATEWAY_HOSTS", "gateway_1:8001,gateway_2:8002")
 
 	endpoints, err := ParseGatewayList(gatewayHosts)
 	if err != nil {
-		log.Fatalf("[Router] Fatal configuration error: %v", err)
+		log.Fatalf("[Router %d] Fatal configuration error: %v", replicaID, err)
 	}
 
 	lb, err := NewLoadBalancer(endpoints)
 	if err != nil {
-		log.Fatalf("[Router] Fatal load balancer initialization: %v", err)
+		log.Fatalf("[Router %d] Fatal load balancer initialization: %v", replicaID, err)
 	}
-	if err := lb.EnablePersistence(state.ResolveDir("router", 1)); err != nil {
-		log.Printf("[Router] Warning: failed to initialize state persistence: %v", err)
+	lb.SetReplicaID(replicaID)
+	if err := lb.EnablePersistence(state.ResolveDir("router", replicaID)); err != nil {
+		log.Printf("[Router %d] Warning: failed to initialize state persistence: %v", replicaID, err)
 	}
 	defer func() {
 		if err := lb.Flush(); err != nil {
-			log.Printf("[Router] Warning: failed to flush state on shutdown: %v", err)
+			log.Printf("[Router %d] Warning: failed to flush state on shutdown: %v", replicaID, err)
 		}
 	}()
+	lb.SetLoadProbe(DialGatewayProbe)
 	lb.SetHealthCheck(func(ep GatewayEndpoint) bool {
 		conn, err := net.DialTimeout("tcp", net.JoinHostPort(ep.Host, strconv.FormatUint(uint64(ep.Port), 10)), 500*time.Millisecond)
 		if err != nil {
@@ -97,13 +103,13 @@ func main() {
 	addr := ":" + port
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
-		log.Fatalf("[Router] Failed to listen on %s: %v", addr, err)
+		log.Fatalf("[Router %d] Failed to listen on %s: %v", replicaID, addr, err)
 	}
 	defer listener.Close()
 	ready.Mark()
 
-	log.Printf("[Router] Signaling Server listening on TCP port %s with %d gateways configured (%s)",
-		port, len(endpoints), gatewayHosts)
+	log.Printf("[Router %d] Signaling Server listening on TCP port %s with %d gateways configured (%s)",
+		replicaID, port, len(endpoints), gatewayHosts)
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
@@ -113,7 +119,7 @@ func main() {
 
 	go func() {
 		<-sigCh
-		log.Println("[Router] Shutdown signal received. Closing listener...")
+		log.Printf("[Router %d] Shutdown signal received. Closing listener...", replicaID)
 		close(shutdownCh)
 		_ = listener.Close()
 	}()
@@ -123,12 +129,12 @@ func main() {
 		if err != nil {
 			select {
 			case <-shutdownCh:
-				log.Println("[Router] Listener stopped. Waiting for active handshakes...")
+				log.Printf("[Router %d] Listener stopped. Waiting for active handshakes...", replicaID)
 				wg.Wait()
-				log.Println("[Router] Clean shutdown complete.")
+				log.Printf("[Router %d] Clean shutdown complete.", replicaID)
 				return
 			default:
-				log.Printf("[Router] Accept error: %v", err)
+				log.Printf("[Router %d] Accept error: %v", replicaID, err)
 				continue
 			}
 		}

@@ -123,3 +123,21 @@ func TestSumDropsEOF(t *testing.T) {
 		t.Errorf("%d messages were sent, want 0", got)
 	}
 }
+
+func TestSumForwardsAbortToEveryPartition(t *testing.T) {
+	sum, top20 := createSum(2)
+	abort, err := inner.SerializeClientAbort("c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	handle(t, sum, *abort)
+
+	sent := top20.GetSent()
+	if len(sent) != 2 || sent[0].Key != "top20_1" || sent[1].Key != "top20_2" {
+		t.Fatalf("sent = %v, want the abort to top20_1 and top20_2", sent)
+	}
+	if inner.MessageType(&sent[0].Msg) != inner.MsgClientAbort {
+		t.Errorf("forwarded message type = %v, want ClientAbort", inner.MessageType(&sent[0].Msg))
+	}
+}

@@ -2,8 +2,10 @@ package words_shared
 
 import (
 	"bytes"
+	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"tp-wikimedia/common/messageprotocol/external"
 	"tp-wikimedia/common/messageprotocol/inner"
@@ -212,5 +214,43 @@ func TestWordsSharedMultiplePartitionsEachSendsItsEnd(t *testing.T) {
 	}
 	if len(allWords) != 2 {
 		t.Fatalf("expected 2 words, got %v", allWords)
+	}
+}
+
+func TestWordsSharedAbortDropsFilesAndIgnoresLateBatches(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("STATE_DIR", stateDir)
+
+	results := middlewaretest.New()
+	ws, input := createWordsShared(t, 0, 1, 1, results)
+	runWordsShared(t, []*WordsShared{ws}, []*middlewaretest.FakeMiddleware{input})
+
+	input.Deliver(splitWordsBatch(t, "c_abort", 1, false, 0,
+		inner.WordLanguagesPair{Word: "paris", Languages: []string{"en", "fr"}},
+	))
+	time.Sleep(40 * time.Millisecond)
+
+	abortMsg, _ := inner.SerializeClientAbort("c_abort")
+	input.Deliver(*abortMsg)
+	time.Sleep(40 * time.Millisecond)
+
+	// Late batch after abort
+	input.Deliver(splitWordsBatch(t, "c_abort", 1, false, 0,
+		inner.WordLanguagesPair{Word: "lyon", Languages: []string{"en", "fr"}},
+	))
+	time.Sleep(40 * time.Millisecond)
+
+	stateFiles, _ := filepath.Glob(filepath.Join(stateDir, "words_shared_0", "*", "state_*.bin"))
+	recordFiles, _ := filepath.Glob(filepath.Join(stateDir, "words_shared_0", "*.bin"))
+	if len(stateFiles) != 0 {
+		t.Fatalf("expected 0 state files after abort, got %v", stateFiles)
+	}
+	for _, f := range recordFiles {
+		if filepath.Base(f) != "aborted_clients.bin" && filepath.Base(f) != "finished_clients.bin" {
+			t.Fatalf("unexpected per-client record file left on disk: %s", f)
+		}
+	}
+	if len(results.GetSent()) != 0 {
+		t.Fatalf("expected 0 results emitted after abort, got %d", len(results.GetSent()))
 	}
 }

@@ -376,3 +376,28 @@ func TestDownloaderMockMode(t *testing.T) {
 // 		t.Fatalf("expected a with its image after the retried send, got %v", got)
 // 	}
 // }
+
+func TestDownloaderPropagatesOriginAndSeqNum(t *testing.T) {
+	results := middlewaretest.New()
+	d := NewDownloader(DownloaderConfig{Id: 3, MockImages: true}, nil, middlewaretest.New(), middlewaretest.New(), results)
+
+	inMsg, err := inner.SerializeParsedArticlesBatchWithSeq("c1", 2, 55, []model.Article{
+		{Name: "A", URL: "https://wiki/a", ImageURL: "https://upload.wikimedia.org/a.jpg"},
+	}, false)
+	if err != nil {
+		t.Fatalf("SerializeParsedArticlesBatchWithSeq failed: %v", err)
+	}
+
+	if err := d.process(*inMsg); err != nil {
+		t.Fatalf("process failed: %v", err)
+	}
+
+	sent := results.GetSent()
+	if len(sent) != 1 {
+		t.Fatalf("sent = %d, want 1", len(sent))
+	}
+	cid, qid, producerID, seqNum, isEnd, _, err := inner.DeserializeQueryResultWithSeq(&sent[0].Msg)
+	if err != nil || cid != "c1" || qid != model.Query2 || producerID != 2 || seqNum != 55 || isEnd {
+		t.Fatalf("got (%q, qid=%d, orig=%d, seq=%d, isEnd=%v, err=%v)", cid, qid, producerID, seqNum, isEnd, err)
+	}
+}

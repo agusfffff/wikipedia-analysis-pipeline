@@ -43,12 +43,17 @@ type Join struct {
 	filtersExchange middleware.Middleware
 	sumQuantity     int
 	partialsStore   *state.ClientStore[partial]
+	aborted         *state.ExpiringSet
 	clientPartials  map[string]*partial
 }
 
 func NewJoin(config JoinConfig, inputExchange, filtersExchange middleware.Middleware) *Join {
 	dir := state.ResolveDir("avg_joiner", config.Id)
 	partialsStore := state.NewClientStore[partial](filepath.Join(dir, "partials"), encodePartial, decodePartial)
+	aborted, err := state.NewExpiringSet(filepath.Join(dir, "aborted_clients.bin"), state.DefaultEntryTTL)
+	if err != nil {
+		aborted, _ = state.NewExpiringSet("", state.DefaultEntryTTL)
+	}
 	clientPartials := make(map[string]*partial)
 	if loaded, err := partialsStore.LoadAll(); err == nil {
 		for cid, snap := range loaded {
@@ -67,6 +72,7 @@ func NewJoin(config JoinConfig, inputExchange, filtersExchange middleware.Middle
 		filtersExchange: filtersExchange,
 		sumQuantity:     config.SumQuantity,
 		partialsStore:   partialsStore,
+		aborted:         aborted,
 		clientPartials:  clientPartials,
 	}
 }
@@ -80,9 +86,29 @@ func (join *Join) Run() error {
 }
 
 func (join *Join) handleMessage(msg middleware.Message, ack func(), nack func()) {
+	if inner.MessageType(&msg) == inner.MsgClientAbort {
+		clientId, err := inner.DeserializeClientAbort(&msg)
+		if err != nil {
+			slog.Error("While deserializing ClientAbort", "err", err)
+			ack()
+			return
+		}
+		if err := join.abortClient(clientId); err != nil {
+			slog.Error("While aborting client", "client", clientId, "err", err)
+			nack()
+			return
+		}
+		ack()
+		return
+	}
+
 	clientId, replicaId, sum, n, err := inner.DeserializeSumQ5Partial(&msg)
 	if err != nil {
 		slog.Error("While deserializing sum partial", "err", err)
+		ack()
+		return
+	}
+	if join.aborted != nil && join.aborted.Has(clientId) {
 		ack()
 		return
 	}
@@ -147,6 +173,21 @@ func (join *Join) sendToFilters(clientId string) error {
 	_ = join.partialsStore.Drop(clientId)
 	delete(join.clientPartials, clientId)
 	return nil
+}
+
+func (join *Join) abortClient(clientId string) error {
+	if join.aborted != nil && !join.aborted.Add(clientId) {
+		return nil
+	}
+	slog.Info("aborting client in avg_joiner", "client", clientId)
+	delete(join.clientPartials, clientId)
+	_ = join.partialsStore.Drop(clientId)
+
+	abortMsg, err := inner.SerializeClientAbort(clientId)
+	if err != nil {
+		return err
+	}
+	return join.filtersExchange.Send(*abortMsg)
 }
 
 func (join *Join) closeAll() {

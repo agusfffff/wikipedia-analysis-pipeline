@@ -70,21 +70,28 @@ func loadConfig() (count_words.CountWordsConfig, error) {
 	}, nil
 }
 
-func createMiddlewares(config count_words.CountWordsConfig) (middleware.Middleware, middleware.Middleware, error) {
+func createMiddlewares(config count_words.CountWordsConfig) (middleware.Middleware, middleware.Middleware, middleware.Middleware, error) {
 	connSettings := middleware.ConnSettings{Hostname: config.MomHost, Port: config.MomPort}
 
-	inputExchange, err := middleware.CreateFanoutExchangeMiddleware(config.WordsExchange, config.WordsQueue, connSettings)
+	inputExchange, err := middleware.CreateExchangeMiddleware(config.WordsQueue, []string{strconv.Itoa(config.Id)}, connSettings)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
-	queue2020, err := middleware.CreateQueueMiddleware(config.Queue2020, connSettings)
+	queue2020, err := middleware.CreateExchangeMiddleware(config.Queue2020, nil, connSettings)
 	if err != nil {
 		inputExchange.Close()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
-	return inputExchange, queue2020, nil
+	queue2021, err := middleware.CreateExchangeMiddleware(config.Queue2021, nil, connSettings)
+	if err != nil {
+		inputExchange.Close()
+		queue2020.Close()
+		return nil, nil, nil, err
+	}
+
+	return inputExchange, queue2020, queue2021, nil
 }
 
 func run() int {
@@ -99,19 +106,13 @@ func run() int {
 		return 1
 	}
 
-	inputExchange, queue2020, err := createMiddlewares(config)
+	inputExchange, queue2020, queue2021, err := createMiddlewares(config)
 	if err != nil {
 		slog.Error("While creating middlewares", "err", err)
 		return 1
 	}
 
-	connSettings := middleware.ConnSettings{Hostname: config.MomHost, Port: config.MomPort}
-
-	createQueue2021 := func(clientId string) (middleware.Middleware, error) {
-		return middleware.CreateQueueMiddleware(config.Queue2021+"_"+clientId, connSettings)
-	}
-
-	server := count_words.NewCountWords(config, createQueue2021, inputExchange, queue2020)
+	server := count_words.NewCountWords(config, inputExchange, queue2020, queue2021)
 
 	slog.Info("node started")
 

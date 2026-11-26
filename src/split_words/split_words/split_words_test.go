@@ -144,3 +144,21 @@ func TestSplitWordsDropsEOF(t *testing.T) {
 		t.Errorf("%d messages were sent, want 0", got)
 	}
 }
+
+func TestSplitWordsForwardsAbortToEveryPartition(t *testing.T) {
+	sw, splitExchange := createSplitWords(2)
+	abort, err := inner.SerializeClientAbort("c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	handle(t, sw, *abort)
+
+	sent := splitExchange.GetSent()
+	if len(sent) != 2 || sent[0].Key != "q3_0" || sent[1].Key != "q3_1" {
+		t.Fatalf("sent = %v, want the abort to q3_0 and q3_1", sent)
+	}
+	if inner.MessageType(&sent[0].Msg) != inner.MsgClientAbort {
+		t.Errorf("forwarded message type = %v, want ClientAbort", inner.MessageType(&sent[0].Msg))
+	}
+}

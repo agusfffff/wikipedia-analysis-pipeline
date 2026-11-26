@@ -30,6 +30,14 @@ const (
 
 	// Client -> Gateway (Session Setup)
 	MsgClientHandshake
+
+	// Router <-> Gateway (Load Balancing Probe)
+	MsgRouterStatusProbe
+	MsgRouterStatusResponse
+	MsgRouterProbeDecision
+
+	// Gateway -> Client (Sequenced Result Batch for SIGKILL deduplication)
+	MsgResultBatch
 )
 
 func writeMsgType(writer io.Writer, msgType MsgType) error {
@@ -53,9 +61,24 @@ func WriteAck(writer io.Writer) error {
 	return writeMsgType(writer, MsgAck)
 }
 
-// WriteEndOfRecords sends an EOF packet signaling end of client records.
-func WriteEndOfRecords(writer io.Writer) error {
-	return writeMsgType(writer, MsgEndOfRecords)
+// WriteEndOfRecords sends an EOF packet signaling end of client records,
+// optionally carrying the authoritative total number of batches streamed by the client.
+func WriteEndOfRecords(writer io.Writer, totalBatches ...uint32) error {
+	var total uint32
+	if len(totalBatches) > 0 {
+		total = totalBatches[0]
+	}
+	pw := newPacketWriter()
+	pw.writeMsgType(MsgEndOfRecords)
+	pw.writeUint32(total)
+	return pw.flushTo(writer)
+}
+
+// ReadEndOfRecords reads the total batch count sent with MsgEndOfRecords.
+func ReadEndOfRecords(reader io.Reader) (uint32, error) {
+	pr := newPacketReader(reader)
+	total := pr.readUint32()
+	return total, pr.err()
 }
 
 // WriteEndOfQuery signals that a specific query (1..5) has finished sending results.
@@ -78,19 +101,78 @@ func WriteEndOfClient(writer io.Writer) error {
 	return writeMsgType(writer, MsgEndOfClient)
 }
 
-// WriteRouterRequestGateway sends a request from Client to Router for an assigned Gateway.
-func WriteRouterRequestGateway(writer io.Writer, clientID string) error {
+// WriteRouterRequestGateway sends a request from Client to Router for an assigned Gateway,
+// optionally carrying the client's estimated dataset volume in bytes.
+func WriteRouterRequestGateway(writer io.Writer, clientID string, estimatedBytes ...uint64) error {
+	var est uint64
+	if len(estimatedBytes) > 0 {
+		est = estimatedBytes[0]
+	}
 	pw := newPacketWriter()
 	pw.writeMsgType(MsgRouterRequestGateway)
 	pw.writeString(clientID)
+	pw.writeInt64(int64(est))
 	return pw.flushTo(writer)
 }
 
 // ReadRouterRequestGateway reads a client's gateway request from the stream.
 func ReadRouterRequestGateway(reader io.Reader) (string, error) {
+	clientID, _, err := ReadRouterRequestGatewayWithLoad(reader)
+	return clientID, err
+}
+
+// ReadRouterRequestGatewayWithLoad reads a client's gateway request along with its estimated dataset bytes.
+func ReadRouterRequestGatewayWithLoad(reader io.Reader) (string, uint64, error) {
 	pr := newPacketReader(reader)
 	clientID := pr.readString()
-	return clientID, pr.err()
+	est := uint64(pr.readInt64())
+	return clientID, est, pr.err()
+}
+
+// WriteRouterStatusProbe sends a transactional load probe from Router to Gateway.
+func WriteRouterStatusProbe(writer io.Writer) error {
+	return writeMsgType(writer, MsgRouterStatusProbe)
+}
+
+// WriteRouterStatusResponse sends the Gateway's current remaining work (in bytes) and active session count.
+func WriteRouterStatusResponse(writer io.Writer, remainingBytes uint64, activeClients uint32) error {
+	pw := newPacketWriter()
+	pw.writeMsgType(MsgRouterStatusResponse)
+	pw.writeInt64(int64(remainingBytes))
+	pw.writeUint32(activeClients)
+	return pw.flushTo(writer)
+}
+
+// ReadRouterStatusResponse reads the Gateway's remaining work (in bytes) and active session count.
+func ReadRouterStatusResponse(reader io.Reader) (uint64, uint32, error) {
+	pr := newPacketReader(reader)
+	remaining := uint64(pr.readInt64())
+	active := pr.readUint32()
+	return remaining, active, pr.err()
+}
+
+// WriteRouterProbeDecision finishes a Router->Gateway probe transaction by either committing
+// a client reservation (commit=true) or releasing the lock without reservation (commit=false).
+func WriteRouterProbeDecision(writer io.Writer, commit bool, clientID string, estimatedBytes uint64) error {
+	pw := newPacketWriter()
+	pw.writeMsgType(MsgRouterProbeDecision)
+	if commit {
+		pw.writeUint32(1)
+	} else {
+		pw.writeUint32(0)
+	}
+	pw.writeString(clientID)
+	pw.writeInt64(int64(estimatedBytes))
+	return pw.flushTo(writer)
+}
+
+// ReadRouterProbeDecision reads the Router's commit/release decision on an open probe connection.
+func ReadRouterProbeDecision(reader io.Reader) (bool, string, uint64, error) {
+	pr := newPacketReader(reader)
+	commitFlag := pr.readUint32()
+	clientID := pr.readString()
+	est := uint64(pr.readInt64())
+	return commitFlag != 0, clientID, est, pr.err()
 }
 
 // WriteRouterResponseGateway sends an assigned Gateway's host, port, and assigned clientID.
@@ -129,8 +211,6 @@ func ReadClientHandshake(reader io.Reader) (string, error) {
 	clientID := pr.readString()
 	return clientID, pr.err()
 }
-
-
 
 // serializeRawArticle serializes all 19 raw article fields into the packet writer.
 func serializeRawArticle(pw *packetWriter, art *model.RawArticle) {
@@ -190,10 +270,24 @@ func readRawArticle(pr *packetReader) model.RawArticle {
 	}
 }
 
-// WriteArticleBatch writes a batch of raw articles: [MsgArticleBatch][count][articles...].
-func WriteArticleBatch(writer io.Writer, articles []model.RawArticle) error {
+// WriteArticleBatch writes a batch of raw articles along with the exact disk bytes
+// consumed from the client's dataset files for this batch.
+func WriteArticleBatch(writer io.Writer, articles []model.RawArticle, consumedDiskBytes ...uint64) error {
+	return WriteArticleBatchWithSeq(writer, 0, articles, consumedDiskBytes...)
+}
+
+// WriteArticleBatchWithSeq writes a batch of raw articles along with its deterministic
+// 1-based batch sequence number and the disk bytes consumed on the client:
+// [MsgArticleBatch][batchSeq][consumedDiskBytes][count][articles...].
+func WriteArticleBatchWithSeq(writer io.Writer, batchSeq uint32, articles []model.RawArticle, consumedDiskBytes ...uint64) error {
+	var diskBytes uint64
+	if len(consumedDiskBytes) > 0 {
+		diskBytes = consumedDiskBytes[0]
+	}
 	pw := newPacketWriter()
 	pw.writeMsgType(MsgArticleBatch)
+	pw.writeUint32(batchSeq)
+	pw.writeInt64(int64(diskBytes))
 	pw.writeUint32(uint32(len(articles)))
 	for i := range articles {
 		serializeRawArticle(pw, &articles[i])
@@ -203,10 +297,26 @@ func WriteArticleBatch(writer io.Writer, articles []model.RawArticle) error {
 
 // ReadArticleBatch reads a batch of raw articles from the stream.
 func ReadArticleBatch(reader io.Reader) ([]model.RawArticle, error) {
+	articles, _, _, err := ReadArticleBatchWithSeq(reader)
+	return articles, err
+}
+
+// ReadArticleBatchWithProgress reads a batch of raw articles along with the disk bytes
+// consumed by this batch on the client.
+func ReadArticleBatchWithProgress(reader io.Reader) ([]model.RawArticle, uint64, error) {
+	articles, diskBytes, _, err := ReadArticleBatchWithSeq(reader)
+	return articles, diskBytes, err
+}
+
+// ReadArticleBatchWithSeq reads a batch of raw articles along with the disk bytes
+// consumed and the client's deterministic batch sequence number.
+func ReadArticleBatchWithSeq(reader io.Reader) ([]model.RawArticle, uint64, uint32, error) {
 	pr := newPacketReader(reader)
+	batchSeq := pr.readUint32()
+	consumedDiskBytes := uint64(pr.readInt64())
 	count := pr.readUint32()
 	if err := pr.err(); err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
 
 	articles := make([]model.RawArticle, count)
@@ -214,9 +324,34 @@ func ReadArticleBatch(reader io.Reader) ([]model.RawArticle, error) {
 		articles[i] = readRawArticle(pr)
 	}
 	if err := pr.err(); err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
-	return articles, nil
+	return articles, consumedDiskBytes, batchSeq, nil
+}
+
+// WriteResultBatch wraps a sequenced query result batch with its protocol identity:
+// [MsgResultBatch][queryID][producerID][seqNum][payload].
+func WriteResultBatch(writer io.Writer, queryID, producerID, seqNum uint32, payload []byte) error {
+	pw := newPacketWriter()
+	pw.writeMsgType(MsgResultBatch)
+	pw.writeUint32(queryID)
+	pw.writeUint32(producerID)
+	pw.writeUint32(seqNum)
+	pw.writeString(string(payload))
+	return pw.flushTo(writer)
+}
+
+// ReadResultBatch reads a sequenced query result batch from the stream.
+func ReadResultBatch(reader io.Reader) (queryID, producerID, seqNum uint32, payload []byte, err error) {
+	pr := newPacketReader(reader)
+	queryID = pr.readUint32()
+	producerID = pr.readUint32()
+	seqNum = pr.readUint32()
+	raw := pr.readString()
+	if err := pr.err(); err != nil {
+		return 0, 0, 0, nil, err
+	}
+	return queryID, producerID, seqNum, []byte(raw), nil
 }
 
 // WriteResultQ1 writes a Query 1 result: [MsgResultQ1][URL][DateModified].

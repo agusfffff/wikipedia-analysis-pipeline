@@ -1,9 +1,13 @@
 package main
 
 import (
+	"bytes"
+	"net"
 	"testing"
 
+	"tp-wikimedia/common/messageprotocol/external"
 	"tp-wikimedia/common/messageprotocol/inner"
+	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/middleware/middlewaretest"
 	"tp-wikimedia/common/model"
 )
@@ -129,5 +133,172 @@ func TestSessionManagerPersistenceAndCrossGatewaySync(t *testing.T) {
 	queryDone, _ := s2.MarkReplicaEnded(model.Query1, 2, 2)
 	if !queryDone {
 		t.Fatal("expected Query1 to complete on Gateway 2 after receiving replica 2 of 2")
+	}
+}
+
+func TestSessionManagerReservationAndRemainingLoad(t *testing.T) {
+	sm := NewSessionManager()
+
+	// 1. Router commits a 1000-byte reservation for gw1:c1 before client connects
+	sm.ReserveClient("gw1:c1", 1000)
+	rem, active := sm.RemainingLoad()
+	if rem != 1000 || active != 1 {
+		t.Fatalf("after ReserveClient: RemainingLoad = (%d, %d), want (1000, 1)", rem, active)
+	}
+
+	// 2. Client connects and sends a 400-byte batch -> remaining drops to 600
+	s := sm.Register("gw1:c1", nil)
+	s.RecordBatchSent(400)
+	rem, active = sm.RemainingLoad()
+	if rem != 600 || active != 1 {
+		t.Fatalf("after 400-byte batch: RemainingLoad = (%d, %d), want (600, 1)", rem, active)
+	}
+
+	// 3. Client finishes ingestion -> remaining bytes drops to 0
+	s.MarkIngestionDone()
+	rem, active = sm.RemainingLoad()
+	if rem != 0 || active != 1 {
+		t.Fatalf("after MarkIngestionDone: RemainingLoad = (%d, %d), want (0, 1)", rem, active)
+	}
+}
+
+func TestResultHandlerDeduplicatesSequencedResultBatchesAcrossFailover(t *testing.T) {
+	controlBus := middlewaretest.New()
+	sm1 := NewSessionManager()
+	_ = sm1.EnablePersistence(t.TempDir(), controlBus)
+	rh1 := NewResultHandler(sm1)
+
+	c1, s1Conn := net.Pipe()
+	defer c1.Close()
+	defer s1Conn.Close()
+
+	var payloadBuf bytes.Buffer
+	_ = external.WriteResultQ1(&payloadBuf, &model.Q1Result{URL: "https://wiki/1", DateModified: "2020-01-01"})
+
+	msg, err := inner.SerializeQueryResultWithSeq("gw1:c1", model.Query1, 2, 5, false, payloadBuf.String())
+	if err != nil {
+		t.Fatalf("SerializeQueryResultWithSeq failed: %v", err)
+	}
+
+	sm1.Register("gw1:c1", s1Conn)
+
+	readErrCh := make(chan error, 1)
+	go func() {
+		mt, err := external.ReadMsgType(c1)
+		if err != nil || mt != external.MsgResultBatch {
+			readErrCh <- err
+			return
+		}
+		qid, pid, seq, _, err := external.ReadResultBatch(c1)
+		if err != nil || qid != uint32(model.Query1) || pid != 2 || seq != 5 {
+			readErrCh <- err
+			return
+		}
+		readErrCh <- nil
+	}()
+
+	// First delivery writes MsgResultBatch and broadcasts sync
+	if err := rh1.ProcessResultMessage(*msg); err != nil {
+		t.Fatalf("first ProcessResultMessage failed: %v", err)
+	}
+	if err := <-readErrCh; err != nil {
+		t.Fatalf("client pipe read failed: %v", err)
+	}
+
+	// Duplicate delivery on same gateway is skipped without writing to socket
+	if err := rh1.ProcessResultMessage(*msg); err != nil {
+		t.Fatalf("duplicate ProcessResultMessage failed: %v", err)
+	}
+
+	// Simulate failover to Gateway 2 receiving the control sync
+	sent := controlBus.GetSent()
+	if len(sent) == 0 {
+		t.Fatal("expected gateway_control sync after result batch delivery")
+	}
+	snap, err := DeserializeSessionSync(sent[len(sent)-1].Msg)
+	if err != nil {
+		t.Fatalf("DeserializeSessionSync failed: %v", err)
+	}
+
+	sm2 := NewSessionManager()
+	_ = sm2.EnablePersistence(t.TempDir(), nil)
+	sm2.ApplyRemoteSync(snap)
+	rh2 := NewResultHandler(sm2)
+
+	c2, s2Conn := net.Pipe()
+	defer c2.Close()
+	defer s2Conn.Close()
+	sm2.Register("gw1:c1", s2Conn)
+
+	// Redelivery on Gateway 2 must also be skipped without writing to s2Conn!
+	if err := rh2.ProcessResultMessage(*msg); err != nil {
+		t.Fatalf("failover duplicate ProcessResultMessage failed: %v", err)
+	}
+}
+
+func TestAbortClientBroadcastsToAllParsersAndDropsState(t *testing.T) {
+	articlesProd := middlewaretest.New()
+	resultsCons := middlewaretest.New()
+	controlBus := middlewaretest.New()
+
+	srv := NewServerWithFactory(Config{
+		GatewayID:      "gw1",
+		ParserQuantity: 3,
+	}, articlesProd, func(_ string) (middleware.Middleware, error) {
+		return resultsCons, nil
+	})
+	dir := t.TempDir()
+	if err := srv.sessionManager.EnablePersistence(dir, controlBus); err != nil {
+		t.Fatalf("EnablePersistence failed: %v", err)
+	}
+
+	cConn, sConn := net.Pipe()
+	defer cConn.Close()
+	defer sConn.Close()
+
+	sess := srv.sessionManager.Register("gw1:c_abort", sConn)
+	sess.SetResultsConsumer(resultsCons)
+	srv.sessionManager.SyncSession(sess)
+
+	// AbortClient must delete results queue, drop disk state, broadcast sync, and send MsgClientAbort to 1..3
+	srv.AbortClient("gw1:c_abort")
+
+	if !resultsCons.IsDeleted() {
+		t.Fatal("expected results consumer queue to be deleted on abort")
+	}
+	if _, ok := srv.sessionManager.Get("gw1:c_abort"); ok {
+		t.Fatal("expected aborted session to be removed")
+	}
+	if !srv.sessionManager.IsAborted("gw1:c_abort") {
+		t.Fatal("expected IsAborted to be true")
+	}
+
+	sent := articlesProd.GetSent()
+	if len(sent) != 3 {
+		t.Fatalf("expected 3 MsgClientAbort messages (one per parser), got %d", len(sent))
+	}
+	for i, s := range sent {
+		if s.Key != string(rune('1'+i)) {
+			t.Fatalf("expected routing key %d, got %q", i+1, s.Key)
+		}
+		cid, err := inner.DeserializeClientAbort(&s.Msg)
+		if err != nil || cid != "gw1:c_abort" {
+			t.Fatalf("unexpected ClientAbort payload: cid=%q err=%v", cid, err)
+		}
+	}
+
+	// Second call is a no-op (idempotent)
+	srv.AbortClient("gw1:c_abort")
+	if len(articlesProd.GetSent()) != 3 {
+		t.Fatalf("expected idempotent AbortClient, got %d messages", len(articlesProd.GetSent()))
+	}
+
+	// Stray result message for aborted client should be discarded (nil error, acked)
+	resMsg, err := inner.SerializeQueryResult("gw1:c_abort", model.Query1, false, "late-payload")
+	if err != nil {
+		t.Fatalf("SerializeQueryResult failed: %v", err)
+	}
+	if err := srv.resultHandler.ProcessResultMessage(*resMsg); err != nil {
+		t.Fatalf("expected nil (discard) for aborted client result, got %v", err)
 	}
 }

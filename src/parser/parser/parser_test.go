@@ -1,7 +1,9 @@
 package parser
 
 import (
+	"path/filepath"
 	"testing"
+	"time"
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/middleware/middlewaretest"
@@ -309,5 +311,66 @@ func TestEachParserReplicaPublishesItsClosure(t *testing.T) {
 	}
 	if eofs[2] != (closure{0, 0, 0}) {
 		t.Errorf("replica 2 counts = %+v, want zero counts", eofs[2])
+	}
+}
+
+func TestParserAbortDropsDiskStateAndIgnoresLateBatches(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("STATE_DIR", stateDir)
+
+	input := middlewaretest.New()
+	control := middlewaretest.New()
+	control.Subscribe(control)
+	q1, q2, q3 := middlewaretest.New(), middlewaretest.New(), middlewaretest.New()
+
+	done := make(chan struct{})
+	go func() {
+		_ = NewParserWithQuantities([ClassCount]middleware.Middleware{q1, q2, q3}, control, 1, 1, 2).Run(input)
+		close(done)
+	}()
+	t.Cleanup(func() {
+		_ = input.StopConsuming()
+		<-done
+	})
+
+	batch, _ := inner.SerializeArticlesBatch("c_abort", []model.Article{
+		article("2020-01-01", "en", `[{"name":"Biography"}]`, "abs"),
+	}, false, 1)
+	input.Deliver(*batch)
+	middlewaretest.WaitForSent(t, q1, 1)
+
+	// Verify per-client state files exist before abort
+	before, _ := filepath.Glob(filepath.Join(stateDir, "parser_1", "*", "state_*.bin"))
+	if len(before) == 0 {
+		t.Fatal("expected per-client state files before abort")
+	}
+
+	abortMsg, _ := inner.SerializeClientAbort("c_abort")
+	input.Deliver(*abortMsg)
+	// Q1 receives 1 data batch + 2 MsgClientAbort (one per results_q1 replica)
+	sentQ1 := middlewaretest.WaitForSent(t, q1, 3)
+	if sentQ1[1].Key != "1" || sentQ1[2].Key != "2" {
+		t.Fatalf("expected abort routed to Q1 replicas 1 and 2, got %q and %q", sentQ1[1].Key, sentQ1[2].Key)
+	}
+	middlewaretest.WaitForSent(t, q2, 2)
+	middlewaretest.WaitForSent(t, q3, 2)
+
+	// Per-client files must be deleted
+	after, _ := filepath.Glob(filepath.Join(stateDir, "parser_1", "*", "state_*.bin"))
+	if len(after) != 0 {
+		t.Fatalf("expected 0 per-client state files after abort, got %v", after)
+	}
+
+	// Idempotent second abort + late batch must not re-create files or emit more messages
+	input.Deliver(*abortMsg)
+	input.Deliver(*batch)
+	time.Sleep(50 * time.Millisecond)
+
+	if len(q1.GetSent()) != 3 {
+		t.Fatalf("expected no extra Q1 messages after abort, got %d", len(q1.GetSent()))
+	}
+	afterLate, _ := filepath.Glob(filepath.Join(stateDir, "parser_1", "*", "state_*.bin"))
+	if len(afterLate) != 0 {
+		t.Fatalf("expected 0 per-client state files after late batch, got %v", afterLate)
 	}
 }

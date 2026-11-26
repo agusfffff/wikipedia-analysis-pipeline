@@ -48,7 +48,23 @@ func (sum *Sum) Run() error {
 }
 
 func (sum *Sum) handleMessage(msg middleware.Message, ack func(), nack func()) {
-	clientId, origin, items, isEOF, expected, err := inner.DeserializeWordsBatch(&msg)
+	if inner.MessageType(&msg) == inner.MsgClientAbort {
+		clientId, err := inner.DeserializeClientAbort(&msg)
+		if err != nil {
+			slog.Error("While deserializing ClientAbort", "err", err)
+			ack()
+			return
+		}
+		if err := sum.forwardAbort(&msg); err != nil {
+			slog.Error("While aborting client", "client", clientId, "err", err)
+			nack()
+			return
+		}
+		ack()
+		return
+	}
+
+	clientId, origin, seqNum, items, isEOF, expected, err := inner.DeserializeWordsBatchWithSeq(&msg)
 	if err != nil {
 		slog.Error("While deserializing words batch", "client", clientId, "err", err)
 		ack()
@@ -59,7 +75,7 @@ func (sum *Sum) handleMessage(msg middleware.Message, ack func(), nack func()) {
 	if isEOF {
 		slog.Info("EOF received", "client", clientId, "expected", expected, "origin", origin)
 	} else {
-		err = sum.sendCounts(clientId, items)
+		err = sum.sendCounts(clientId, seqNum, items)
 	}
 	if err != nil {
 		slog.Error("While handling words batch", "client", clientId, "err", err)
@@ -69,8 +85,18 @@ func (sum *Sum) handleMessage(msg middleware.Message, ack func(), nack func()) {
 	ack()
 }
 
+// forwardAbort sends the client's abort to every top20 partition.
+func (sum *Sum) forwardAbort(msg *middleware.Message) error {
+	for partition := 1; partition <= sum.top20Amount; partition++ {
+		if err := sum.top20Exchange.SendWithKey(*msg, sum.partitionKey(partition)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // counts the words of the batch and sends them to their top20 partitions
-func (sum *Sum) sendCounts(clientId string, items []inner.TokenizedArticle) error {
+func (sum *Sum) sendCounts(clientId string, seqNum uint32, items []inner.TokenizedArticle) error {
 	counts := make(map[int]map[string]uint32)
 
 	for partition := 1; partition <= sum.top20Amount; partition++ {
@@ -89,7 +115,7 @@ func (sum *Sum) sendCounts(clientId string, items []inner.TokenizedArticle) erro
 		for word, count := range wordCounts {
 			pairs = append(pairs, inner.WordCountPair{Word: word, Count: count})
 		}
-		msg, err := inner.SerializeSumQ4Batch(clientId, sum.id, pairs, false, 0)
+		msg, err := inner.SerializeSumQ4BatchWithSeq(clientId, sum.id, seqNum, pairs, false, 0)
 		if err != nil {
 			return err
 		}

@@ -207,6 +207,7 @@ def build_services(cfg):
             "ARTICLES_QUEUE=Articles",
             "RESULTS_EXCHANGE=results",
             "CONTROL_EXCHANGE=gateway_control",
+            f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
         ])
     services["router"] = router(gateway_addrs)
 
@@ -217,6 +218,8 @@ def build_services(cfg):
             "Q2_QUEUE=Bio",
             "Q3_QUEUE=Abstract",
             "CONTROL_EXCHANGE=parser_control",
+            f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
+            f"RESULTS_Q1_QUANTITY={cfg['RESULTS_Q1_QUANTITY']}",
             f"REPLICA_ID={i}",
         ])
 
@@ -233,7 +236,12 @@ def build_services(cfg):
     for i in range(1, cfg["TOKENIZER_QUANTITY"] + 1):
         services[f"tokenizer_{i}"] = node("tokenizer", RABBIT_ENV + [
             "ABSTRACT_QUEUE=Abstract",
-            "WORDS_EXCHANGE=Words",
+            "WORDS_Q3_QUEUE=words.split_words",
+            "WORDS_Q4_QUEUE=words.sum_q4",
+            "WORDS_Q5_QUEUE=words.count_words",
+            f"SPLIT_WORDS_QUANTITY={cfg['SPLIT_WORDS_QUANTITY']}",
+            f"SUM_Q4_QUANTITY={cfg['SUM_Q4_QUANTITY']}",
+            f"COUNT_WORDS_QUANTITY={cfg['COUNT_WORDS_QUANTITY']}",
             f"REPLICA_ID={i}",
         ])
 
@@ -241,6 +249,7 @@ def build_services(cfg):
         services[f"images_downloader_{i}"] = node("images_downloader", RABBIT_ENV + [
             "IMAGES_QUEUE=Bio",
             "Q2_RESULTS_QUEUE=q2_results",
+            f"RESULTS_Q2_QUANTITY={cfg['RESULTS_Q2_QUANTITY']}",
             f"REPLICA_ID={i}",
             "IMAGES_DOWNLOADER_PREFIX=images_downloader",
             "LOG_LEVEL=info",
@@ -345,6 +354,7 @@ def build_services(cfg):
             "Q5_QUEUE=q5_results",
             "FILTER_PREFIX=filter_q5",
             f"COUNT_WORDS_AMOUNT={cfg['COUNT_WORDS_QUANTITY']}",
+            f"RESULTS_Q5_QUANTITY={cfg['RESULTS_Q5_QUANTITY']}",
             f"REPLICA_ID={i}",
             "LOG_LEVEL=info",
         ])

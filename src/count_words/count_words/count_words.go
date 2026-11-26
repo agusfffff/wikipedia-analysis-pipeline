@@ -2,7 +2,7 @@ package count_words
 
 import (
 	"log/slog"
-	"sync"
+	"strconv"
 
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
@@ -22,30 +22,23 @@ type CountWordsConfig struct {
 	FilterQ5Quantity int
 }
 
-// partial holds the client's open 2021 queue; the queue itself lives in the
-// broker, so it is reopened on the client's next batch after a restart
-type partial struct {
-	queue2021 middleware.Middleware
-}
-
 type CountWords struct {
-	id              int
-	inputExchange   middleware.Middleware
-	queue2020       middleware.Middleware
-	mu              sync.Mutex
-	clientPartials  map[string]*partial
-	createQueue2021 QueueFactory
+	id               int
+	sumQ5Quantity    int
+	filterQ5Quantity int
+	inputExchange    middleware.Middleware
+	queue2020        middleware.Middleware
+	queue2021        middleware.Middleware
 }
 
-type QueueFactory func(clientId string) (middleware.Middleware, error)
-
-func NewCountWords(config CountWordsConfig, createQueue2021 QueueFactory, inputExchange, queue2020 middleware.Middleware) *CountWords {
+func NewCountWords(config CountWordsConfig, inputExchange, queue2020, queue2021 middleware.Middleware) *CountWords {
 	return &CountWords{
-		id:              config.Id,
-		inputExchange:   inputExchange,
-		queue2020:       queue2020,
-		clientPartials:  make(map[string]*partial),
-		createQueue2021: createQueue2021,
+		id:               config.Id,
+		sumQ5Quantity:    max(config.SumQ5Quantity, 1),
+		filterQ5Quantity: max(config.FilterQ5Quantity, 1),
+		inputExchange:    inputExchange,
+		queue2020:        queue2020,
+		queue2021:        queue2021,
 	}
 }
 
@@ -61,7 +54,17 @@ func (countwords *CountWords) Run() error {
 }
 
 func (countwords *CountWords) handleMessage(msg middleware.Message, ack func(), nack func()) {
-	clientId, origin, items, isEOF, _, err := inner.DeserializeWordsBatch(&msg)
+	if inner.MessageType(&msg) == inner.MsgClientAbort {
+		if err := countwords.forwardAbort(&msg); err != nil {
+			slog.Error("While forwarding ClientAbort", "err", err)
+			nack()
+			return
+		}
+		ack()
+		return
+	}
+
+	clientId, origin, seqNum, items, isEOF, _, err := inner.DeserializeWordsBatchWithSeq(&msg)
 	if err != nil {
 		slog.Error("While deserializing words batch", "client", clientId, "err", err)
 		ack()
@@ -75,7 +78,7 @@ func (countwords *CountWords) handleMessage(msg middleware.Message, ack func(), 
 		return
 	}
 
-	if err := countwords.handleDataMessage(clientId, items); err != nil {
+	if err := countwords.handleDataMessage(clientId, seqNum, items); err != nil {
 		slog.Error("While handling count words batch", "client", clientId, "err", err)
 		nack()
 		return
@@ -83,15 +86,18 @@ func (countwords *CountWords) handleMessage(msg middleware.Message, ack func(), 
 	ack()
 }
 
-func (countwords *CountWords) handleDataMessage(clientId string, items []inner.TokenizedArticle) error {
-	countwords.mu.Lock()
-	defer countwords.mu.Unlock()
-
-	p, err := countwords.getPartial(clientId)
-	if err != nil {
-		return err
+// forwardAbort sends the client's abort to every sum_q5 replica; filter_q5
+// gets it later through the average broadcast.
+func (countwords *CountWords) forwardAbort(msg *middleware.Message) error {
+	for r := 1; r <= countwords.sumQ5Quantity; r++ {
+		if err := countwords.queue2020.SendWithKey(*msg, strconv.Itoa(r)); err != nil {
+			return err
+		}
 	}
+	return nil
+}
 
+func (countwords *CountWords) handleDataMessage(clientId string, seqNum uint32, items []inner.TokenizedArticle) error {
 	var sum2020 uint64
 	var cant2020 uint64
 	var items2021 []inner.CountWordsPair
@@ -112,54 +118,31 @@ func (countwords *CountWords) handleDataMessage(clientId string, items []inner.T
 		}
 	}
 
-	msg, err := inner.SerializeCountWordsSum(clientId, countwords.id, int64(sum2020), int64(cant2020), false, 0)
+	msg, err := inner.SerializeCountWordsSumWithSeq(clientId, countwords.id, seqNum, int64(sum2020), int64(cant2020), false, 0)
 	if err != nil {
 		return err
 	}
-	if err := countwords.queue2020.Send(*msg); err != nil {
+	if err := countwords.queue2020.SendWithKey(*msg, shardKey(seqNum, countwords.sumQ5Quantity)); err != nil {
 		return err
 	}
 
-	msg, err = inner.SerializeCountWordsBatch(clientId, countwords.id, "2021", items2021, false, 0)
+	msg, err = inner.SerializeCountWordsBatchWithSeq(clientId, countwords.id, seqNum, "2021", items2021, false, 0)
 	if err != nil {
 		return err
 	}
-	if err := p.queue2021.Send(*msg); err != nil {
-		return err
-	}
-
-	return nil
+	return countwords.queue2021.SendWithKey(*msg, shardKey(seqNum, countwords.filterQ5Quantity))
 }
 
-// must be called with mu held
-func (countwords *CountWords) getPartial(clientId string) (*partial, error) {
-	p, ok := countwords.clientPartials[clientId]
-	if !ok {
-		queue, err := countwords.createQueue2021(clientId)
-		if err != nil {
-			return nil, err
-		}
-		p = &partial{queue2021: queue}
-		countwords.clientPartials[clientId] = p
-		return p, nil
+// shardKey routes batch seqNum to one of quantity replicas (1-based keys).
+func shardKey(seqNum uint32, quantity int) string {
+	if seqNum == 0 || quantity <= 1 {
+		return "1"
 	}
-	if p.queue2021 == nil {
-		queue, err := countwords.createQueue2021(clientId)
-		if err != nil {
-			return nil, err
-		}
-		p.queue2021 = queue
-	}
-	return p, nil
+	return strconv.Itoa(int((seqNum-1)%uint32(quantity)) + 1)
 }
 
 func (countwords *CountWords) closeAll() {
-	middlewares := []middleware.Middleware{countwords.inputExchange, countwords.queue2020}
-	for _, c := range countwords.clientPartials {
-		if c.queue2021 != nil {
-			middlewares = append(middlewares, c.queue2021)
-		}
-	}
+	middlewares := []middleware.Middleware{countwords.inputExchange, countwords.queue2020, countwords.queue2021}
 
 	for _, m := range middlewares {
 		err := m.Close()
