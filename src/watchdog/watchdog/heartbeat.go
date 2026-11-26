@@ -160,21 +160,17 @@ func (h *Heartbeat) deliverPong(data []byte) {
 	pending.ch <- pong
 }
 
-// runPeer pings one peer every interval until ctx is done.
+// runPeer pings one peer every interval until ctx is done. La resolución
+// ocurre en cada ping: una dirección irresoluble se traduce en un ping
+// perdido y el pinger reintenta en el próximo tick en vez de salir.
 func (h *Heartbeat) runPeer(ctx context.Context, peerID int, addr string) {
 	defer h.wg.Done()
-	peerAddr, err := net.ResolveUDPAddr("udp4", addr)
-	if err != nil {
-		h.logger.Error("unresolvable peer address", "peer_id", peerID, "addr", addr, "err", err)
-		return
-	}
-
 	state := NewPeerState(peerID, h.missedPings)
 	ticker := time.NewTicker(h.interval)
 	defer ticker.Stop()
 
 	for {
-		h.ping(ctx, peerID, peerAddr, &state)
+		h.ping(ctx, peerID, addr, &state)
 		select {
 		case <-ctx.Done():
 			return
@@ -183,9 +179,19 @@ func (h *Heartbeat) runPeer(ctx context.Context, peerID int, addr string) {
 	}
 }
 
-// ping sends one heartbeat and waits for its pong up to the timeout,
-// translating the outcome into peer state events.
-func (h *Heartbeat) ping(ctx context.Context, peerID int, addr *net.UDPAddr, state *PeerState) {
+// ping resolves the peer address, sends one heartbeat and waits for its
+// pong up to the timeout, translating the outcome into peer state events.
+// A resolution failure counts as a missed heartbeat: transient DNS o
+// address errors no deben silenciar la supervisión del peer.
+func (h *Heartbeat) ping(ctx context.Context, peerID int, addr string, state *PeerState) {
+	peerAddr, err := net.ResolveUDPAddr("udp4", addr)
+	if err != nil {
+		h.logger.Warn("unresolvable peer address, counting as missed heartbeat",
+			"peer_id", peerID, "addr", addr, "err", err)
+		h.applyEvents(ctx, state.Miss())
+		return
+	}
+
 	seq := h.seq.Add(1)
 	resp := make(chan protocol.Pong, 1)
 
@@ -200,7 +206,7 @@ func (h *Heartbeat) ping(ctx context.Context, peerID int, addr *net.UDPAddr, sta
 
 	h.logger.Debug("heartbeat sent", eventAttr, "WD_HEARTBEAT", "peer_id", peerID, "seq", seq)
 	payload := protocol.EncodePing(protocol.Ping{Seq: seq, SenderID: uint32(h.selfID)})
-	if _, err := h.conn.WriteToUDP(payload, addr); err != nil {
+	if _, err := h.conn.WriteToUDP(payload, peerAddr); err != nil {
 		h.logger.Warn("ping write failed", "peer_id", peerID, "err", err)
 	}
 
@@ -216,7 +222,10 @@ func (h *Heartbeat) ping(ctx context.Context, peerID int, addr *net.UDPAddr, sta
 	case <-timer.C:
 		events = state.Miss()
 	}
+	h.applyEvents(ctx, events)
+}
 
+func (h *Heartbeat) applyEvents(ctx context.Context, events []PeerEvent) {
 	for _, ev := range events {
 		h.logEvent(ev)
 		h.emit(ctx, ev)

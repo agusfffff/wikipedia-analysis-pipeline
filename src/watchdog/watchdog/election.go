@@ -167,11 +167,15 @@ type electionState struct {
 	okReceived     bool
 	lastReason     string
 
-	// down marca los peers reportados caídos por heartbeats. Un COORDINATOR
-	// de un peer marcado se rechaza: como PeerDown se emite una sola vez
-	// por caída, aceptarlo de nuevo dejaría al cluster atado a un líder
+	// down marca los peers reportados caídos por heartbeats. Un mensaje de
+	// control de un peer marcado se rechaza: como PeerDown se emite una sola
+	// vez por caída, aceptarlo de nuevo dejaría al cluster atado a un líder
 	// muerto. El marcador se limpia con NotifyPeerUp.
 	down map[int]bool
+
+	// lastLeader recuerda el último coordinador no nulo, para que el cambio
+	// posterior a una limpieza (líder 0) reporte OldLeader correcto.
+	lastLeader int
 }
 
 // enterObserver arranca el período de observación anti-flap: no se lanza
@@ -281,9 +285,11 @@ func (s *electionState) handleControl(msg protocol.Control) {
 }
 
 // handleElection answers a lower candidate with OK and, fuera del modo
-// observador y sin elección activa, lanza la propia elección.
+// observador y sin elección activa, lanza la propia elección. Un ELECTION
+// de un peer marcado caído se rechaza: estaría muerto y su mensaje es
+// atrasado.
 func (s *electionState) handleElection(fromID int) {
-	if fromID > s.e.id {
+	if s.down[fromID] || fromID > s.e.id {
 		return
 	}
 	reply := protocol.Control{Type: protocol.OKType, FromID: uint32(s.e.id)}
@@ -298,10 +304,10 @@ func (s *electionState) handleElection(fromID int) {
 }
 
 // handleOK accepts the first OK from a higher peer during an election: the
-// OK timer stops and a COORDINATOR timer starts. OKs duplicados o fuera de
-// elección no reinician timers.
+// OK timer stops and a COORDINATOR timer starts. OKs duplicados, de un peer
+// marcado caído o fuera de elección no reinician timers.
 func (s *electionState) handleOK(fromID int) {
-	if fromID <= s.e.id || !s.electionActive || s.okReceived {
+	if s.down[fromID] || fromID <= s.e.id || !s.electionActive || s.okReceived {
 		return
 	}
 	s.okReceived = true
@@ -375,17 +381,26 @@ func (s *electionState) handlePeerUp(peerID int) {
 }
 
 // setLeader publishes a new coordinator. Clearing the leader (0) never
-// emits a change; a new coordinator emits one without blocking the loop.
+// emits a change, but remembers the outgoing coordinator so the next
+// change reports it as OldLeader; a new coordinator emits one without
+// blocking the loop.
 func (s *electionState) setLeader(newLeader int) {
 	oldLeader := s.e.Leader()
 	if oldLeader == newLeader {
 		return
 	}
-	s.e.leader.Store(int64(newLeader))
 	if newLeader == 0 {
+		if oldLeader != 0 {
+			s.lastLeader = oldLeader
+		}
+		s.e.leader.Store(0)
 		return
 	}
+	s.e.leader.Store(int64(newLeader))
 	change := LeaderChange{OldLeader: oldLeader, NewLeader: newLeader}
+	if oldLeader == 0 {
+		change.OldLeader = s.lastLeader
+	}
 	select {
 	case s.e.leaderChanges <- change:
 	default:

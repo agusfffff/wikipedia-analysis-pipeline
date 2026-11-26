@@ -306,6 +306,38 @@ func TestHeartbeatIgnoresMalformedDatagram(t *testing.T) {
 	writePong(t, connB, addrA, ping.Seq, idB, 2, 1)
 }
 
+func TestHeartbeatUnresolvableAddressCountsAsMisses(t *testing.T) {
+	connA := listenUDP(t)
+	// Puerto fuera de rango: la resolución falla de forma determinista,
+	// sin consultas DNS.
+	const badAddr = "127.0.0.1:99999"
+	hb, cancel, runErr := startHeartbeat(t, connA, 1, 1,
+		map[int]string{2: badAddr}, 2)
+
+	// La falla de resolución se trata como ping perdido: con umbral 2,
+	// primero suspected y luego down.
+	ev := nextEvent(t, hb.Events())
+	if ev.Kind != PeerSuspected || ev.PeerID != 2 || ev.Missed != 1 {
+		t.Fatalf("event = %+v, want suspected id=2 missed=1", ev)
+	}
+	ev = nextEvent(t, hb.Events())
+	if ev.Kind != PeerDown || ev.PeerID != 2 || ev.Missed != 2 {
+		t.Fatalf("event = %+v, want down id=2 missed=2", ev)
+	}
+
+	// Run sigue respondiendo a la cancelación: el pinger reintenta en cada
+	// tick en lugar de haber salido permanente del loop.
+	cancel()
+	select {
+	case err := <-runErr:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() = %v, want context.Canceled", err)
+		}
+	case <-time.After(hbTestDeadline):
+		t.Fatal("Run did not return after cancel")
+	}
+}
+
 func TestHeartbeatStopsOnCancel(t *testing.T) {
 	connA := listenUDP(t)
 	connB := listenUDP(t)

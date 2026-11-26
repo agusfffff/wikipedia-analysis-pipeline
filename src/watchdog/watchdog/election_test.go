@@ -245,6 +245,19 @@ func TestCoordinatorDownTriggersReelection(t *testing.T) {
 
 	waitLeader(t, cluster.nodes[1].e, 2)
 	waitLeader(t, cluster.nodes[2].e, 2)
+
+	// El cambio posterior a la limpieza del líder caído recuerda al líder
+	// anterior: {3 2}, no {0 2}.
+	for _, id := range []int{1, 2} {
+		first := nextLeaderChange(t, cluster.nodes[id].e.LeaderChanges())
+		if first.OldLeader != 0 || first.NewLeader != 3 {
+			t.Fatalf("node %d first change = %+v, want {0 3}", id, first)
+		}
+		second := nextLeaderChange(t, cluster.nodes[id].e.LeaderChanges())
+		if second.OldLeader != 3 || second.NewLeader != 2 {
+			t.Fatalf("node %d second change = %+v, want {3 2}", id, second)
+		}
+	}
 }
 
 func TestCoordinatorFromDownPeerIsRejected(t *testing.T) {
@@ -301,6 +314,73 @@ func TestCoordinatorFromDownPeerIsRejected(t *testing.T) {
 		}
 		<-ticker.C
 	}
+}
+
+func TestStaleOKFromDownPeerIsFenced(t *testing.T) {
+	handler := &captureHandler{}
+	ln2 := listenTCP(t)
+	ln3 := listenTCP(t)
+	peers := map[int]string{
+		2: ln2.Addr().String(),
+		3: ln3.Addr().String(),
+	}
+	node2 := startElectionNode(t, 2, ln2, peers, slog.New(handler))
+	node3 := startElectionNode(t, 3, ln3, peers, slog.New(handler))
+	waitLeader(t, node2.e, 3)
+	waitLeader(t, node3.e, 3)
+
+	// 3 cae; el nodo 2 queda en elección esperando OK de IDs mayores (solo
+	// está 3). Un OK atrasado de 3 no debe aceptarse: el nodo 2 vence su
+	// espera y se autoproclama, sin pasar a esperar un COORDINATOR de 3.
+	node3.cancel()
+	waitRunStopped(t, node3)
+	node2.e.NotifyCoordinatorDown(3)
+	waitLeaderCleared(t, node2.e)
+
+	sendRawControl(t, peers[2], protocol.Control{Type: protocol.OKType, FromID: 3})
+	waitLeader(t, node2.e, 2)
+	if handler.contains("WD_ELECTION_OK_RECV") {
+		t.Fatalf("stale OK from down peer was accepted; output:\n%s", handler.String())
+	}
+}
+
+func TestStaleElectionFromDownPeerIsFenced(t *testing.T) {
+	handler := &captureHandler{}
+	cluster := startElectionCluster(t, []int{1, 2, 3}, slog.New(handler))
+	for _, node := range cluster.nodes {
+		waitLeader(t, node.e, 3)
+	}
+
+	// 1 cae y 2/3 lo marcan caído: 1 no es líder, así que no hay elección.
+	cluster.nodes[1].cancel()
+	waitRunStopped(t, cluster.nodes[1])
+	cluster.nodes[2].e.NotifyCoordinatorDown(1)
+	cluster.nodes[3].e.NotifyCoordinatorDown(1)
+
+	// ELECTION atrasado de 1: no debe responder OK ni iniciar elección.
+	handler.reset()
+	stale := protocol.Control{Type: protocol.ElectionType, FromID: 1}
+	sendRawControl(t, cluster.addrs[2], stale)
+	sendRawControl(t, cluster.addrs[3], stale)
+	select {
+	case <-time.After(2 * elTestTimeout):
+	}
+	if handler.contains("WD_ELECTION_OK_SENT") {
+		t.Fatalf("stale ELECTION from down peer got an OK; output:\n%s", handler.String())
+	}
+	for _, node := range cluster.nodes {
+		if got := node.e.Leader(); got != 3 {
+			t.Fatalf("leader = %d after stale ELECTION, want 3", got)
+		}
+	}
+
+	// Recuperación: NotifyPeerUp limpia el marcador y 1 (revivido) vuelve
+	// a recibir OK de un peer mayor.
+	cluster.nodes[2].e.NotifyPeerUp(1)
+	cluster.nodes[3].e.NotifyPeerUp(1)
+	handler.reset()
+	sendRawControl(t, cluster.addrs[3], stale)
+	waitLogEvent(t, handler, "WD_ELECTION_OK_SENT")
 }
 
 func TestSimultaneousElectionsConverge(t *testing.T) {
@@ -422,6 +502,12 @@ func (h *captureHandler) contains(sub string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return strings.Contains(h.buf.String(), sub)
+}
+
+func (h *captureHandler) reset() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.buf.Reset()
 }
 
 func (h *captureHandler) String() string {
