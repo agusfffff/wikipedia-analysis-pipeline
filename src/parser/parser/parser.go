@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"tp-wikimedia/common/shard"
 
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
@@ -260,10 +261,7 @@ func (p *Parser) publishGroups(clientID string, seqNum uint32, articles []model.
 				return
 			}
 			if class == classQ1 {
-				target := 1
-				if p.resultsQ1Quantity > 1 && seqNum > 0 {
-					target = int((seqNum-1)%uint32(p.resultsQ1Quantity)) + 1
-				}
+				target := shard.Replica(seqNum, p.resultsQ1Quantity)
 				if err := p.queues[class].SendWithKey(*batch, strconv.Itoa(target)); err != nil {
 					errs <- fmt.Errorf("publishing %s batch: %w", class, err)
 				}

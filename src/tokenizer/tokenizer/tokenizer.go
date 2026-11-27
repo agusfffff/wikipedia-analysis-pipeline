@@ -3,6 +3,7 @@ package tokenizer
 import (
 	"log/slog"
 	"strconv"
+	"tp-wikimedia/common/shard"
 
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
@@ -90,10 +91,7 @@ func (t *Tokenizer) forwardBatch(msg *middleware.Message) error {
 		return err
 	}
 	for _, target := range t.targets {
-		replica := 1
-		if seqNum > 0 && target.Quantity > 1 {
-			replica = int((seqNum-1)%uint32(target.Quantity)) + 1
-		}
+		replica := shard.Replica(seqNum, target.Quantity)
 		if err := target.Middleware.SendWithKey(*message, strconv.Itoa(replica)); err != nil {
 			return err
 		}

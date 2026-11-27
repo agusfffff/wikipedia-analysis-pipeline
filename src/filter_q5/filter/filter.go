@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"tp-wikimedia/common/shard"
 
 	"tp-wikimedia/common/appendlog"
 	"tp-wikimedia/common/messageprotocol/inner"
@@ -355,10 +356,7 @@ func (avgfilter *AvgFilter) filterMessage(c *client, clientId string, seqNum uin
 	if err != nil {
 		return err
 	}
-	target := 1
-	if seqNum > 0 && avgfilter.resultsQ5Quantity > 1 {
-		target = int((seqNum-1)%uint32(avgfilter.resultsQ5Quantity)) + 1
-	}
+	target := shard.Replica(seqNum, avgfilter.resultsQ5Quantity)
 	if err := avgfilter.resultsQueue.SendWithKey(*msg, strconv.Itoa(target)); err != nil {
 		return err
 	}

@@ -3,6 +3,7 @@ package count_words
 import (
 	"log/slog"
 	"strconv"
+	"tp-wikimedia/common/shard"
 
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
@@ -135,10 +136,7 @@ func (countwords *CountWords) handleDataMessage(clientId string, seqNum uint32, 
 
 // shardKey routes batch seqNum to one of quantity replicas (1-based keys).
 func shardKey(seqNum uint32, quantity int) string {
-	if seqNum == 0 || quantity <= 1 {
-		return "1"
-	}
-	return strconv.Itoa(int((seqNum-1)%uint32(quantity)) + 1)
+	return strconv.Itoa(shard.Replica(seqNum, quantity))
 }
 
 func (countwords *CountWords) closeAll() {

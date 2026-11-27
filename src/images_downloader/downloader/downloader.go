@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"sync"
 	"time"
+	"tp-wikimedia/common/shard"
 
 	"tp-wikimedia/common/messageprotocol/external"
 	"tp-wikimedia/common/messageprotocol/inner"
@@ -209,10 +210,7 @@ func (downloader *Downloader) handleDataMessage(clientId string, origin int, seq
 	if err != nil {
 		return err
 	}
-	target := 1
-	if seqNum > 0 && downloader.resultsQ2Quantity > 1 {
-		target = int((seqNum-1)%uint32(downloader.resultsQ2Quantity)) + 1
-	}
+	target := shard.Replica(seqNum, downloader.resultsQ2Quantity)
 	return downloader.resultsQueue.SendWithKey(*msg, strconv.Itoa(target))
 }
 
