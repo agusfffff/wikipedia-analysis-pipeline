@@ -11,6 +11,7 @@ import (
 
 	"tp-wikimedia/common/appendlog"
 	"tp-wikimedia/common/binio"
+	"tp-wikimedia/common/clientstate"
 	"tp-wikimedia/common/state"
 )
 
@@ -31,13 +32,14 @@ type Result struct {
 }
 
 type clientState struct {
-	seen      map[uint32]struct{}
+	seen      *clientstate.IntervalSet
 	manifests map[string]uint32 // origin -> batches with data it sent
 }
 
 type Log struct {
 	mu        sync.Mutex
 	upstreams int
+	replicas  int
 	records   *appendlog.Log
 	finished  *state.ExpiringSet
 	clients   map[string]*clientState
@@ -45,15 +47,15 @@ type Log struct {
 
 // replays the log, calling apply with every saved effect in the order
 // it was saved
-func Open(dir string, upstreams int, apply func(client string, effect []byte)) (*Log, error) {
+func Open(dir string, upstreams, replicas int, apply func(client string, effect []byte)) (*Log, error) {
 	finished, err := state.NewExpiringSet(filepath.Join(dir, finishedFile), state.DefaultEntryTTL)
 
 	if err != nil {
 		return nil, err
 	}
 
-	l := &Log{upstreams: upstreams, records: appendlog.New(dir), finished: finished, clients: make(map[string]*clientState)}
-	clients, err := l.records.Clients()
+	log := &Log{upstreams: upstreams, replicas: replicas, records: appendlog.New(dir), finished: finished, clients: make(map[string]*clientState)}
+	clients, err := log.records.Clients()
 
 	if err != nil {
 		return nil, err
@@ -62,14 +64,14 @@ func Open(dir string, upstreams int, apply func(client string, effect []byte)) (
 	for _, client := range clients {
 		if finished.Has(client) {
 			// died between the finishing and dropping the log in Finish
-			if err := l.records.Drop(client); err != nil {
+			if err := log.records.Drop(client); err != nil {
 				return nil, fmt.Errorf("dropping finished client %s: %w", client, err)
 			}
 			continue
 		}
 
-		c := l.client(client)
-		err := l.records.ForEach(client, func(record []byte) error {
+		c := log.client(client)
+		err := log.records.ForEach(client, func(record []byte) error {
 			return c.replay(client, record, apply)
 		})
 
@@ -77,102 +79,104 @@ func Open(dir string, upstreams int, apply func(client string, effect []byte)) (
 			return nil, fmt.Errorf("replaying client %s: %w", client, err)
 		}
 	}
-	return l, nil
+	return log, nil
 }
 
 // saves batch k of client with its effect
-func (l *Log) Batch(client string, k uint32, effect []byte) (Result, error) {
+func (log *Log) Batch(client string, k uint32, effect []byte) (Result, error) {
+	if k == 0 {
+		return Result{}, fmt.Errorf("batch of client %s without k: it cannot be deduplicated", client)
+	}
 	w := binio.NewWriter()
 	w.WriteByte(batchRecord)
 	w.WriteUint32(k)
 	w.WriteBytes(effect)
 
-	return l.save(client, w.Bytes(),
+	return log.save(client, w.Bytes(),
 		func(c *clientState) bool { return c.hasBatch(k) },
 		func(c *clientState) { c.markBatch(k) })
 }
 
 // saves that origin sent n batches
-func (l *Log) Manifest(client, origin string, n uint32) (Result, error) {
+func (log *Log) Manifest(client, origin string, n uint32) (Result, error) {
 	w := binio.NewWriter()
 	w.WriteByte(manifestRecord)
 	w.WriteString(origin)
 	w.WriteUint32(n)
 
-	return l.save(client, w.Bytes(),
+	return log.save(client, w.Bytes(),
 		func(c *clientState) bool { return c.hasManifest(origin) },
 		func(c *clientState) { c.markManifest(origin, n) })
 }
 
 // appends record unless the client is finished or duplicate
 // marks only after the record is on disk: if append fails -> returns error
-func (l *Log) save(client string, record []byte, saved func(*clientState) bool, mark func(*clientState)) (Result, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+func (log *Log) save(client string, record []byte, saved func(*clientState) bool, mark func(*clientState)) (Result, error) {
+	log.mu.Lock()
+	defer log.mu.Unlock()
 
-	if l.finished.Has(client) {
+	if log.finished.Has(client) {
 		return Result{Duplicate: true}, nil
 	}
-	c := l.client(client)
+	c := log.client(client)
 
 	if saved(c) {
-		return l.result(c, true), nil
+		return log.result(c, true), nil
 	}
 
-	if err := l.records.Append(client, record); err != nil {
+	if err := log.records.Append(client, record); err != nil {
 		return Result{}, err
 	}
 	mark(c)
-	return l.result(c, false), nil
+	return log.result(c, false), nil
 }
 
 // deletes client once its result was published (and confirmed) or client abort
 // client added to finished: if log isnt dropped, Open drops it
 // if the tombstone cannot be saved -> return err
-func (l *Log) Finish(client string) error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+func (log *Log) Finish(client string) error {
+	log.mu.Lock()
+	defer log.mu.Unlock()
 
-	if err := l.finished.AddPersisted(client); err != nil {
+	if err := log.finished.AddPersisted(client); err != nil {
 		return fmt.Errorf("saving tombstone of client %s: %w", client, err)
 	}
 
-	delete(l.clients, client)
-	return l.records.Drop(client)
+	delete(log.clients, client)
+	return log.records.Drop(client)
 }
 
 // releases the open files
-func (l *Log) Close() error {
-	return l.records.Close()
+func (log *Log) Close() error {
+	return log.records.Close()
 }
 
-func (l *Log) client(client string) *clientState {
-	c, ok := l.clients[client]
+func (log *Log) client(client string) *clientState {
+	c, ok := log.clients[client]
 
 	if !ok {
-		c = &clientState{seen: make(map[uint32]struct{}), manifests: make(map[string]uint32)}
-		l.clients[client] = c
+		c = &clientState{seen: clientstate.NewIntervalSet(log.replicas), manifests: make(map[string]uint32)}
+		log.clients[client] = c
 	}
 	return c
 }
 
-func (l *Log) result(c *clientState, duplicate bool) Result {
+func (log *Log) result(c *clientState, duplicate bool) Result {
 	var expected uint32
 
 	for _, n := range c.manifests {
 		expected += n
 	}
-	complete := len(c.manifests) == l.upstreams && uint32(len(c.seen)) == expected
+	complete := len(c.manifests) == log.upstreams && c.seen.Count() == expected
 	return Result{Duplicate: duplicate, Complete: complete}
 }
 
 func (c *clientState) hasBatch(k uint32) bool {
-	_, ok := c.seen[k]
-	return ok
+	return c.seen.Contains(k)
 }
 
 func (c *clientState) markBatch(k uint32) {
-	c.seen[k] = struct{}{}
+	c.seen.Add(k)
 }
 
 func (c *clientState) hasManifest(origin string) bool {

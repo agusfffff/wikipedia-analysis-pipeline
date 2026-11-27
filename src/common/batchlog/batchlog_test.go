@@ -14,11 +14,17 @@ const client = "gateway_1:client_1"
 
 type applied struct{ client, effect string }
 
-// open opens the log in dir and returns it with the effects Open replayed.
+// open opens the log in dir for a node that receives every k (replicas 1)
+// and returns it with the effects Open replayed.
 func open(t *testing.T, dir string, upstreams int) (*Log, []applied) {
 	t.Helper()
+	return openReplica(t, dir, upstreams, 1)
+}
+
+func openReplica(t *testing.T, dir string, upstreams, replicas int) (*Log, []applied) {
+	t.Helper()
 	var replayed []applied
-	l, err := Open(dir, upstreams, func(c string, effect []byte) { replayed = append(replayed, applied{c, string(effect)}) })
+	l, err := Open(dir, upstreams, replicas, func(c string, effect []byte) { replayed = append(replayed, applied{c, string(effect)}) })
 	if err != nil {
 		t.Fatalf("Open failed: %v", err)
 	}
@@ -215,5 +221,37 @@ func TestFinishKeepsLogWhenTombstoneIsNotSaved(t *testing.T) {
 	}
 	if clients, _ := appendlog.New(dir).Clients(); len(clients) != 0 {
 		t.Fatalf("logs left on disk for %q", clients)
+	}
+}
+
+// Replica 2 of 3 gets k = 2, 5, 8 from one parser that reported 3 batches:
+// the sharded k count as 3 distinct batches and close the client, also after
+// reopening.
+func TestShardedReplicaCountsItsOwnBatches(t *testing.T) {
+	dir := t.TempDir()
+	l, _ := openReplica(t, dir, 1, 3)
+	manifest(t, l, "parser_1", 3)
+	batch(t, l, 2, "a")
+	batch(t, l, 5, "b")
+	if res := batch(t, l, 5, "b"); !res.Duplicate {
+		t.Fatal("repeated Batch(5) did not report Duplicate")
+	}
+	if res := batch(t, l, 8, "c"); !res.Complete {
+		t.Fatalf("Batch(8) = %+v, want Complete", res)
+	}
+	l.Close()
+
+	reopened, _ := openReplica(t, dir, 1, 3)
+	if res := batch(t, reopened, 8, "c"); !res.Duplicate || !res.Complete {
+		t.Fatalf("Batch(8) after reopening = %+v, want Duplicate and Complete", res)
+	}
+}
+
+// k = 0 means a message without seq: it cannot be deduplicated, so Batch
+// refuses it instead of saving it again on every redelivery.
+func TestBatchWithoutKIsRejected(t *testing.T) {
+	l, _ := open(t, t.TempDir(), 1)
+	if _, err := l.Batch(client, 0, []byte("a")); err == nil {
+		t.Fatal("Batch(0) returned nil")
 	}
 }
