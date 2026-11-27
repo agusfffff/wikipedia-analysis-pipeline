@@ -3,7 +3,9 @@ package appendlog
 import (
 	"encoding/binary"
 	"os"
+	"path/filepath"
 	"reflect"
+	"sort"
 	"testing"
 )
 
@@ -145,3 +147,60 @@ func TestRepairsTruncatedTrailingRecordOnRestart(t *testing.T) {
 	_ = cr2.Drop(clientID)
 }
 
+
+func TestClientsListsOnlyClientsWithRecordsAfterRestart(t *testing.T) {
+	dir := t.TempDir()
+	cr := New(dir)
+	// Windows cannot remove the temp dir while the files are open
+	t.Cleanup(func() { cr.Close() })
+	for _, clientID := range []string{"gateway_1:a", "gateway_2:b", "gateway_1:dropped"} {
+		if err := cr.Append(clientID, []byte("record")); err != nil {
+			t.Fatalf("Append(%q) failed: %v", clientID, err)
+		}
+	}
+	if err := cr.Drop("gateway_1:dropped"); err != nil {
+		t.Fatalf("Drop failed: %v", err)
+	}
+
+	got, err := New(dir).Clients()
+	if err != nil {
+		t.Fatalf("Clients failed: %v", err)
+	}
+	sort.Strings(got)
+	want := []string{"gateway_1:a", "gateway_2:b"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Clients() = %q, want %q", got, want)
+	}
+}
+
+func TestClientsOfMissingDirIsEmpty(t *testing.T) {
+	got, err := New(filepath.Join(t.TempDir(), "missing")).Clients()
+	if err != nil || len(got) != 0 {
+		t.Fatalf("Clients() = %q, %v; want no clients and no error", got, err)
+	}
+}
+
+// A failed write must not leave the client stuck: bufio.Writer keeps returning
+// its first error, so without reopening the file every later Append would fail
+// and the node would nack and get the same batch back forever.
+func TestAppendRecoversAfterAFailedWrite(t *testing.T) {
+	cr := New(t.TempDir())
+	t.Cleanup(func() { cr.Close() })
+	clientID := "gateway_1:client_1"
+	if err := cr.Append(clientID, []byte("first")); err != nil {
+		t.Fatalf("Append failed: %v", err)
+	}
+	// an I/O error under the open file
+	cr.files[clientID].f.Close()
+	if err := cr.Append(clientID, []byte("lost")); err == nil {
+		t.Fatal("Append into a closed file returned nil")
+	}
+
+	if err := cr.Append(clientID, []byte("second")); err != nil {
+		t.Fatalf("Append after a failed write: %v", err)
+	}
+	want := [][]byte{[]byte("first"), []byte("second")}
+	if got := collectRecords(t, cr, clientID); !reflect.DeepEqual(got, want) {
+		t.Fatalf("got records %q, want %q", got, want)
+	}
+}

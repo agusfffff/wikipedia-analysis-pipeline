@@ -66,3 +66,37 @@ func TestExpiringSetRemove(t *testing.T) {
 		t.Fatalf("expected file removed after last entry removed, got err=%v", err)
 	}
 }
+
+// If the set cannot be saved, AddPersisted reports it and leaves id out, so
+// the caller can retry instead of trusting an entry that only lives in memory.
+func TestAddPersistedFailsAndLeavesIDOutWhenItCannotSave(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "set.bin")
+	s, err := NewExpiringSet(path, time.Minute)
+	if err != nil {
+		t.Fatalf("NewExpiringSet failed: %v", err)
+	}
+	// a directory where the file goes makes the save fail
+	if err := os.Mkdir(path, 0o755); err != nil {
+		t.Fatalf("blocking the set file: %v", err)
+	}
+	if err := s.AddPersisted("client"); err == nil {
+		t.Fatal("AddPersisted returned nil without saving")
+	}
+	if s.Has("client") {
+		t.Fatal("client stayed in the set although it was not saved")
+	}
+
+	if err := os.Remove(path); err != nil {
+		t.Fatalf("unblocking the set file: %v", err)
+	}
+	if err := s.AddPersisted("client"); err != nil {
+		t.Fatalf("AddPersisted failed: %v", err)
+	}
+	reloaded, err := NewExpiringSet(path, time.Minute)
+	if err != nil {
+		t.Fatalf("reloading failed: %v", err)
+	}
+	if !reloaded.Has("client") {
+		t.Fatal("client not saved to disk")
+	}
+}

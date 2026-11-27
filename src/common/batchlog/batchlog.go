@@ -1,0 +1,218 @@
+// commit log of a stateful node
+// for each client it saves every batch k together with its effect in a
+// single record before the node acks, drops repeated k, tells when the
+// client is complete (manifest closure) and replays everything after a restart
+package batchlog
+
+import (
+	"fmt"
+	"path/filepath"
+	"sync"
+
+	"tp-wikimedia/common/appendlog"
+	"tp-wikimedia/common/binio"
+	"tp-wikimedia/common/state"
+)
+
+// byte type record
+const (
+	// applied batch: B + batch number + effect
+	batchRecord byte = 'B'
+	// origen sent n batches: M + origen + n
+	manifestRecord byte = 'M'
+)
+
+// finished keeps the finished clients for state.DefaultEntryTTL
+const finishedFile = "finished.bin"
+
+type Result struct {
+	Duplicate bool
+	Complete  bool
+}
+
+type clientState struct {
+	seen      map[uint32]struct{}
+	manifests map[string]uint32 // origin -> batches with data it sent
+}
+
+type Log struct {
+	mu        sync.Mutex
+	upstreams int
+	records   *appendlog.Log
+	finished  *state.ExpiringSet
+	clients   map[string]*clientState
+}
+
+// replays the log, calling apply with every saved effect in the order
+// it was saved
+func Open(dir string, upstreams int, apply func(client string, effect []byte)) (*Log, error) {
+	finished, err := state.NewExpiringSet(filepath.Join(dir, finishedFile), state.DefaultEntryTTL)
+
+	if err != nil {
+		return nil, err
+	}
+
+	l := &Log{upstreams: upstreams, records: appendlog.New(dir), finished: finished, clients: make(map[string]*clientState)}
+	clients, err := l.records.Clients()
+
+	if err != nil {
+		return nil, err
+	}
+
+	for _, client := range clients {
+		if finished.Has(client) {
+			// died between the finishing and dropping the log in Finish
+			if err := l.records.Drop(client); err != nil {
+				return nil, fmt.Errorf("dropping finished client %s: %w", client, err)
+			}
+			continue
+		}
+
+		c := l.client(client)
+		err := l.records.ForEach(client, func(record []byte) error {
+			return c.replay(client, record, apply)
+		})
+
+		if err != nil {
+			return nil, fmt.Errorf("replaying client %s: %w", client, err)
+		}
+	}
+	return l, nil
+}
+
+// saves batch k of client with its effect
+func (l *Log) Batch(client string, k uint32, effect []byte) (Result, error) {
+	w := binio.NewWriter()
+	w.WriteByte(batchRecord)
+	w.WriteUint32(k)
+	w.WriteBytes(effect)
+
+	return l.save(client, w.Bytes(),
+		func(c *clientState) bool { return c.hasBatch(k) },
+		func(c *clientState) { c.markBatch(k) })
+}
+
+// saves that origin sent n batches
+func (l *Log) Manifest(client, origin string, n uint32) (Result, error) {
+	w := binio.NewWriter()
+	w.WriteByte(manifestRecord)
+	w.WriteString(origin)
+	w.WriteUint32(n)
+
+	return l.save(client, w.Bytes(),
+		func(c *clientState) bool { return c.hasManifest(origin) },
+		func(c *clientState) { c.markManifest(origin, n) })
+}
+
+// appends record unless the client is finished or duplicate
+// marks only after the record is on disk: if append fails -> returns error
+func (l *Log) save(client string, record []byte, saved func(*clientState) bool, mark func(*clientState)) (Result, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.finished.Has(client) {
+		return Result{Duplicate: true}, nil
+	}
+	c := l.client(client)
+
+	if saved(c) {
+		return l.result(c, true), nil
+	}
+
+	if err := l.records.Append(client, record); err != nil {
+		return Result{}, err
+	}
+	mark(c)
+	return l.result(c, false), nil
+}
+
+// deletes client once its result was published (and confirmed) or client abort
+// client added to finished: if log isnt dropped, Open drops it
+// if the tombstone cannot be saved -> return err
+func (l *Log) Finish(client string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if err := l.finished.AddPersisted(client); err != nil {
+		return fmt.Errorf("saving tombstone of client %s: %w", client, err)
+	}
+
+	delete(l.clients, client)
+	return l.records.Drop(client)
+}
+
+// releases the open files
+func (l *Log) Close() error {
+	return l.records.Close()
+}
+
+func (l *Log) client(client string) *clientState {
+	c, ok := l.clients[client]
+
+	if !ok {
+		c = &clientState{seen: make(map[uint32]struct{}), manifests: make(map[string]uint32)}
+		l.clients[client] = c
+	}
+	return c
+}
+
+func (l *Log) result(c *clientState, duplicate bool) Result {
+	var expected uint32
+
+	for _, n := range c.manifests {
+		expected += n
+	}
+	complete := len(c.manifests) == l.upstreams && uint32(len(c.seen)) == expected
+	return Result{Duplicate: duplicate, Complete: complete}
+}
+
+func (c *clientState) hasBatch(k uint32) bool {
+	_, ok := c.seen[k]
+	return ok
+}
+
+func (c *clientState) markBatch(k uint32) {
+	c.seen[k] = struct{}{}
+}
+
+func (c *clientState) hasManifest(origin string) bool {
+	_, ok := c.manifests[origin]
+	return ok
+}
+
+func (c *clientState) markManifest(origin string, n uint32) {
+	c.manifests[origin] = n
+}
+
+func (c *clientState) replay(client string, record []byte, apply func(string, []byte)) error {
+	r := binio.NewReader(record)
+
+	switch recordType := r.ReadByte(); recordType {
+
+	case batchRecord:
+		k := r.ReadUint32()
+		effect := r.ReadBytes()
+
+		if r.Err() != nil {
+			return r.Err()
+		}
+
+		c.markBatch(k)
+		apply(client, effect)
+
+	case manifestRecord:
+		origin := r.ReadString()
+		n := r.ReadUint32()
+
+		if r.Err() != nil {
+			return r.Err()
+		}
+
+		c.markManifest(origin, n)
+
+	default:
+		return fmt.Errorf("unknown record type %q", recordType)
+	}
+
+	return nil
+}

@@ -9,12 +9,16 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
-// log keeps each client's binary records in a file on disk
-// so records survive process restarts and trailing partial writes from abrupt crashes
-// are safely repaired before new records are appended or read.
+// log keeps clients binary records in a file on disk
+// so records survive process restarts and writes failures
+// from abrupt crashes are repaired before new records
+
+const filePrefix = "client_record_"
+const fileSuffix = ".bin"
 
 type file struct {
 	f *os.File
@@ -36,7 +40,33 @@ func New(dir string) *Log {
 
 func (s *Log) filePath(clientID string) string {
 	encoded := hex.EncodeToString([]byte(clientID))
-	return filepath.Join(s.dir, "client_record_"+encoded+".bin")
+	return filepath.Join(s.dir, filePrefix+encoded+fileSuffix)
+}
+
+// returns the clients that have a record file on disk
+// missing directory means no clients
+func (s *Log) Clients() ([]string, error) {
+	entries, err := os.ReadDir(s.dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var clients []string
+	for _, entry := range entries {
+		rest, hasPrefix := strings.CutPrefix(entry.Name(), filePrefix)
+		encoded, hasSuffix := strings.CutSuffix(rest, fileSuffix)
+		if entry.IsDir() || !hasPrefix || !hasSuffix {
+			continue
+		}
+		decoded, err := hex.DecodeString(encoded)
+		if err != nil {
+			continue
+		}
+		clients = append(clients, string(decoded))
+	}
+	return clients, nil
 }
 
 // repairFile scans the record headers in f and truncates any incomplete trailing
@@ -107,6 +137,7 @@ func (s *Log) openForAppendLocked(clientID string) (*file, error) {
 }
 
 // Append adds a record at the end of clientID's file and flushes it to the OS.
+// if it fails the file is closed and deleted
 func (s *Log) Append(clientID string, record []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -115,13 +146,22 @@ func (s *Log) Append(clientID string, record []byte) error {
 	if err != nil {
 		return err
 	}
-	if err := binary.Write(sf.w, binary.BigEndian, uint32(len(record))); err != nil {
+	if err := writeRecord(sf.w, record); err != nil {
+		_ = sf.f.Close()
+		delete(s.files, clientID)
 		return err
 	}
-	if _, err := sf.w.Write(record); err != nil {
+	return nil
+}
+
+func writeRecord(w *bufio.Writer, record []byte) error {
+	if err := binary.Write(w, binary.BigEndian, uint32(len(record))); err != nil {
 		return err
 	}
-	return sf.w.Flush()
+	if _, err := w.Write(record); err != nil {
+		return err
+	}
+	return w.Flush()
 }
 
 // ForEach calls fn with every complete record of clientID, reopening the deterministic
@@ -185,4 +225,17 @@ func (s *Log) Drop(clientID string) error {
 		return err
 	}
 	return closeErr
+}
+
+// closes every open file
+func (s *Log) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var errs []error
+	for _, sf := range s.files {
+		errs = append(errs, sf.f.Close())
+	}
+	s.files = make(map[string]*file)
+	return errors.Join(errs...)
 }

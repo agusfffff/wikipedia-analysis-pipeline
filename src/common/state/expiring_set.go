@@ -114,6 +114,27 @@ func (s *ExpiringSet) Add(id string) bool {
 	return !alreadyActive
 }
 
+// if saving fails, id is left out of the set and the error is returned,
+// so the caller can retry
+func (s *ExpiringSet) AddPersisted(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := s.now()
+	s.cleanExpiredLocked(now.UnixNano())
+	previous, wasActive := s.entries[id]
+	s.entries[id] = now.Add(s.ttl).UnixNano()
+	if err := s.persistLocked(); err != nil {
+		if wasActive {
+			s.entries[id] = previous
+		} else {
+			delete(s.entries, id)
+		}
+		return err
+	}
+	return nil
+}
+
 // Has reports whether id is present and has not expired yet.
 func (s *ExpiringSet) Has(id string) bool {
 	s.mu.Lock()

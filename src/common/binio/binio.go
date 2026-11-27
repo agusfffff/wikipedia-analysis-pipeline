@@ -62,6 +62,11 @@ func (w *Writer) WriteString(s string) {
 	w.buf = append(w.buf, s...)
 }
 
+func (w *Writer) WriteBytes(b []byte) {
+	w.WriteUint32(uint32(len(b)))
+	w.buf = append(w.buf, b...)
+}
+
 func (w *Writer) WriteStringSlice(slice []string) {
 	w.WriteUint32(uint32(len(slice)))
 	for _, s := range slice {
@@ -206,6 +211,17 @@ func (r *Reader) ReadString() string {
 	s := string(r.data[r.offset : r.offset+n])
 	r.offset += n
 	return s
+}
+
+// ReadBytes returns a subslice of the data, without copying it.
+func (r *Reader) ReadBytes() []byte {
+	n := r.ReadCount()
+	if r.err != nil {
+		return nil
+	}
+	b := r.data[r.offset : r.offset+n]
+	r.offset += n
+	return b
 }
 
 func (r *Reader) ReadStringSlice() []string {
