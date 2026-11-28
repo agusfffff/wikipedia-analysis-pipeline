@@ -217,7 +217,6 @@ def build_services(cfg):
             "Q1_QUEUE=q1_results",
             "Q2_QUEUE=Bio",
             "Q3_QUEUE=Abstract",
-            "CONTROL_EXCHANGE=parser_control",
             f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             f"RESULTS_Q1_QUANTITY={cfg['RESULTS_Q1_QUANTITY']}",
             f"REPLICA_ID={i}",
@@ -227,7 +226,6 @@ def build_services(cfg):
         services[f"results_q1_{i}"] = node("results_q1", RABBIT_ENV + [
             "Q1_QUEUE=q1_results",
             "RESULTS_EXCHANGE=results",
-            "CONTROL_EXCHANGE=q1_control",
             f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             f"RESULTS_QUANTITY={cfg['RESULTS_Q1_QUANTITY']}",
             f"REPLICA_ID={i}",

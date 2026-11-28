@@ -110,7 +110,6 @@ services:
       - Q1_QUEUE=q1_results
       - Q2_QUEUE=Bio
       - Q3_QUEUE=Abstract
-      - CONTROL_EXCHANGE=parser_control
       - REPLICA_ID=1
     depends_on:
       rabbitmq:
@@ -132,7 +131,6 @@ services:
       - RABBIT_PORT=5672
       - Q1_QUEUE=q1_results
       - RESULTS_EXCHANGE=results
-      - CONTROL_EXCHANGE=q1_control
       - PARSER_QUANTITY=1
       - RESULTS_QUANTITY=1
       - REPLICA_ID=1

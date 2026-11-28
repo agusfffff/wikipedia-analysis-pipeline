@@ -112,7 +112,6 @@ services:
       - Q1_QUEUE=q1_results
       - Q2_QUEUE=Bio
       - Q3_QUEUE=Abstract
-      - CONTROL_EXCHANGE=parser_control
       - REPLICA_ID=1
     depends_on:
       rabbitmq:
@@ -136,7 +135,6 @@ services:
       - Q1_QUEUE=q1_results
       - Q2_QUEUE=Bio
       - Q3_QUEUE=Abstract
-      - CONTROL_EXCHANGE=parser_control
       - REPLICA_ID=2
     depends_on:
       rabbitmq:
@@ -160,7 +158,6 @@ services:
       - Q1_QUEUE=q1_results
       - Q2_QUEUE=Bio
       - Q3_QUEUE=Abstract
-      - CONTROL_EXCHANGE=parser_control
       - REPLICA_ID=3
     depends_on:
       rabbitmq:
@@ -182,7 +179,6 @@ services:
       - RABBIT_PORT=5672
       - Q1_QUEUE=q1_results
       - RESULTS_EXCHANGE=results
-      - CONTROL_EXCHANGE=q1_control
       - PARSER_QUANTITY=3
       - RESULTS_QUANTITY=2
       - REPLICA_ID=1
@@ -206,7 +202,6 @@ services:
       - RABBIT_PORT=5672
       - Q1_QUEUE=q1_results
       - RESULTS_EXCHANGE=results
-      - CONTROL_EXCHANGE=q1_control
       - PARSER_QUANTITY=3
       - RESULTS_QUANTITY=2
       - REPLICA_ID=2
