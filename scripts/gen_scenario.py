@@ -48,7 +48,7 @@ DEFAULTS = {
     "CHAOS_INTERVAL": "15s",
     "CHAOS_INITIAL_DELAY": "10s",
     "CHAOS_COOLDOWN": "30s",
-    "CHAOS_SIGNAL": "SIGTERM",
+    "CHAOS_SIGNAL": "SIGKILL",
     "CHAOS_TARGETS": "",
     "CHAOS_EXCLUDE": "rabbitmq,client,chaos_monkey",
 }

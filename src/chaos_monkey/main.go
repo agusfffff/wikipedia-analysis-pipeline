@@ -70,7 +70,7 @@ func loadConfig() (AppConfig, error) {
 		return AppConfig{}, fmt.Errorf("CHAOS_COOLDOWN must be a non-negative duration (e.g. 30s), got %q", cooldownStr)
 	}
 
-	signalName := getEnvOrDefault("CHAOS_SIGNAL", "SIGTERM")
+	signalName := getEnvOrDefault("CHAOS_SIGNAL", "SIGKILL")
 	controlPort := getEnvOrDefault("CHAOS_CONTROL_PORT", "9090")
 
 	targets := splitCSV(os.Getenv("CHAOS_TARGETS"))

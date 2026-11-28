@@ -39,7 +39,7 @@ type ChaosMonkey struct {
 
 func NewChaosMonkey(dockerClient *docker.Client, config Config) *ChaosMonkey {
 	if config.Signal == "" {
-		config.Signal = "SIGTERM"
+		config.Signal = "SIGKILL"
 	}
 	return &ChaosMonkey{
 		dockerClient: dockerClient,

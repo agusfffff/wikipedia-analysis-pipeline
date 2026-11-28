@@ -1548,7 +1548,7 @@ services:
       - CHAOS_INTERVAL=1s
       - CHAOS_INITIAL_DELAY=1s
       - CHAOS_COOLDOWN=4s
-      - CHAOS_SIGNAL=SIGTERM
+      - CHAOS_SIGNAL=SIGKILL
       - CHAOS_CONTROL_PORT=9090
       - CHAOS_EXCLUDE=rabbitmq,client,chaos_monkey,watcher
     healthcheck:
