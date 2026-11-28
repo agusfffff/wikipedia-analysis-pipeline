@@ -2,7 +2,6 @@ package main
 
 import (
 	"errors"
-	"fmt"
 	"log/slog"
 	"os"
 	"strconv"
@@ -10,6 +9,7 @@ import (
 	"tp-wikimedia/common/logging"
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/ready"
+	"tp-wikimedia/common/state"
 	"tp-wikimedia/parser/parser"
 )
 
@@ -21,7 +21,6 @@ type Config struct {
 	Q1Queue           string
 	Q2Queue           string
 	Q3Queue           string
-	ControlExchange   string
 	ParserQuantity    int
 	ResultsQ1Quantity int
 }
@@ -62,11 +61,6 @@ func loadConfig() (Config, error) {
 		return Config{}, errors.New("Q3_QUEUE environment variable is required")
 	}
 
-	controlExchange := os.Getenv("CONTROL_EXCHANGE")
-	if controlExchange == "" {
-		return Config{}, errors.New("CONTROL_EXCHANGE environment variable is required")
-	}
-
 	parserQty := 1
 	if v := os.Getenv("PARSER_QUANTITY"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
@@ -88,18 +82,17 @@ func loadConfig() (Config, error) {
 		Q1Queue:           q1Queue,
 		Q2Queue:           q2Queue,
 		Q3Queue:           q3Queue,
-		ControlExchange:   controlExchange,
 		ParserQuantity:    parserQty,
 		ResultsQ1Quantity: resultsQ1Qty,
 	}, nil
 }
 
-func createMiddlewares(config Config) (middleware.Middleware, [parser.ClassCount]middleware.Middleware, middleware.Middleware, error) {
+func createMiddlewares(config Config) (middleware.Middleware, [parser.ClassCount]middleware.Middleware, error) {
 	connSettings := middleware.ConnSettings{Hostname: config.MomHost, Port: config.MomPort}
 
 	inputQueue, err := middleware.CreateExchangeMiddleware(config.InputQueue, []string{strconv.Itoa(config.Id)}, connSettings)
 	if err != nil {
-		return nil, [parser.ClassCount]middleware.Middleware{}, nil, err
+		return nil, [parser.ClassCount]middleware.Middleware{}, err
 	}
 
 	var queues [parser.ClassCount]middleware.Middleware
@@ -119,22 +112,12 @@ func createMiddlewares(config Config) (middleware.Middleware, [parser.ClassCount
 					q.Close()
 				}
 			}
-			return nil, [parser.ClassCount]middleware.Middleware{}, nil, err
+			return nil, [parser.ClassCount]middleware.Middleware{}, err
 		}
 		queues[i] = queue
 	}
 
-	controlQueue := fmt.Sprintf("%s_%d", config.ControlExchange, config.Id)
-	controlExchange, err := middleware.CreateFanoutExchangeMiddleware(config.ControlExchange, controlQueue, connSettings)
-	if err != nil {
-		inputQueue.Close()
-		for _, q := range queues {
-			q.Close()
-		}
-		return nil, [parser.ClassCount]middleware.Middleware{}, nil, err
-	}
-
-	return inputQueue, queues, controlExchange, nil
+	return inputQueue, queues, nil
 }
 
 func run() int {
@@ -149,7 +132,7 @@ func run() int {
 		return 1
 	}
 
-	inputQueue, queues, controlExchange, err := createMiddlewares(config)
+	inputQueue, queues, err := createMiddlewares(config)
 	if err != nil {
 		slog.Error("While creating middlewares", "err", err)
 		return 1
@@ -158,12 +141,17 @@ func run() int {
 	for _, q := range queues {
 		defer q.Close()
 	}
-	defer controlExchange.Close()
 
-	slog.Info("node started", "input", config.InputQueue, "q1_queue", config.Q1Queue, "q2_queue", config.Q2Queue, "q3_queue", config.Q3Queue, "control", config.ControlExchange)
+	p, err := parser.New(queues, state.ResolveDir("parser", config.Id), config.Id, config.ParserQuantity, config.ResultsQ1Quantity)
+	if err != nil {
+		slog.Error("While loading parser state", "err", err)
+		return 1
+	}
+
+	slog.Info("node started", "input", config.InputQueue, "q1_queue", config.Q1Queue, "q2_queue", config.Q2Queue, "q3_queue", config.Q3Queue)
 
 	ready.Mark()
-	if err := parser.NewParserWithQuantities(queues, controlExchange, config.Id, config.ParserQuantity, config.ResultsQ1Quantity).Run(inputQueue); err != nil {
+	if err := p.Run(inputQueue); err != nil {
 		slog.Error("While running parser", "err", err)
 		return 1
 	}
