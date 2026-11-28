@@ -23,6 +23,10 @@ const (
 // MsgWatchdogByte is the single-byte prefix of every watchdog datagram.
 const MsgWatchdogByte byte = 0x57
 
+// Magic is a temporary alias for MsgWatchdogByte kept until the heartbeat
+// tests are ported in the TCP watchdog redesign.
+const Magic = MsgWatchdogByte
+
 // MaxDatagramSize bounds the payload accepted by watchdog UDP reads.
 const MaxDatagramSize = 4096
 
