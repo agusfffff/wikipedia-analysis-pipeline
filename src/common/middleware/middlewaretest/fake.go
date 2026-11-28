@@ -16,6 +16,7 @@ type FakeMiddleware struct {
 	failSends   int
 	sendSeq     int
 	failAtSeq   int
+	failAfter   int
 	deleted     bool
 }
 
@@ -74,9 +75,16 @@ func (f *FakeMiddleware) SendWithKey(m middleware.Message, key string) error {
 		return middleware.ErrMessageMiddlewareMessage
 	}
 	f.sent = append(f.sent, sent)
+	failAfter := f.failAfter == f.sendSeq
+	if failAfter {
+		f.failAfter = 0
+	}
 	f.mu.Unlock()
 	for _, sub := range f.subscribers {
 		sub.Deliver(m)
+	}
+	if failAfter {
+		return middleware.ErrMessageMiddlewareMessage
 	}
 	return nil
 }
@@ -130,6 +138,14 @@ func (f *FakeMiddleware) FailSendAt(n int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.failAtSeq = n
+}
+
+// the n-th send reaches the broker but fails anyway, as when the node dies
+// before seeing the confirm
+func (f *FakeMiddleware) FailAfterSendAt(n int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failAfter = n
 }
 
 // FakeQueues returns the same fake for the same name, like the broker does with a declared queue
