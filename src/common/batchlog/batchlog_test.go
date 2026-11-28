@@ -1,6 +1,7 @@
 package batchlog
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -253,5 +254,105 @@ func TestBatchWithoutKIsRejected(t *testing.T) {
 	l, _ := open(t, t.TempDir(), 1)
 	if _, err := l.Batch(client, 0, []byte("a")); err == nil {
 		t.Fatal("Batch(0) returned nil")
+	}
+}
+
+type sent struct {
+	k      uint32
+	effect string
+}
+
+// sendPending runs SendPending recording what it sent; failAt makes send fail
+// on that k (0: never).
+func sendPending(t *testing.T, l *Log, failAt uint32) ([]sent, error) {
+	t.Helper()
+	var got []sent
+	err := l.SendPending(client, func(k uint32, effect []byte) error {
+		if k == failAt {
+			return errors.New("publish failed")
+		}
+		got = append(got, sent{k, string(effect)})
+		return nil
+	})
+	return got, err
+}
+
+// The result goes out one message per saved batch, with its k and effect, in
+// the order they were saved; what was already sent is not sent again.
+func TestSendPendingSendsEveryBatchOnce(t *testing.T) {
+	l, _ := open(t, t.TempDir(), 1)
+	manifest(t, l, "parser_1", 2)
+	batch(t, l, 4, "b")
+	batch(t, l, 1, "a")
+
+	got, err := sendPending(t, l, 0)
+	if err != nil {
+		t.Fatalf("SendPending failed: %v", err)
+	}
+	if want := []sent{{4, "b"}, {1, "a"}}; !slices.Equal(got, want) {
+		t.Fatalf("sent %v, want %v", got, want)
+	}
+	if again, _ := sendPending(t, l, 0); len(again) != 0 {
+		t.Fatalf("second SendPending sent %v again", again)
+	}
+}
+
+// A failed publish stops the send (the node nacks); the retry starts at the
+// batch that failed and does not repeat the ones already confirmed.
+func TestSendPendingResumesAfterAFailedSend(t *testing.T) {
+	l, _ := open(t, t.TempDir(), 1)
+	for _, k := range []uint32{1, 2, 3} {
+		batch(t, l, k, "x")
+	}
+
+	got, err := sendPending(t, l, 2)
+	if err == nil {
+		t.Fatal("SendPending returned nil although send failed")
+	}
+	if want := []sent{{1, "x"}}; !slices.Equal(got, want) {
+		t.Fatalf("first attempt sent %v, want %v", got, want)
+	}
+
+	got, err = sendPending(t, l, 0)
+	if err != nil {
+		t.Fatalf("retry failed: %v", err)
+	}
+	if want := []sent{{2, "x"}, {3, "x"}}; !slices.Equal(got, want) {
+		t.Fatalf("retry sent %v, want %v", got, want)
+	}
+}
+
+// Died in the middle of sending the result: after the restart only the
+// batches without a sent record go out.
+func TestSendPendingAfterReopenSkipsWhatWasSent(t *testing.T) {
+	dir := t.TempDir()
+	l, _ := open(t, dir, 1)
+	for _, k := range []uint32{1, 2, 3} {
+		batch(t, l, k, "x")
+	}
+	sendPending(t, l, 3)
+	l.Close()
+
+	reopened, replayed := open(t, dir, 1)
+	if len(replayed) != 3 {
+		t.Fatalf("replayed %d effects, want 3: sent records are not effects", len(replayed))
+	}
+	got, err := sendPending(t, reopened, 0)
+	if err != nil {
+		t.Fatalf("SendPending after reopening failed: %v", err)
+	}
+	if want := []sent{{3, "x"}}; !slices.Equal(got, want) {
+		t.Fatalf("sent %v after reopening, want %v", got, want)
+	}
+}
+
+func TestSendPendingOfFinishedClientSendsNothing(t *testing.T) {
+	l, _ := open(t, t.TempDir(), 1)
+	batch(t, l, 1, "x")
+	if err := l.Finish(client); err != nil {
+		t.Fatalf("Finish failed: %v", err)
+	}
+	if got, err := sendPending(t, l, 0); err != nil || len(got) != 0 {
+		t.Fatalf("SendPending of a finished client sent %v, err %v", got, err)
 	}
 }

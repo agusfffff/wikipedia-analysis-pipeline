@@ -21,6 +21,8 @@ const (
 	batchRecord byte = 'B'
 	// origen sent n batches: M + origen + n
 	manifestRecord byte = 'M'
+	// result of batch k published and confirmed: S + batch number
+	sentRecord byte = 'S'
 )
 
 // finished keeps the finished clients for state.DefaultEntryTTL
@@ -33,7 +35,8 @@ type Result struct {
 
 type clientState struct {
 	seen      *clientstate.IntervalSet
-	manifests map[string]uint32 // origin -> batches with data it sent
+	sent      *clientstate.IntervalSet // k whose result was already published
+	manifests map[string]uint32        // origin -> batches with data it sent
 }
 
 type Log struct {
@@ -131,6 +134,46 @@ func (log *Log) save(client string, record []byte, saved func(*clientState) bool
 	return log.result(c, false), nil
 }
 
+// publishing the result is not atomic (one message per batch): SendPending
+// calls send(k, effect) for every saved batch of client, in the order they
+// were saved, skipping the k already sent. once send returns nil (published
+// and confirmed) it records k as sent, so after a crash only the message in
+// flight goes out again. it stops at the first error
+func (log *Log) SendPending(client string, send func(k uint32, effect []byte) error) error {
+	log.mu.Lock()
+	defer log.mu.Unlock()
+
+	if log.finished.Has(client) {
+		return nil
+	}
+	c := log.client(client)
+
+	return log.records.ForEach(client, func(record []byte) error {
+		r := binio.NewReader(record)
+		if r.ReadByte() != batchRecord {
+			return nil
+		}
+		k, effect, err := readBatch(r)
+		if err != nil {
+			return err
+		}
+		if c.sent.Contains(k) {
+			return nil
+		}
+		if err := send(k, effect); err != nil {
+			return err
+		}
+		w := binio.NewWriter()
+		w.WriteByte(sentRecord)
+		w.WriteUint32(k)
+		if err := log.records.Append(client, w.Bytes()); err != nil {
+			return err
+		}
+		c.sent.Add(k)
+		return nil
+	})
+}
+
 // deletes client once its result was published (and confirmed) or client abort
 // client added to finished: if log isnt dropped, Open drops it
 // if the tombstone cannot be saved -> return err
@@ -155,7 +198,11 @@ func (log *Log) client(client string) *clientState {
 	c, ok := log.clients[client]
 
 	if !ok {
-		c = &clientState{seen: clientstate.NewIntervalSet(log.replicas), manifests: make(map[string]uint32)}
+		c = &clientState{
+			seen:      clientstate.NewIntervalSet(log.replicas),
+			sent:      clientstate.NewIntervalSet(log.replicas),
+			manifests: make(map[string]uint32),
+		}
 		log.clients[client] = c
 	}
 	return c
@@ -194,11 +241,10 @@ func (c *clientState) replay(client string, record []byte, apply func(string, []
 	switch recordType := r.ReadByte(); recordType {
 
 	case batchRecord:
-		k := r.ReadUint32()
-		effect := r.ReadBytes()
+		k, effect, err := readBatch(r)
 
-		if r.Err() != nil {
-			return r.Err()
+		if err != nil {
+			return err
 		}
 
 		c.markBatch(k)
@@ -214,9 +260,25 @@ func (c *clientState) replay(client string, record []byte, apply func(string, []
 
 		c.markManifest(origin, n)
 
+	case sentRecord:
+		k := r.ReadUint32()
+
+		if r.Err() != nil {
+			return r.Err()
+		}
+
+		c.sent.Add(k)
+
 	default:
 		return fmt.Errorf("unknown record type %q", recordType)
 	}
 
 	return nil
+}
+
+// reads the rest of a batch record, after its type byte
+func readBatch(r *binio.Reader) (uint32, []byte, error) {
+	k := r.ReadUint32()
+	effect := r.ReadBytes()
+	return k, effect, r.Err()
 }
