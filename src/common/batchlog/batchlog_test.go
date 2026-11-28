@@ -42,11 +42,11 @@ func batch(t *testing.T, l *Log, k uint32, effect string) Result {
 	return res
 }
 
-func manifest(t *testing.T, l *Log, origin string, n uint32) Result {
+func sentCount(t *testing.T, l *Log, origin string, n uint32) Result {
 	t.Helper()
-	res, err := l.Manifest(client, origin, n)
+	res, err := l.SentCount(client, origin, n)
 	if err != nil {
-		t.Fatalf("Manifest(%s, %d) failed: %v", origin, n, err)
+		t.Fatalf("SentCount(%s, %d) failed: %v", origin, n, err)
 	}
 	return res
 }
@@ -63,9 +63,9 @@ func TestRepeatedBatchIsDuplicate(t *testing.T) {
 }
 
 // Two parsers: parser 1 sent 2 batches with data, parser 2 sent 1. The
-// client is complete only with both manifests and 3 distinct k; repeated
-// manifests and batches do not count twice.
-func TestCompleteWithEveryManifestAndEveryBatch(t *testing.T) {
+// client is complete only with both sent counts and 3 distinct k; repeated
+// sent counts and batches do not count twice.
+func TestCompleteWithEverySentCountAndEveryBatch(t *testing.T) {
 	l, _ := open(t, t.TempDir(), 2)
 
 	steps := []struct {
@@ -73,12 +73,12 @@ func TestCompleteWithEveryManifestAndEveryBatch(t *testing.T) {
 		do           func() Result
 		wantComplete bool
 	}{
-		{"manifest parser 1", func() Result { return manifest(t, l, "parser_1", 2) }, false},
+		{"sent count parser 1", func() Result { return sentCount(t, l, "parser_1", 2) }, false},
 		{"batch 1", func() Result { return batch(t, l, 1, "a") }, false},
 		{"batch 1 again", func() Result { return batch(t, l, 1, "a") }, false},
 		{"batch 4", func() Result { return batch(t, l, 4, "b") }, false},
-		{"manifest parser 1 again", func() Result { return manifest(t, l, "parser_1", 2) }, false},
-		{"manifest parser 2", func() Result { return manifest(t, l, "parser_2", 1) }, false},
+		{"sent count parser 1 again", func() Result { return sentCount(t, l, "parser_1", 2) }, false},
+		{"sent count parser 2", func() Result { return sentCount(t, l, "parser_2", 1) }, false},
 		{"batch 2", func() Result { return batch(t, l, 2, "c") }, true},
 	}
 	for _, step := range steps {
@@ -92,7 +92,7 @@ func TestCompleteWithEveryManifestAndEveryBatch(t *testing.T) {
 // that completed the client comes back and must report Complete again.
 func TestRedeliveredBatchOfCompleteClientReportsComplete(t *testing.T) {
 	l, _ := open(t, t.TempDir(), 1)
-	manifest(t, l, "parser_1", 1)
+	sentCount(t, l, "parser_1", 1)
 	batch(t, l, 3, "a")
 
 	if res := batch(t, l, 3, "a"); !res.Duplicate || !res.Complete {
@@ -101,11 +101,11 @@ func TestRedeliveredBatchOfCompleteClientReportsComplete(t *testing.T) {
 }
 
 // After a restart Open replays every saved effect once, in order, and keeps
-// what was already counted: the saved k are duplicates and the manifests count.
+// what was already counted: the saved k are duplicates and the sent counts count.
 func TestReopenReplaysEffectsAndKeepsState(t *testing.T) {
 	dir := t.TempDir()
 	l, _ := open(t, dir, 1)
-	manifest(t, l, "parser_1", 2)
+	sentCount(t, l, "parser_1", 2)
 	batch(t, l, 1, "a")
 	batch(t, l, 1, "a")
 	batch(t, l, 4, "b")
@@ -144,12 +144,12 @@ func TestBatchNotSavedIsNotMarked(t *testing.T) {
 	}
 }
 
-// After Finish (result sent, or ClientAbort) a late batch or manifest is a
+// After Finish (result sent, or ClientAbort) a late batch or sent count is a
 // duplicate and does not bring the client back, not even after a restart.
 func TestFinishedClientStaysFinished(t *testing.T) {
 	dir := t.TempDir()
 	l, _ := open(t, dir, 1)
-	manifest(t, l, "parser_1", 1)
+	sentCount(t, l, "parser_1", 1)
 	batch(t, l, 1, "a")
 	if err := l.Finish(client); err != nil {
 		t.Fatalf("Finish failed: %v", err)
@@ -158,8 +158,8 @@ func TestFinishedClientStaysFinished(t *testing.T) {
 	if res := batch(t, l, 2, "late"); !res.Duplicate || res.Complete {
 		t.Fatalf("late Batch = %+v, want Duplicate and not Complete", res)
 	}
-	if res := manifest(t, l, "parser_2", 1); !res.Duplicate || res.Complete {
-		t.Fatalf("late Manifest = %+v, want Duplicate and not Complete", res)
+	if res := sentCount(t, l, "parser_2", 1); !res.Duplicate || res.Complete {
+		t.Fatalf("late SentCount = %+v, want Duplicate and not Complete", res)
 	}
 	l.Close()
 
@@ -200,7 +200,7 @@ func TestOpenDropsLogOfTombstonedClient(t *testing.T) {
 func TestFinishKeepsLogWhenTombstoneIsNotSaved(t *testing.T) {
 	dir := t.TempDir()
 	l, _ := open(t, dir, 1)
-	manifest(t, l, "parser_1", 1)
+	sentCount(t, l, "parser_1", 1)
 	batch(t, l, 1, "a")
 	// a directory where the tombstones file goes makes saving it fail
 	tombstonesPath := filepath.Join(dir, finishedFile)
@@ -231,7 +231,7 @@ func TestFinishKeepsLogWhenTombstoneIsNotSaved(t *testing.T) {
 func TestShardedReplicaCountsItsOwnBatches(t *testing.T) {
 	dir := t.TempDir()
 	l, _ := openReplica(t, dir, 1, 3)
-	manifest(t, l, "parser_1", 3)
+	sentCount(t, l, "parser_1", 3)
 	batch(t, l, 2, "a")
 	batch(t, l, 5, "b")
 	if res := batch(t, l, 5, "b"); !res.Duplicate {
@@ -281,7 +281,7 @@ func sendPending(t *testing.T, l *Log, failAt uint32) ([]sent, error) {
 // the order they were saved; what was already sent is not sent again.
 func TestSendPendingSendsEveryBatchOnce(t *testing.T) {
 	l, _ := open(t, t.TempDir(), 1)
-	manifest(t, l, "parser_1", 2)
+	sentCount(t, l, "parser_1", 2)
 	batch(t, l, 4, "b")
 	batch(t, l, 1, "a")
 

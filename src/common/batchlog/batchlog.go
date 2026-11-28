@@ -1,7 +1,7 @@
 // commit log of a stateful node
 // for each client it saves every batch k together with its effect in a
 // single record before the node acks, drops repeated k, tells when the
-// client is complete (manifest closure) and replays everything after a restart
+// client is complete (every origin sent its count) and replays everything after a restart
 package batchlog
 
 import (
@@ -19,8 +19,8 @@ import (
 const (
 	// applied batch: B + batch number + effect
 	batchRecord byte = 'B'
-	// origen sent n batches: M + origen + n
-	manifestRecord byte = 'M'
+	// origin sent n batches: C + origin + n
+	sentCountRecord byte = 'C'
 	// result of batch k published and confirmed: S + batch number
 	sentRecord byte = 'S'
 )
@@ -36,7 +36,7 @@ type Result struct {
 type clientState struct {
 	seen      *clientstate.IntervalSet
 	sent      *clientstate.IntervalSet // k whose result was already published
-	manifests map[string]uint32        // origin -> batches with data it sent
+	sentCounts map[string]uint32       // origin -> batches with data it sent
 }
 
 type Log struct {
@@ -101,15 +101,15 @@ func (log *Log) Batch(client string, k uint32, effect []byte) (Result, error) {
 }
 
 // saves that origin sent n batches
-func (log *Log) Manifest(client, origin string, n uint32) (Result, error) {
+func (log *Log) SentCount(client, origin string, n uint32) (Result, error) {
 	w := binio.NewWriter()
-	w.WriteByte(manifestRecord)
+	w.WriteByte(sentCountRecord)
 	w.WriteString(origin)
 	w.WriteUint32(n)
 
 	return log.save(client, w.Bytes(),
-		func(c *clientState) bool { return c.hasManifest(origin) },
-		func(c *clientState) { c.markManifest(origin, n) })
+		func(c *clientState) bool { return c.hasSentCount(origin) },
+		func(c *clientState) { c.markSentCount(origin, n) })
 }
 
 // appends record unless the client is finished or duplicate
@@ -201,7 +201,7 @@ func (log *Log) client(client string) *clientState {
 		c = &clientState{
 			seen:      clientstate.NewIntervalSet(log.replicas),
 			sent:      clientstate.NewIntervalSet(log.replicas),
-			manifests: make(map[string]uint32),
+			sentCounts: make(map[string]uint32),
 		}
 		log.clients[client] = c
 	}
@@ -211,10 +211,10 @@ func (log *Log) client(client string) *clientState {
 func (log *Log) result(c *clientState, duplicate bool) Result {
 	var expected uint32
 
-	for _, n := range c.manifests {
+	for _, n := range c.sentCounts {
 		expected += n
 	}
-	complete := len(c.manifests) == log.upstreams && c.seen.Count() == expected
+	complete := len(c.sentCounts) == log.upstreams && c.seen.Count() == expected
 	return Result{Duplicate: duplicate, Complete: complete}
 }
 
@@ -226,13 +226,13 @@ func (c *clientState) markBatch(k uint32) {
 	c.seen.Add(k)
 }
 
-func (c *clientState) hasManifest(origin string) bool {
-	_, ok := c.manifests[origin]
+func (c *clientState) hasSentCount(origin string) bool {
+	_, ok := c.sentCounts[origin]
 	return ok
 }
 
-func (c *clientState) markManifest(origin string, n uint32) {
-	c.manifests[origin] = n
+func (c *clientState) markSentCount(origin string, n uint32) {
+	c.sentCounts[origin] = n
 }
 
 func (c *clientState) replay(client string, record []byte, apply func(string, []byte)) error {
@@ -250,7 +250,7 @@ func (c *clientState) replay(client string, record []byte, apply func(string, []
 		c.markBatch(k)
 		apply(client, effect)
 
-	case manifestRecord:
+	case sentCountRecord:
 		origin := r.ReadString()
 		n := r.ReadUint32()
 
@@ -258,7 +258,7 @@ func (c *clientState) replay(client string, record []byte, apply func(string, []
 			return r.Err()
 		}
 
-		c.markManifest(origin, n)
+		c.markSentCount(origin, n)
 
 	case sentRecord:
 		k := r.ReadUint32()
