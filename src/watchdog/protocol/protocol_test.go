@@ -3,6 +3,7 @@ package protocol
 import (
 	"bytes"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -74,7 +75,7 @@ func TestDecodeRejectsInvalidInput(t *testing.T) {
 		t.Fatal("TypeOf accepted bad magic")
 	}
 
-	if _, err := TypeOf([]byte{Magic, 0x00}); err == nil {
+	if _, err := TypeOf([]byte{MsgWatchdogByte, 0x00}); err == nil {
 		t.Fatal("TypeOf accepted unknown type")
 	}
 
@@ -85,7 +86,7 @@ func TestDecodeRejectsInvalidInput(t *testing.T) {
 	if _, err := DecodePong(truncated); err == nil {
 		t.Fatal("DecodePong accepted truncated payload")
 	}
-	if _, err := DecodeControl([]byte{Magic, byte(OKType)}); err == nil {
+	if _, err := DecodeControl([]byte{MsgWatchdogByte, byte(OKType)}); err == nil {
 		t.Fatal("DecodeControl accepted truncated payload")
 	}
 }
@@ -151,5 +152,64 @@ func TestReadFrameRejectsOversized(t *testing.T) {
 	}
 	if buf.Len() != 65 {
 		t.Fatalf("ReadFrame consumed %d body bytes, want 0", 65-buf.Len())
+	}
+}
+
+func TestHelloRoundTrip(t *testing.T) {
+	want := Hello{FromID: 7, Generation: 3}
+	got, err := DecodeHello(EncodeHello(want))
+	if err != nil || got != want {
+		t.Fatalf("got %+v, %v; want %+v", got, err, want)
+	}
+}
+
+func TestNodePingRoundTrip(t *testing.T) {
+	want := NodePing{Seq: 42}
+	got, err := DecodeNodePing(EncodeNodePing(want))
+	if err != nil || got != want {
+		t.Fatalf("got %+v, %v; want %+v", got, err, want)
+	}
+}
+
+func TestNodePongRoundTrip(t *testing.T) {
+	want := NodePong{Seq: 42, NodeID: "parser_1", ProcessedCount: 99, Generation: 3, Timestamp: 1234}
+	got, err := DecodeNodePong(EncodeNodePong(want))
+	if err != nil || got != want {
+		t.Fatalf("got %+v, %v; want %+v", got, err, want)
+	}
+}
+
+func TestNodePongRejectsTrailingBytes(t *testing.T) {
+	data := append(EncodeNodePong(NodePong{NodeID: "parser_1"}), 0)
+	if _, err := DecodeNodePong(data); err == nil {
+		t.Fatal("accepted trailing byte")
+	}
+}
+
+func TestNodePongRejectsNodeIDOver255Bytes(t *testing.T) {
+	over := EncodeNodePong(NodePong{NodeID: strings.Repeat("a", MaxNodeID+1)})
+	if _, err := DecodeNodePong(over); err == nil {
+		t.Fatal("accepted node id over 255 bytes")
+	}
+	if _, err := DecodeNodePong(EncodeNodePong(NodePong{})); err == nil {
+		t.Fatal("accepted empty node id")
+	}
+}
+
+func TestDecodeRejectsTrailingBytes(t *testing.T) {
+	if _, err := DecodePing(append(EncodePing(Ping{Seq: 1, SenderID: 2}), 0)); err == nil {
+		t.Fatal("DecodePing accepted trailing byte")
+	}
+	if _, err := DecodePong(append(EncodePong(Pong{Seq: 1, SenderID: 2}), 0)); err == nil {
+		t.Fatal("DecodePong accepted trailing byte")
+	}
+	if _, err := DecodeControl(append(EncodeControl(Control{Type: ElectionType, FromID: 5}), 0)); err == nil {
+		t.Fatal("DecodeControl accepted trailing byte")
+	}
+	if _, err := DecodeHello(append(EncodeHello(Hello{FromID: 1}), 0)); err == nil {
+		t.Fatal("DecodeHello accepted trailing byte")
+	}
+	if _, err := DecodeNodePing(append(EncodeNodePing(NodePing{Seq: 1}), 0)); err == nil {
+		t.Fatal("DecodeNodePing accepted trailing byte")
 	}
 }

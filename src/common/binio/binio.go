@@ -117,6 +117,11 @@ func (r *Reader) Err() error {
 	return r.err
 }
 
+// Remaining returns the number of unread bytes in the buffer.
+func (r *Reader) Remaining() int {
+	return len(r.data) - r.offset
+}
+
 func (r *Reader) ExpectByte(expected byte) error {
 	b := r.ReadByte()
 	if r.err != nil {
