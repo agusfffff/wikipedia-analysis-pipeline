@@ -111,6 +111,8 @@ services:
       - Q2_QUEUE=Bio
       - Q2_RESULTS_QUEUE=q2_results
       - RESULTS_Q2_QUANTITY=1
+      - SPLIT_WORDS_EXCHANGE=split_words
+      - PARTITIONS_R=3
       - Q3_QUEUE=Abstract
       - REPLICA_ID=1
     depends_on:
@@ -249,7 +251,7 @@ services:
       - PARTITIONS_R=3
       - QUEUE_NAME=q3_0
       - SPLIT_WORDS_EXCHANGE=split_words
-      - SPLIT_WORDS_AMOUNT=1
+      - PARSER_QUANTITY=1
       - RESULTS_EXCHANGE=results
     depends_on:
       rabbitmq:
@@ -273,7 +275,7 @@ services:
       - PARTITIONS_R=3
       - QUEUE_NAME=q3_1
       - SPLIT_WORDS_EXCHANGE=split_words
-      - SPLIT_WORDS_AMOUNT=1
+      - PARSER_QUANTITY=1
       - RESULTS_EXCHANGE=results
     depends_on:
       rabbitmq:
@@ -297,7 +299,7 @@ services:
       - PARTITIONS_R=3
       - QUEUE_NAME=q3_2
       - SPLIT_WORDS_EXCHANGE=split_words
-      - SPLIT_WORDS_AMOUNT=1
+      - PARSER_QUANTITY=1
       - RESULTS_EXCHANGE=results
     depends_on:
       rabbitmq:

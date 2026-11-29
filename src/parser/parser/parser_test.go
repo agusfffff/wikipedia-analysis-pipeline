@@ -102,13 +102,14 @@ var (
 	allClasses   = article("2020-01-01", "en", `[{"name":"Biography"}]`, "abs")
 )
 
-// q2results: results_q2's input, where the parser sends its ParsedEOF
+// q2results and wordsShared: inputs of results_q2 and words_shared, where the
+// parser sends its ParsedEOF
 type queues struct {
-	q1, bio, abstract, q2results *middlewaretest.FakeMiddleware
+	q1, bio, abstract, q2results, wordsShared *middlewaretest.FakeMiddleware
 }
 
 func newQueues() queues {
-	return queues{middlewaretest.New(), middlewaretest.New(), middlewaretest.New(), middlewaretest.New()}
+	return queues{middlewaretest.New(), middlewaretest.New(), middlewaretest.New(), middlewaretest.New(), middlewaretest.New()}
 }
 
 // parser replica 1 of 1 whose log lives in dir, with 1 results_q2 replica
@@ -119,7 +120,13 @@ func newParser(t *testing.T, dir string, q queues, resultsQ1 int) *Parser {
 
 func newParserWithQ2(t *testing.T, dir string, q queues, resultsQ1, resultsQ2 int) *Parser {
 	t.Helper()
-	p, err := New([ClassCount]middleware.Middleware{q.q1, q.bio, q.abstract}, q.q2results, dir, 1, 1, resultsQ1, resultsQ2)
+	return newParserWithAll(t, dir, q, resultsQ1, resultsQ2, 1)
+}
+
+func newParserWithAll(t *testing.T, dir string, q queues, resultsQ1, resultsQ2, q3Partitions int) *Parser {
+	t.Helper()
+	finals := Finals{Q2Results: q.q2results, WordsShared: q.wordsShared}
+	p, err := New([ClassCount]middleware.Middleware{q.q1, q.bio, q.abstract}, finals, dir, 1, 1, resultsQ1, resultsQ2, q3Partitions)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -298,6 +305,31 @@ func TestResultsQ2ReplicaWithoutBioStillGetsItsParsedEOF(t *testing.T) {
 	eofs := parsedEOFs(t, q.q2results)
 	if len(eofs) != 2 || eofs[0] != (parsedEOF{"1", 0, 0, 0}) || eofs[1] != (parsedEOF{"2", 0, 0, 0}) {
 		t.Errorf("Q2 ParsedEOF = %+v, want bio = 0 for replicas 1 and 2", eofs)
+	}
+}
+
+// every partition gets every abstract batch, so each one gets the total
+func TestSendsTheAbstractTotalToEveryQ3Partition(t *testing.T) {
+	q := newQueues()
+	p := newParserWithAll(t, t.TempDir(), q, 1, 1, 2)
+
+	process(t, p, batch(t, "c1", 1, allClasses), batch(t, "c1", 2, onlyAbstract), batch(t, "c1", 3, onlyQ1), gatewayEOF(t, "c1", 3))
+
+	eofs := parsedEOFs(t, q.wordsShared)
+	if len(eofs) != 2 || eofs[0] != (parsedEOF{"q3_0", 0, 0, 2}) || eofs[1] != (parsedEOF{"q3_1", 0, 0, 2}) {
+		t.Errorf("Q3 ParsedEOF = %+v, want abstract = 2 for q3_0 and q3_1", eofs)
+	}
+}
+
+func TestQ3PartitionGetsItsParsedEOFWithoutAbstract(t *testing.T) {
+	q := newQueues()
+	p := newParserWithAll(t, t.TempDir(), q, 1, 1, 2)
+
+	process(t, p, batch(t, "c1", 1, onlyQ1), gatewayEOF(t, "c1", 1))
+
+	eofs := parsedEOFs(t, q.wordsShared)
+	if len(eofs) != 2 || eofs[0] != (parsedEOF{"q3_0", 0, 0, 0}) || eofs[1] != (parsedEOF{"q3_1", 0, 0, 0}) {
+		t.Errorf("Q3 ParsedEOF = %+v, want abstract = 0 for q3_0 and q3_1", eofs)
 	}
 }
 

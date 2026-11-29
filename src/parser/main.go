@@ -22,9 +22,11 @@ type Config struct {
 	Q2Queue           string
 	Q3Queue           string
 	Q2ResultsQueue    string
+	WordsSharedExch   string
 	ParserQuantity    int
 	ResultsQ1Quantity int
 	ResultsQ2Quantity int
+	Q3Partitions      int
 }
 
 func loadConfig() (Config, error) {
@@ -68,6 +70,16 @@ func loadConfig() (Config, error) {
 		return Config{}, errors.New("Q2_RESULTS_QUEUE environment variable is required")
 	}
 
+	wordsSharedExch := os.Getenv("SPLIT_WORDS_EXCHANGE")
+	if wordsSharedExch == "" {
+		return Config{}, errors.New("SPLIT_WORDS_EXCHANGE environment variable is required")
+	}
+
+	q3Partitions, err := strconv.Atoi(os.Getenv("PARTITIONS_R"))
+	if err != nil || q3Partitions <= 0 {
+		return Config{}, errors.New("PARTITIONS_R environment variable is required and must be a positive number")
+	}
+
 	parserQty := 1
 	if v := os.Getenv("PARSER_QUANTITY"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
@@ -97,9 +109,11 @@ func loadConfig() (Config, error) {
 		Q2Queue:           q2Queue,
 		Q3Queue:           q3Queue,
 		Q2ResultsQueue:    q2ResultsQueue,
+		WordsSharedExch:   wordsSharedExch,
 		ParserQuantity:    parserQty,
 		ResultsQ1Quantity: resultsQ1Qty,
 		ResultsQ2Quantity: resultsQ2Qty,
+		Q3Partitions:      q3Partitions,
 	}, nil
 }
 
@@ -167,7 +181,16 @@ func run() int {
 	}
 	defer q2Results.Close()
 
-	p, err := parser.New(queues, q2Results, state.ResolveDir("parser", config.Id), config.Id, config.ParserQuantity, config.ResultsQ1Quantity, config.ResultsQ2Quantity)
+	// words_shared's input exchange, routed by partition (q3_j)
+	wordsShared, err := middleware.CreateExchangeMiddleware(config.WordsSharedExch, nil, middleware.ConnSettings{Hostname: config.MomHost, Port: config.MomPort})
+	if err != nil {
+		slog.Error("While creating words_shared middleware", "err", err)
+		return 1
+	}
+	defer wordsShared.Close()
+
+	finals := parser.Finals{Q2Results: q2Results, WordsShared: wordsShared}
+	p, err := parser.New(queues, finals, state.ResolveDir("parser", config.Id), config.Id, config.ParserQuantity, config.ResultsQ1Quantity, config.ResultsQ2Quantity, config.Q3Partitions)
 	if err != nil {
 		slog.Error("While loading parser state", "err", err)
 		return 1

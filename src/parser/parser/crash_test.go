@@ -20,16 +20,17 @@ func crashInput(t *testing.T) []middleware.Message {
 	}
 }
 
-// processes msgs with 2 results_q1 replicas; when a message fails, or after
+// processes msgs with 2 results_q1 replicas and 2 Q3 partitions; when a message fails, or after
 // message dieAt, the parser dies and comes back on the same dir, and the
 // message is delivered again. cut: it died in the middle of writing its last
 // record, and dies once more after the redelivery so the rest is read back
 // from that log
-func runWithCrash(t *testing.T, msgs []middleware.Message, q1 middleware.Middleware, dieAt int, cut bool) {
+func runWithCrash(t *testing.T, msgs []middleware.Message, q1, wordsShared middleware.Middleware, dieAt int, cut bool) {
 	t.Helper()
 	dir := t.TempDir()
 	open := func() *Parser {
-		p, err := New([ClassCount]middleware.Middleware{q1, middlewaretest.New(), middlewaretest.New()}, middlewaretest.New(), dir, 1, 1, 2, 1)
+		finals := Finals{Q2Results: middlewaretest.New(), WordsShared: wordsShared}
+		p, err := New([ClassCount]middleware.Middleware{q1, middlewaretest.New(), middlewaretest.New()}, finals, dir, 1, 1, 2, 1, 2)
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
@@ -101,26 +102,75 @@ func TestCrashLosesAndRepeatsNothing(t *testing.T) {
 		t.Run(fmt.Sprintf("Q1 send %d does not reach the broker", n), func(t *testing.T) {
 			q1 := middlewaretest.New()
 			q1.FailSendAt(n)
-			runWithCrash(t, crashInput(t), q1, -1, false)
+			runWithCrash(t, crashInput(t), q1, middlewaretest.New(), -1, false)
 			checkQ1(t, q1)
 		})
 		t.Run(fmt.Sprintf("dies after Q1 send %d", n), func(t *testing.T) {
 			q1 := middlewaretest.New()
 			q1.FailAfterSendAt(n)
-			runWithCrash(t, crashInput(t), q1, -1, false)
+			runWithCrash(t, crashInput(t), q1, middlewaretest.New(), -1, false)
 			checkQ1(t, q1)
 		})
 	}
 	for i := range crashInput(t) {
 		t.Run(fmt.Sprintf("dies before acking message %d", i), func(t *testing.T) {
 			q1 := middlewaretest.New()
-			runWithCrash(t, crashInput(t), q1, i, false)
+			runWithCrash(t, crashInput(t), q1, middlewaretest.New(), i, false)
 			checkQ1(t, q1)
 		})
 		t.Run(fmt.Sprintf("dies writing the record of message %d", i), func(t *testing.T) {
 			q1 := middlewaretest.New()
-			runWithCrash(t, crashInput(t), q1, i, true)
+			runWithCrash(t, crashInput(t), q1, middlewaretest.New(), i, true)
 			checkQ1(t, q1)
+		})
+	}
+}
+
+// what words_shared keeps (it drops repeated ParsedEOF): one ParsedEOF per
+// partition with the abstract total (k 3)
+func checkQ3(t *testing.T, wordsShared *middlewaretest.FakeMiddleware) {
+	t.Helper()
+	eofs := map[string]uint32{}
+	for _, s := range wordsShared.GetSent() {
+		_, _, _, _, n, err := inner.DeserializeParsedEOF(&s.Msg)
+		if err != nil {
+			t.Fatalf("deserializing ParsedEOF: %v", err)
+		}
+		if previous, seen := eofs[s.Key]; seen && previous != n {
+			t.Fatalf("partition %s got ParsedEOF %d and %d", s.Key, previous, n)
+		}
+		eofs[s.Key] = n
+	}
+	if len(eofs) != 2 || eofs["q3_0"] != 1 || eofs["q3_1"] != 1 {
+		t.Errorf("Q3 ParsedEOF = %v, want abstract = 1 for each partition", eofs)
+	}
+}
+
+func TestCrashSendsEachQ3PartitionItsCount(t *testing.T) {
+	for n := 1; n <= 2; n++ { // one ParsedEOF per partition
+		t.Run(fmt.Sprintf("Q3 send %d does not reach the broker", n), func(t *testing.T) {
+			wordsShared := middlewaretest.New()
+			wordsShared.FailSendAt(n)
+			runWithCrash(t, crashInput(t), middlewaretest.New(), wordsShared, -1, false)
+			checkQ3(t, wordsShared)
+		})
+		t.Run(fmt.Sprintf("dies after Q3 send %d", n), func(t *testing.T) {
+			wordsShared := middlewaretest.New()
+			wordsShared.FailAfterSendAt(n)
+			runWithCrash(t, crashInput(t), middlewaretest.New(), wordsShared, -1, false)
+			checkQ3(t, wordsShared)
+		})
+	}
+	for i := range crashInput(t) {
+		t.Run(fmt.Sprintf("dies before acking message %d", i), func(t *testing.T) {
+			wordsShared := middlewaretest.New()
+			runWithCrash(t, crashInput(t), middlewaretest.New(), wordsShared, i, false)
+			checkQ3(t, wordsShared)
+		})
+		t.Run(fmt.Sprintf("dies writing the record of message %d", i), func(t *testing.T) {
+			wordsShared := middlewaretest.New()
+			runWithCrash(t, crashInput(t), middlewaretest.New(), wordsShared, i, true)
+			checkQ3(t, wordsShared)
 		})
 	}
 }

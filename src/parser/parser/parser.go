@@ -59,29 +59,44 @@ type sentCounts struct {
 	Abstract uint32
 }
 
+// inputs of the final nodes
+// the parser sends them its ParsedEOF directly
+type Finals struct {
+	Q2Results   middleware.Middleware // results_q2, routed by replica
+	WordsShared middleware.Middleware // words_shared Q3, routed by partition
+}
+
+// routing key of Q3 partition j, the same split_words uses
+const q3PartitionPrefix = "q3"
+
 type Parser struct {
 	queues            [ClassCount]middleware.Middleware
-	q2Results         middleware.Middleware
+	finals            Finals
 	log               *batchlog.Log
 	replicaID         int
 	resultsQ1Quantity int
 	resultsQ2Quantity int
+	q3Partitions      int
 	counts            map[string]*sentCounts
 }
 
-func New(queues [ClassCount]middleware.Middleware, q2Results middleware.Middleware, dir string, replicaID, parserQuantity, resultsQ1Quantity, resultsQ2Quantity int) (*Parser, error) {
+func New(queues [ClassCount]middleware.Middleware, finals Finals, dir string, replicaID, parserQuantity, resultsQ1Quantity, resultsQ2Quantity, q3Partitions int) (*Parser, error) {
 	if resultsQ1Quantity <= 0 {
 		resultsQ1Quantity = 1
 	}
 	if resultsQ2Quantity <= 0 {
 		resultsQ2Quantity = 1
 	}
+	if q3Partitions <= 0 {
+		q3Partitions = 1
+	}
 	p := &Parser{
 		queues:            queues,
-		q2Results:         q2Results,
+		finals:            finals,
 		replicaID:         replicaID,
 		resultsQ1Quantity: resultsQ1Quantity,
 		resultsQ2Quantity: resultsQ2Quantity,
+		q3Partitions:      q3Partitions,
 		counts:            make(map[string]*sentCounts),
 	}
 
@@ -270,14 +285,17 @@ func (p *Parser) closeIfComplete(clientID string, res batchlog.Result) error {
 	if err != nil {
 		return fmt.Errorf("publishing q1 ParsedEOF: %w", err)
 	}
-	err = p.sendPerReplica(p.q2Results, m.Bio, func(n uint32) (*middleware.Message, error) {
+	err = p.sendPerReplica(p.finals.Q2Results, m.Bio, func(n uint32) (*middleware.Message, error) {
 		return inner.SerializeParsedEOF(clientID, p.replicaID, 0, n, 0)
 	})
 	if err != nil {
 		return fmt.Errorf("publishing bio ParsedEOF: %w", err)
 	}
+	if err := p.sendToQ3Partitions(clientID, m.Abstract); err != nil {
+		return fmt.Errorf("publishing Q3 ParsedEOF: %w", err)
+	}
 
-	// TODO(paso 3): Q3/Q4/Q5 keep the old closure until their final nodes
+	// TODO(paso 3): Q4/Q5 keep the old closure until their final nodes
 	// move to batchlog
 	old, err := inner.SerializeParsedEOF(clientID, p.replicaID, sum(m.Q1), sum(m.Bio), m.Abstract)
 	if err != nil {
@@ -303,6 +321,20 @@ func (p *Parser) sendPerReplica(queue middleware.Middleware, counts []uint32, eo
 			return err
 		}
 		if err := queue.SendWithKey(*msg, strconv.Itoa(j+1)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// every Q3 partition gets the total
+func (p *Parser) sendToQ3Partitions(clientID string, abstract uint32) error {
+	msg, err := inner.SerializeParsedEOF(clientID, p.replicaID, 0, 0, abstract)
+	if err != nil {
+		return err
+	}
+	for j := 0; j < p.q3Partitions; j++ {
+		if err := p.finals.WordsShared.SendWithKey(*msg, fmt.Sprintf("%s_%d", q3PartitionPrefix, j)); err != nil {
 			return err
 		}
 	}

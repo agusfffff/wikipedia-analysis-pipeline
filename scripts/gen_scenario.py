@@ -221,6 +221,8 @@ def build_services(cfg):
             f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             f"RESULTS_Q1_QUANTITY={cfg['RESULTS_Q1_QUANTITY']}",
             f"RESULTS_Q2_QUANTITY={cfg['RESULTS_Q2_QUANTITY']}",
+            "SPLIT_WORDS_EXCHANGE=split_words",
+            f"PARTITIONS_R={cfg['PARTITIONS_R']}",
             f"REPLICA_ID={i}",
         ])
 
@@ -281,7 +283,7 @@ def build_services(cfg):
             f"PARTITIONS_R={r}",
             f"QUEUE_NAME=q3_{j}",
             "SPLIT_WORDS_EXCHANGE=split_words",
-            f"SPLIT_WORDS_AMOUNT={cfg['SPLIT_WORDS_QUANTITY']}",
+            f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             "RESULTS_EXCHANGE=results",
         ])
 
