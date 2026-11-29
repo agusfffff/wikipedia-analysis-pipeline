@@ -201,14 +201,22 @@ func (m *NodeMonitor) runPinger(ctx context.Context, conn *net.UDPConn, target N
 
 	handlePong := func(pong protocol.NodePong) {
 		misses = 0
+		recovered := state == nodeDown
 		switch state {
 		case nodeDown:
 			state = nodeOK
-			m.logger.Info("node recovered", eventAttr, "WD_NODE_UP", "node", target.ID, "role", target.Role, "generation", pong.Generation)
-			sendEvent(ExecutorEvent{Kind: RecoveryObserved, TargetID: target.ID, TargetKind: TargetNode, Generation: pong.Generation})
 		case nodeSuspected:
 			state = nodeOK
 			m.logger.Debug("node responding again", "node", target.ID, "role", target.Role)
+		}
+		// A generation bump means the process was replaced and is answering
+		// again. Even when the pinger never reached nodeDown (a stalled
+		// restart of a healthy node that comes back within a few pings), the
+		// executor must learn the recovery or its grace timer re-kills the
+		// target in a loop.
+		if recovered || (pong.Generation > generation && generation != 0) {
+			m.logger.Info("node recovered", eventAttr, "WD_NODE_UP", "node", target.ID, "role", target.Role, "generation", pong.Generation)
+			sendEvent(ExecutorEvent{Kind: RecoveryObserved, TargetID: target.ID, TargetKind: TargetNode, Generation: pong.Generation})
 		}
 		generation = pong.Generation
 		select {

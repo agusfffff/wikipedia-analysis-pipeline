@@ -421,6 +421,42 @@ func TestMonitorRecoveryWithOldAndNewGeneration(t *testing.T) {
 	}
 }
 
+func TestMonitorFastRestartEmitsRecoveryWithoutDownTransition(t *testing.T) {
+	var mu sync.Mutex
+	generation := uint64(1)
+	node, addr := startUDPNode(t, "worker_1", func(_ *udpNode, seq uint64, _ *net.UDPAddr, reply func(uint64, protocol.NodePong)) {
+		mu.Lock()
+		g := generation
+		mu.Unlock()
+		reply(seq, protocol.NodePong{ProcessedCount: 1, Generation: g})
+	})
+	cfg := MonitorConfig{
+		Nodes:            []NodeTarget{{ID: "worker_1", Role: "worker", Addr: addr}},
+		Interval:         15 * time.Millisecond,
+		Timeout:          10 * time.Millisecond,
+		NoProgressWindow: time.Hour,
+		MissedPings:      3,
+	}
+	collector, _, _ := startMonitor(t, cfg)
+
+	// Let the monitor learn generation 1 while the node is healthy.
+	waitForPings(t, node, 3, 3*time.Second)
+
+	// The executor restarts the node (e.g. after a stalled report); the
+	// replacement process answers so quickly that the pinger never reaches
+	// nodeDown. Recovery must still be reported, otherwise the executor's
+	// grace timer re-kills the healthy node in a loop.
+	mu.Lock()
+	generation = 2
+	mu.Unlock()
+	collector.waitFor(t, 3*time.Second, func(e ExecutorEvent) bool {
+		return e.Kind == RecoveryObserved && e.TargetID == "worker_1" && e.Generation == 2
+	})
+	if n := collector.count(recoveryFor("worker_1")); n != 1 {
+		t.Fatalf("expected exactly one recovery event, got %d", n)
+	}
+}
+
 func TestMonitorCancelCleansPendingWaits(t *testing.T) {
 	_, addr := startUDPNode(t, "silent_1", func(*udpNode, uint64, *net.UDPAddr, func(uint64, protocol.NodePong)) {})
 	cfg := MonitorConfig{
