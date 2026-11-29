@@ -1,8 +1,13 @@
 package main
 
 import (
+	"io"
+	"net"
 	"sync"
 	"testing"
+
+	"tp-wikimedia/common/messageprotocol/external"
+	"tp-wikimedia/common/progress"
 )
 
 func TestParseGatewayList(t *testing.T) {
@@ -200,5 +205,79 @@ func TestLoadBalancer_TransactionalLeastWorkRemainingAcrossConcurrentRouters(t *
 	}
 	if gwC.ID != gwB.ID {
 		t.Fatalf("expected clientC to be assigned to lighter gateway %s (50 MB), got %s (500 MB)", gwB.ID, gwC.ID)
+	}
+}
+
+// writeFailConn wraps a net.Conn whose every Write fails, to exercise the
+// router's failed-response path without a real socket error.
+type writeFailConn struct{ net.Conn }
+
+func (c writeFailConn) Write(_ []byte) (int, error) { return 0, io.ErrClosedPipe }
+
+func newProbeTestBalancer(t *testing.T) *LoadBalancer {
+	t.Helper()
+	lb, err := NewLoadBalancer([]GatewayEndpoint{{ID: "gw1", Host: "10.0.0.1", Port: 8001}})
+	if err != nil {
+		t.Fatalf("NewLoadBalancer failed: %v", err)
+	}
+	return lb
+}
+
+func TestHandleClientIncrementsProgressAfterSuccessfulAssignment(t *testing.T) {
+	lb := newProbeTestBalancer(t)
+
+	before := progress.Processed()
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handleClient(serverConn, lb)
+	}()
+
+	if err := external.WriteRouterRequestGateway(clientConn, "client-1", 1024); err != nil {
+		t.Fatalf("writing gateway request: %v", err)
+	}
+	msgType, err := external.ReadMsgType(clientConn)
+	if err != nil || msgType != external.MsgRouterResponseGateway {
+		t.Fatalf("response message type = %v, %v; want MsgRouterResponseGateway", msgType, err)
+	}
+	host, port, assignedID, err := external.ReadRouterResponseGateway(clientConn)
+	if err != nil {
+		t.Fatalf("reading gateway response: %v", err)
+	}
+	if host != "10.0.0.1" || port != 8001 || assignedID != "gw1:client-1" {
+		t.Fatalf("response = (%s, %d, %s), want (10.0.0.1, 8001, gw1:client-1)", host, port, assignedID)
+	}
+	<-done
+
+	if progress.Processed() != before+1 {
+		t.Fatal("successful assignment response did not increment progress")
+	}
+}
+
+func TestHandleClientDoesNotIncrementOnFailedResponseWrite(t *testing.T) {
+	lb := newProbeTestBalancer(t)
+
+	before := progress.Processed()
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handleClient(writeFailConn{serverConn}, lb)
+	}()
+
+	if err := external.WriteRouterRequestGateway(clientConn, "client-1", 1024); err != nil {
+		t.Fatalf("writing gateway request: %v", err)
+	}
+	<-done
+
+	if progress.Processed() != before {
+		t.Fatal("failed response write must not increment progress")
 	}
 }

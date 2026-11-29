@@ -19,6 +19,7 @@ import (
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/model"
+	"tp-wikimedia/common/progress"
 	"tp-wikimedia/common/ready"
 	"tp-wikimedia/common/state"
 )
@@ -481,6 +482,12 @@ func (s *Server) Shutdown() {
 
 func main() {
 	cfg := loadConfig()
+
+	progressServer, err := progress.StartFromEnv()
+	if err != nil {
+		log.Fatalf("[Gateway %s] Failed to start progress server: %v", cfg.GatewayID, err)
+	}
+	defer progressServer.Close()
 
 	server, err := NewServer(cfg)
 	if err != nil {

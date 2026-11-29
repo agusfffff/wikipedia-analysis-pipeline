@@ -11,6 +11,7 @@ import (
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/model"
+	"tp-wikimedia/common/progress"
 )
 
 // IngestionHandler handles the incoming article stream from a client session.
@@ -136,6 +137,7 @@ func (h *IngestionHandler) HandleClientIngestion(session *ClientSession, already
 			if err != nil {
 				return fmt.Errorf("error sending ACK for EndOfRecords to client %s: %w", session.ID, err)
 			}
+			progress.Increment()
 
 			return nil
 
@@ -178,5 +180,6 @@ func (h *IngestionHandler) ProcessBatchWithSeq(session *ClientSession, rawArticl
 	if err := session.WriteSafe(external.WriteAck); err != nil {
 		return fmt.Errorf("error sending ACK to client %s: %w", session.ID, err)
 	}
+	progress.Increment()
 	return nil
 }

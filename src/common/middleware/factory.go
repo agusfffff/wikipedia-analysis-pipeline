@@ -10,6 +10,8 @@ import (
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
+
+	"tp-wikimedia/common/progress"
 )
 
 var (
@@ -788,7 +790,9 @@ func consumeLoop(ch *amqp.Channel, msgCh <-chan amqp.Delivery, callbackFunc func
 		msg := Message{Body: string(msgD.Body)}
 
 		ack := func() {
-			_ = msgD.Ack(false)
+			if err := msgD.Ack(false); err == nil {
+				progress.Increment()
+			}
 		}
 
 		nack := func() {

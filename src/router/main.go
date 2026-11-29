@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"tp-wikimedia/common/messageprotocol/external"
+	"tp-wikimedia/common/progress"
 	"tp-wikimedia/common/ready"
 	"tp-wikimedia/common/state"
 )
@@ -59,12 +60,19 @@ func handleClient(conn net.Conn, lb *LoadBalancer) {
 		log.Printf("[Router] Failed to write gateway response to %s: %v", conn.RemoteAddr(), err)
 		return
 	}
+	progress.Increment()
 
 	log.Printf("[Router] Assigned client %s (estBytes=%d, from %s) -> Gateway %s:%d",
 		assignedClientID, estimatedBytes, conn.RemoteAddr(), endpoint.Host, endpoint.Port)
 }
 
 func main() {
+	progressServer, err := progress.StartFromEnv()
+	if err != nil {
+		log.Fatalf("[Router] Failed to start progress server: %v", err)
+	}
+	defer progressServer.Close()
+
 	replicaID, err := strconv.Atoi(getEnvOrDefault("REPLICA_ID", "1"))
 	if err != nil || replicaID <= 0 {
 		replicaID = 1
