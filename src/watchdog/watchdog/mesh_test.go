@@ -1,0 +1,387 @@
+package watchdog
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"tp-wikimedia/watchdog/protocol"
+)
+
+const (
+	meshTestDeadline  = 3 * time.Second
+	meshNoEventWindow = 200 * time.Millisecond
+)
+
+func meshTestConfig() MeshConfig {
+	return MeshConfig{
+		ReconnectInterval: 20 * time.Millisecond,
+		KeepAlive:         50 * time.Millisecond,
+		HandshakeTimeout:  500 * time.Millisecond,
+	}
+}
+
+type meshNode struct {
+	m      *PeerMesh
+	cancel context.CancelFunc
+	runErr chan error
+}
+
+func startMesh(t *testing.T, id int, generation uint64, peers map[int]string,
+	ln net.Listener, logger *slog.Logger) *meshNode {
+	t.Helper()
+	m := NewPeerMesh(id, generation, peers, ln, meshTestConfig(), logger)
+	ctx, cancel := context.WithCancel(context.Background())
+	runErr := make(chan error, 1)
+	go func() { runErr <- m.Run(ctx) }()
+	t.Cleanup(func() { cancel() })
+	return &meshNode{m: m, cancel: cancel, runErr: runErr}
+}
+
+func meshListeners(t *testing.T, ids []int) map[int]net.Listener {
+	t.Helper()
+	lns := make(map[int]net.Listener, len(ids))
+	for _, id := range ids {
+		lns[id] = listenTCP(t)
+	}
+	return lns
+}
+
+func meshAddrs(lns map[int]net.Listener) map[int]string {
+	peers := make(map[int]string, len(lns))
+	for id, ln := range lns {
+		peers[id] = ln.Addr().String()
+	}
+	return peers
+}
+
+// listenMeshTCP binds addr retrying, so a restarted mesh can reuse its
+// previous port once the old listener is closed.
+func listenMeshTCP(t *testing.T, addr string) net.Listener {
+	t.Helper()
+	for attempt := 0; attempt < 50; attempt++ {
+		ln, err := net.Listen("tcp4", addr)
+		if err == nil {
+			t.Cleanup(func() { ln.Close() })
+			return ln
+		}
+	}
+	t.Fatalf("could not rebind %s", addr)
+	return nil
+}
+
+func nextMeshEvent(t *testing.T, ch <-chan ConnectivityEvent) ConnectivityEvent {
+	t.Helper()
+	select {
+	case ev, ok := <-ch:
+		if !ok {
+			t.Fatal("events channel closed")
+		}
+		return ev
+	case <-time.After(meshTestDeadline):
+		t.Fatal("timed out waiting for mesh event")
+		return ConnectivityEvent{}
+	}
+}
+
+func expectNoMeshEvent(t *testing.T, ch <-chan ConnectivityEvent) {
+	t.Helper()
+	select {
+	case ev, ok := <-ch:
+		if ok {
+			t.Fatalf("unexpected event %+v", ev)
+		}
+		t.Fatal("events channel closed")
+	case <-time.After(meshNoEventWindow):
+	}
+}
+
+func nextMeshControl(t *testing.T, ch <-chan protocol.Control) protocol.Control {
+	t.Helper()
+	select {
+	case msg, ok := <-ch:
+		if !ok {
+			t.Fatal("controls channel closed")
+		}
+		return msg
+	case <-time.After(meshTestDeadline):
+		t.Fatal("timed out waiting for mesh control")
+		return protocol.Control{}
+	}
+}
+
+// countingListener counts successful accepts to assert one connection per pair.
+type countingListener struct {
+	net.Listener
+	accepts atomic.Int64
+}
+
+func (l *countingListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err == nil {
+		l.accepts.Add(1)
+	}
+	return conn, err
+}
+
+func rawDial(t *testing.T, addr string) net.Conn {
+	t.Helper()
+	conn, err := net.Dial("tcp4", addr)
+	if err != nil {
+		t.Fatalf("dial %s: %v", addr, err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return conn
+}
+
+// rawHandshake completes the mesh HELLO exchange over conn pretending to be
+// rawID with the given generation, and returns the mesh's own hello.
+func rawHandshake(t *testing.T, conn net.Conn, rawID int, generation uint64) protocol.Hello {
+	t.Helper()
+	if err := conn.SetDeadline(time.Now().Add(meshTestDeadline)); err != nil {
+		t.Fatalf("set deadline: %v", err)
+	}
+	hello := protocol.Hello{FromID: uint32(rawID), Generation: generation}
+	if err := protocol.WriteFrame(conn, protocol.EncodeHello(hello)); err != nil {
+		t.Fatalf("write hello: %v", err)
+	}
+	payload, err := protocol.ReadFrame(conn)
+	if err != nil {
+		t.Fatalf("read mesh hello: %v", err)
+	}
+	got, err := protocol.DecodeHello(payload)
+	if err != nil {
+		t.Fatalf("decode mesh hello: %v", err)
+	}
+	return got
+}
+
+// sendRawHello writes a hello and nothing else, for rejection assertions.
+func sendRawHello(t *testing.T, conn net.Conn, fromID int, generation uint64) {
+	t.Helper()
+	if err := conn.SetDeadline(time.Now().Add(meshTestDeadline)); err != nil {
+		t.Fatalf("set deadline: %v", err)
+	}
+	hello := protocol.Hello{FromID: uint32(fromID), Generation: generation}
+	if err := protocol.WriteFrame(conn, protocol.EncodeHello(hello)); err != nil {
+		t.Fatalf("write hello: %v", err)
+	}
+}
+
+// expectRejectClose asserts the mesh closes conn after answering the
+// bilateral hello: the first frame may be its hello, the next read must be
+// an EOF since the mesh writes its hello before validating direction.
+func expectRejectClose(t *testing.T, conn net.Conn) {
+	t.Helper()
+	_, err := protocol.ReadFrame(conn)
+	if err == nil {
+		if _, err := protocol.ReadFrame(conn); !errors.Is(err, io.EOF) {
+			t.Fatalf("second read err = %v, want EOF", err)
+		}
+		return
+	}
+	if !errors.Is(err, io.EOF) {
+		t.Fatalf("first read err = %v, want hello or EOF", err)
+	}
+}
+
+func writeRawControl(t *testing.T, conn net.Conn, msg protocol.Control) {
+	t.Helper()
+	if err := conn.SetDeadline(time.Now().Add(meshTestDeadline)); err != nil {
+		t.Fatalf("set deadline: %v", err)
+	}
+	if err := protocol.WriteFrame(conn, protocol.EncodeControl(msg)); err != nil {
+		t.Fatalf("write control: %v", err)
+	}
+}
+
+func readRawControl(t *testing.T, conn net.Conn) protocol.Control {
+	t.Helper()
+	if err := conn.SetDeadline(time.Now().Add(meshTestDeadline)); err != nil {
+		t.Fatalf("set deadline: %v", err)
+	}
+	payload, err := protocol.ReadFrame(conn)
+	if err != nil {
+		t.Fatalf("read control: %v", err)
+	}
+	msg, err := protocol.DecodeControl(payload)
+	if err != nil {
+		t.Fatalf("decode control: %v", err)
+	}
+	return msg
+}
+
+func assertMeshControl(t *testing.T, got, want protocol.Control) {
+	t.Helper()
+	if got != want {
+		t.Fatalf("control = %+v, want %+v", got, want)
+	}
+}
+
+func TestMeshUsesOneConnectionForBothDirections(t *testing.T) {
+	logger := discardLogger()
+	lns := meshListeners(t, []int{1, 2})
+	peers := meshAddrs(lns)
+	counted := &countingListener{Listener: lns[2]}
+
+	n1 := startMesh(t, 1, 1, peers, lns[1], logger)
+	n2 := startMesh(t, 2, 1, peers, counted, logger)
+
+	up2 := nextMeshEvent(t, n2.m.Events())
+	if up2.Kind != ConnectivityUp || up2.PeerID != 1 || up2.Generation != 1 {
+		t.Fatalf("event = %+v, want up peer 1 gen 1", up2)
+	}
+	up1 := nextMeshEvent(t, n1.m.Events())
+	if up1.Kind != ConnectivityUp || up1.PeerID != 2 || up1.Generation != 1 {
+		t.Fatalf("event = %+v, want up peer 2 gen 1", up1)
+	}
+	if n := counted.accepts.Load(); n != 1 {
+		t.Fatalf("accepted %d connections, want exactly 1", n)
+	}
+
+	election := protocol.Control{Type: protocol.ElectionType, FromID: 1}
+	if !n1.m.Send(context.Background(), 2, election) {
+		t.Fatal("send 1->2 failed while connected")
+	}
+	assertMeshControl(t, nextMeshControl(t, n2.m.Controls()), election)
+
+	ok := protocol.Control{Type: protocol.OKType, FromID: 2}
+	if !n2.m.Send(context.Background(), 1, ok) {
+		t.Fatal("send 2->1 failed while connected")
+	}
+	assertMeshControl(t, nextMeshControl(t, n1.m.Controls()), ok)
+
+	if n := counted.accepts.Load(); n != 1 {
+		t.Fatalf("accepted %d connections after traffic, want still 1", n)
+	}
+}
+
+func TestMeshDisconnectAndReconnect(t *testing.T) {
+	logger := discardLogger()
+	lns := meshListeners(t, []int{1, 2})
+	peers := meshAddrs(lns)
+
+	n1 := startMesh(t, 1, 1, peers, lns[1], logger)
+	n2 := startMesh(t, 2, 1, peers, lns[2], logger)
+
+	nextMeshEvent(t, n2.m.Events())
+	nextMeshEvent(t, n1.m.Events())
+
+	n2.cancel()
+	if err := <-n2.runErr; !errors.Is(err, context.Canceled) {
+		t.Fatalf("run err = %v, want context.Canceled", err)
+	}
+
+	down := nextMeshEvent(t, n1.m.Events())
+	if down.Kind != ConnectivityDown || down.PeerID != 2 || down.Generation != 1 {
+		t.Fatalf("event = %+v, want down peer 2 gen 1", down)
+	}
+	if n1.m.Send(context.Background(), 2, protocol.Control{Type: protocol.ElectionType, FromID: 1}) {
+		t.Fatal("send succeeded while peer 2 was down")
+	}
+
+	restarted := startMesh(t, 2, 2, peers, listenMeshTCP(t, peers[2]), logger)
+	up := nextMeshEvent(t, n1.m.Events())
+	if up.Kind != ConnectivityUp || up.PeerID != 2 || up.Generation != 2 || up.PrevGeneration != 1 {
+		t.Fatalf("event = %+v, want up peer 2 gen 2 prev 1", up)
+	}
+	if !n1.m.Send(context.Background(), 2, protocol.Control{Type: protocol.ElectionType, FromID: 1}) {
+		t.Fatal("send failed after reconnect")
+	}
+
+	n1.cancel()
+	if err := <-n1.runErr; !errors.Is(err, context.Canceled) {
+		t.Fatalf("run err = %v, want context.Canceled", err)
+	}
+	if _, ok := <-n1.m.Controls(); ok {
+		t.Fatal("controls channel not closed after Run returned")
+	}
+	if _, ok := <-n1.m.Events(); ok {
+		t.Fatal("events channel not closed after Run returned")
+	}
+	if n1.m.Send(context.Background(), 2, protocol.Control{Type: protocol.ElectionType, FromID: 1}) {
+		t.Fatal("send succeeded after Run returned")
+	}
+	restarted.cancel()
+}
+
+func TestMeshStaleCloseDoesNotDownCurrentSession(t *testing.T) {
+	logger := discardLogger()
+	ln := listenTCP(t)
+	addr := ln.Addr().String()
+	peers := map[int]string{2: "127.0.0.1:1", 3: addr}
+
+	n := startMesh(t, 3, 1, peers, ln, logger)
+
+	c1 := rawDial(t, addr)
+	if got := rawHandshake(t, c1, 2, 1); got.FromID != 3 {
+		t.Fatalf("mesh hello from %d, want 3", got.FromID)
+	}
+	up := nextMeshEvent(t, n.m.Events())
+	if up.Kind != ConnectivityUp || up.PeerID != 2 || up.Generation != 1 {
+		t.Fatalf("event = %+v, want up peer 2 gen 1", up)
+	}
+
+	// The same peer comes back with a newer generation: replace the session.
+	c2 := rawDial(t, addr)
+	rawHandshake(t, c2, 2, 2)
+	up2 := nextMeshEvent(t, n.m.Events())
+	if up2.Kind != ConnectivityUp || up2.PeerID != 2 || up2.Generation != 2 || up2.PrevGeneration != 1 {
+		t.Fatalf("event = %+v, want up peer 2 gen 2 prev 1", up2)
+	}
+
+	// The replacement session works in both directions.
+	election := protocol.Control{Type: protocol.ElectionType, FromID: 2}
+	writeRawControl(t, c2, election)
+	assertMeshControl(t, nextMeshControl(t, n.m.Controls()), election)
+	reply := protocol.Control{Type: protocol.OKType, FromID: 3}
+	if !n.m.Send(context.Background(), 2, reply) {
+		t.Fatal("send on replacement session failed")
+	}
+	assertMeshControl(t, readRawControl(t, c2), reply)
+
+	// Closing the stale generation-1 connection must not bring the
+	// generation-2 session down.
+	if err := c1.Close(); err != nil {
+		t.Fatalf("close stale conn: %v", err)
+	}
+	expectNoMeshEvent(t, n.m.Events())
+
+	coordinator := protocol.Control{Type: protocol.CoordinatorType, FromID: 2}
+	writeRawControl(t, c2, coordinator)
+	assertMeshControl(t, nextMeshControl(t, n.m.Controls()), coordinator)
+}
+
+func TestMeshRejectsWrongDirectionHello(t *testing.T) {
+	logger := discardLogger()
+	ln := listenTCP(t)
+	addr := ln.Addr().String()
+	peers := map[int]string{1: addr, 2: "127.0.0.1:1"}
+
+	n := startMesh(t, 1, 1, peers, ln, logger)
+
+	// Peer 2 must wait to be dialed; a hello from a higher ID is rejected.
+	c := rawDial(t, addr)
+	sendRawHello(t, c, 2, 1)
+	expectRejectClose(t, c)
+	expectNoMeshEvent(t, n.m.Events())
+}
+
+func TestMeshRejectsUnknownPeer(t *testing.T) {
+	logger := discardLogger()
+	ln := listenTCP(t)
+	addr := ln.Addr().String()
+	peers := map[int]string{3: addr, 4: "127.0.0.1:1"}
+
+	n := startMesh(t, 3, 1, peers, ln, logger)
+
+	c := rawDial(t, addr)
+	sendRawHello(t, c, 9, 1)
+	expectRejectClose(t, c)
+	expectNoMeshEvent(t, n.m.Events())
+}
