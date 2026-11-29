@@ -434,3 +434,24 @@ func TestAbortedClientDoesNotClose(t *testing.T) {
 		t.Errorf("sent ParsedEOF for an aborted client: %+v", eofs)
 	}
 }
+
+// a message that cannot be read never will: it is acked and dropped instead
+// of being requeued forever
+func TestMalformedMessageIsAckedAndDropped(t *testing.T) {
+	for name, body := range map[string]string{
+		"empty":           "",
+		"truncated batch": string([]byte{inner.MsgArticlesBatch, 0, 0}),
+		"truncated abort": string([]byte{inner.MsgClientAbort, 0, 0}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newParser(t, t.TempDir(), newQueues(), 1)
+			acked, nacked := false, false
+
+			p.handleMessage(middleware.Message{Body: body}, func() { acked = true }, func() { nacked = true })
+
+			if !acked || nacked {
+				t.Errorf("acked = %v, nacked = %v; want acked and not requeued", acked, nacked)
+			}
+		})
+	}
+}

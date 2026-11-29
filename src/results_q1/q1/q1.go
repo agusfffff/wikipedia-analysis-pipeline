@@ -2,6 +2,7 @@ package q1
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strconv"
@@ -48,17 +49,22 @@ func (r *ResultsQ1) Run() error {
 }
 
 func (r *ResultsQ1) handleMessage(msg middleware.Message, ack func(), nack func()) {
-	if err := r.process(msg); err != nil {
+	err := r.process(msg)
+	switch {
+	case err == nil:
+		ack()
+	case errors.Is(err, inner.ErrMalformed):
+		slog.Error("malformed message, dropping", "err", err)
+		ack()
+	default:
 		slog.Error("processing message, will be requeued", "err", err)
 		nack()
-		return
 	}
-	ack()
 }
 
 func (r *ResultsQ1) process(msg middleware.Message) error {
 	if len(msg.Body) == 0 {
-		return fmt.Errorf("empty message")
+		return fmt.Errorf("%w: empty", inner.ErrMalformed)
 	}
 
 	switch msg.Body[0] {
@@ -78,7 +84,7 @@ func (r *ResultsQ1) process(msg middleware.Message) error {
 func (r *ResultsQ1) handleBatch(msg middleware.Message) error {
 	clientID, _, k, articles, isEOF, err := inner.DeserializeParsedArticlesBatchWithSeq(&msg)
 	if err != nil {
-		return fmt.Errorf("deserializing parsed articles batch: %w", err)
+		return fmt.Errorf("%w: deserializing parsed articles batch: %w", inner.ErrMalformed, err)
 	}
 	if isEOF {
 		slog.Warn("legacy batch EOF ignored, waiting for ParsedEOF", "client", clientID)
@@ -99,7 +105,7 @@ func (r *ResultsQ1) handleBatch(msg middleware.Message) error {
 func (r *ResultsQ1) handleParsedEOF(msg middleware.Message) error {
 	clientID, parser, q1, _, _, err := inner.DeserializeParsedEOF(&msg)
 	if err != nil {
-		return fmt.Errorf("deserializing ParsedEOF: %w", err)
+		return fmt.Errorf("%w: deserializing ParsedEOF: %w", inner.ErrMalformed, err)
 	}
 	slog.Info("ParsedEOF received", "client", clientID, "parser", parser, "q1", q1)
 	res, err := r.log.SentCount(clientID, strconv.Itoa(parser), q1)
@@ -112,7 +118,7 @@ func (r *ResultsQ1) handleParsedEOF(msg middleware.Message) error {
 func (r *ResultsQ1) handleAbort(msg middleware.Message) error {
 	clientID, err := inner.DeserializeClientAbort(&msg)
 	if err != nil {
-		return fmt.Errorf("deserializing ClientAbort: %w", err)
+		return fmt.Errorf("%w: deserializing ClientAbort: %w", inner.ErrMalformed, err)
 	}
 	slog.Info("aborting client in results_q1", "client", clientID)
 	return r.log.Finish(clientID)

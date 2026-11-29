@@ -378,3 +378,24 @@ func TestDownloaderPropagatesOriginAndSeqNum(t *testing.T) {
 		t.Fatalf("got (%q, qid=%d, orig=%d, seq=%d, isEnd=%v, err=%v)", cid, qid, producerID, seqNum, isEnd, err)
 	}
 }
+
+// a message that cannot be read never will: it is acked and dropped instead
+// of being requeued forever
+func TestMalformedMessageIsAckedAndDropped(t *testing.T) {
+	for name, body := range map[string]string{
+		"empty":           "",
+		"truncated batch": string([]byte{inner.MsgParsedArticlesBatch, 0, 0}),
+		"truncated abort": string([]byte{inner.MsgClientAbort, 0, 0}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			downloader, _, _ := createDownload(t, 1, newWikimedia(nil), middlewaretest.New())
+			acked, nacked := false, false
+
+			downloader.handleMessage(middleware.Message{Body: body}, func() { acked = true }, func() { nacked = true })
+
+			if !acked || nacked {
+				t.Errorf("acked = %v, nacked = %v; want acked and not requeued", acked, nacked)
+			}
+		})
+	}
+}

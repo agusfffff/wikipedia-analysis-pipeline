@@ -1,9 +1,16 @@
 package inner
 
 import (
+	"errors"
+
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/model"
 )
+
+// ErrMalformed marks a message that cannot be read as a message of this
+// protocol (cut short, wrong type byte). reading it again gives the same
+// error, so the consumer drops it instead of requeueing it
+var ErrMalformed = errors.New("inner: malformed message")
 
 // Message type identifiers for inner binary protocol.
 const (

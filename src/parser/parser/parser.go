@@ -106,12 +106,17 @@ func (p *Parser) Run(input middleware.Middleware) error {
 }
 
 func (p *Parser) handleMessage(msg middleware.Message, ack func(), nack func()) {
-	if err := p.process(msg); err != nil {
+	err := p.process(msg)
+	switch {
+	case err == nil:
+		ack()
+	case errors.Is(err, inner.ErrMalformed):
+		slog.Error("malformed message, dropping", "err", err)
+		ack()
+	default:
 		slog.Error("processing message, will be requeued", "err", err)
 		nack()
-		return
 	}
-	ack()
 }
 
 // publish first and save after: so redelivery publishes again if something fails
@@ -119,7 +124,7 @@ func (p *Parser) process(msg middleware.Message) error {
 	if inner.MessageType(&msg) == inner.MsgClientAbort {
 		clientID, err := inner.DeserializeClientAbort(&msg)
 		if err != nil {
-			return fmt.Errorf("deserializing ClientAbort: %w", err)
+			return fmt.Errorf("%w: deserializing ClientAbort: %w", inner.ErrMalformed, err)
 		}
 
 		return p.abortClient(clientID)
@@ -127,7 +132,7 @@ func (p *Parser) process(msg middleware.Message) error {
 
 	clientID, articles, isEOF, expected, sourceID, k, err := inner.DeserializeArticlesBatchWithSeq(&msg)
 	if err != nil {
-		return fmt.Errorf("deserializing articles batch: %w", err)
+		return fmt.Errorf("%w: deserializing articles batch: %w", inner.ErrMalformed, err)
 	}
 
 	var res batchlog.Result

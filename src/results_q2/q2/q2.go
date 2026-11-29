@@ -1,6 +1,7 @@
 package q2
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"strconv"
@@ -46,17 +47,22 @@ func (r *ResultsQ2) Run() error {
 }
 
 func (r *ResultsQ2) handleMessage(msg middleware.Message, ack func(), nack func()) {
-	if err := r.process(msg); err != nil {
+	err := r.process(msg)
+	switch {
+	case err == nil:
+		ack()
+	case errors.Is(err, inner.ErrMalformed):
+		slog.Error("malformed message, dropping", "err", err)
+		ack()
+	default:
 		slog.Error("processing message, will be requeued", "err", err)
 		nack()
-		return
 	}
-	ack()
 }
 
 func (r *ResultsQ2) process(msg middleware.Message) error {
 	if len(msg.Body) == 0 {
-		return fmt.Errorf("empty message")
+		return fmt.Errorf("%w: empty", inner.ErrMalformed)
 	}
 
 	switch msg.Body[0] {
@@ -76,7 +82,7 @@ func (r *ResultsQ2) process(msg middleware.Message) error {
 func (r *ResultsQ2) handleBatch(msg middleware.Message) error {
 	clientID, queryID, _, k, isEnd, payload, err := inner.DeserializeQueryResultWithSeq(&msg)
 	if err != nil {
-		return fmt.Errorf("deserializing query result: %w", err)
+		return fmt.Errorf("%w: deserializing query result: %w", inner.ErrMalformed, err)
 	}
 
 	if queryID != model.Query2 {
@@ -100,7 +106,7 @@ func (r *ResultsQ2) handleBatch(msg middleware.Message) error {
 func (r *ResultsQ2) handleParsedEOF(msg middleware.Message) error {
 	clientID, parser, _, bio, _, err := inner.DeserializeParsedEOF(&msg)
 	if err != nil {
-		return fmt.Errorf("deserializing ParsedEOF: %w", err)
+		return fmt.Errorf("%w: deserializing ParsedEOF: %w", inner.ErrMalformed, err)
 	}
 	slog.Info("ParsedEOF received", "client", clientID, "parser", parser, "bio", bio)
 
@@ -114,7 +120,7 @@ func (r *ResultsQ2) handleParsedEOF(msg middleware.Message) error {
 func (r *ResultsQ2) handleAbort(msg middleware.Message) error {
 	clientID, err := inner.DeserializeClientAbort(&msg)
 	if err != nil {
-		return fmt.Errorf("deserializing ClientAbort: %w", err)
+		return fmt.Errorf("%w: deserializing ClientAbort: %w", inner.ErrMalformed, err)
 	}
 	slog.Info("aborting client in results_q2", "client", clientID)
 	return r.log.Finish(clientID)

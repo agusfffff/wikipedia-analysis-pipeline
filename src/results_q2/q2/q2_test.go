@@ -278,3 +278,23 @@ func TestAbortDropsTheClient(t *testing.T) {
 		t.Errorf("published %d messages for an aborted client, want 0", len(sent))
 	}
 }
+
+// a message that cannot be read never will: it is acked and dropped instead
+// of being requeued forever
+func TestMalformedMessageIsAckedAndDropped(t *testing.T) {
+	for name, body := range map[string]string{
+		"empty":           "",
+		"truncated batch": string([]byte{inner.MsgQueryResult, 0, 0}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			node := newNode(t, t.TempDir(), 1, middlewaretest.New())
+			acked, nacked := false, false
+
+			node.handleMessage(middleware.Message{Body: body}, func() { acked = true }, func() { nacked = true })
+
+			if !acked || nacked {
+				t.Errorf("acked = %v, nacked = %v; want acked and not requeued", acked, nacked)
+			}
+		})
+	}
+}

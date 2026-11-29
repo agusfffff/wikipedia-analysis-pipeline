@@ -118,12 +118,17 @@ func (downloader *Downloader) Run() error {
 }
 
 func (downloader *Downloader) handleMessage(msg middleware.Message, ack func(), nack func()) {
-	if err := downloader.process(msg); err != nil {
+	err := downloader.process(msg)
+	switch {
+	case err == nil:
+		ack()
+	case errors.Is(err, inner.ErrMalformed):
+		slog.Error("malformed message, dropping", "err", err)
+		ack()
+	default:
 		slog.Error("processing message, will be requeued", "err", err)
 		nack()
-		return
 	}
-	ack()
 }
 
 // process dispatches an input message by its type: parsed article batches are
@@ -132,7 +137,7 @@ func (downloader *Downloader) handleMessage(msg middleware.Message, ack func(), 
 // ParsedEOF). a ParsedEOF should not arrive here anymore: it is dropped
 func (downloader *Downloader) process(msg middleware.Message) error {
 	if len(msg.Body) == 0 {
-		return fmt.Errorf("empty message")
+		return fmt.Errorf("%w: empty", inner.ErrMalformed)
 	}
 
 	switch msg.Body[0] {
@@ -150,7 +155,7 @@ func (downloader *Downloader) process(msg middleware.Message) error {
 func (downloader *Downloader) handleBatch(msg middleware.Message) error {
 	clientId, origin, k, articles, isEOF, err := inner.DeserializeParsedArticlesBatchWithSeq(&msg)
 	if err != nil {
-		return fmt.Errorf("deserializing parsed articles batch: %w", err)
+		return fmt.Errorf("%w: deserializing parsed articles batch: %w", inner.ErrMalformed, err)
 	}
 
 	if isEOF {
@@ -170,7 +175,7 @@ func (downloader *Downloader) handleBatch(msg middleware.Message) error {
 func (downloader *Downloader) handleAbort(msg middleware.Message) error {
 	clientId, err := inner.DeserializeClientAbort(&msg)
 	if err != nil {
-		return fmt.Errorf("deserializing ClientAbort: %w", err)
+		return fmt.Errorf("%w: deserializing ClientAbort: %w", inner.ErrMalformed, err)
 	}
 
 	slog.Info("ClientAbort received, forwarding", "client", clientId)
