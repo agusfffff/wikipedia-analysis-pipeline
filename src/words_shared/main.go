@@ -52,13 +52,9 @@ func loadConfig() (words_shared.WordsSharedConfig, error) {
 		}
 	}
 
-	splitWordsAmount := 1
-	if swStr := os.Getenv("SPLIT_WORDS_AMOUNT"); swStr != "" {
-		var err error
-		splitWordsAmount, err = strconv.Atoi(swStr)
-		if err != nil || splitWordsAmount <= 0 {
-			return words_shared.WordsSharedConfig{}, errors.New("SPLIT_WORDS_AMOUNT must be a positive number")
-		}
+	parserQuantity, err := strconv.Atoi(os.Getenv("PARSER_QUANTITY"))
+	if err != nil || parserQuantity <= 0 {
+		return words_shared.WordsSharedConfig{}, errors.New("PARSER_QUANTITY environment variable is required and must be a positive number")
 	}
 
 	splitWordsExchange := os.Getenv("SPLIT_WORDS_EXCHANGE")
@@ -84,7 +80,7 @@ func loadConfig() (words_shared.WordsSharedConfig, error) {
 	return words_shared.WordsSharedConfig{
 		PartitionID:        partitionID,
 		PartitionsR:        partitionsR,
-		SplitWordsAmount:   splitWordsAmount,
+		ParserQuantity:     parserQuantity,
 		MomHost:            momHost,
 		MomPort:            momPort,
 		SplitWordsExchange: splitWordsExchange,
@@ -130,7 +126,11 @@ func run() int {
 		return 1
 	}
 
-	server := words_shared.NewWordsShared(config, inputExchange, resultsExchange)
+	server, err := words_shared.NewWordsShared(config, inputExchange, resultsExchange)
+	if err != nil {
+		slog.Error("While loading words_shared state", "err", err)
+		return 1
+	}
 
 	slog.Info("node started", "partition_id", config.PartitionID, "partitions_r", config.PartitionsR, "queue", config.QueueName)
 

@@ -2,371 +2,324 @@ package words_shared
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"log/slog"
-	"path/filepath"
-	"sync"
+	"strconv"
 
-	"tp-wikimedia/common/appendlog"
+	"tp-wikimedia/common/batchlog"
+	"tp-wikimedia/common/binio"
 	"tp-wikimedia/common/messageprotocol/external"
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/model"
 	"tp-wikimedia/common/shutdown"
-	"tp-wikimedia/common/stagesync"
 	"tp-wikimedia/common/state"
+)
+
+// languages of a word -> one bit each
+const (
+	langEn byte = 1 << iota
+	langFr
+	bothLanguages = langEn | langFr
 )
 
 type WordsSharedConfig struct {
 	PartitionID        int
 	PartitionsR        int
-	SplitWordsAmount   int
+	ParserQuantity     int
 	MomHost            string
 	MomPort            int
 	SplitWordsExchange string
 	SplitWordsPrefix   string
 	QueueName          string
 	ResultsExchange    string
+	StateDir           string
 }
 
-type wordState struct {
-	HasEn   bool
-	HasFr   bool
-	Emitted bool
-}
-
-type partial struct {
-	Words         map[string]wordState
-	Received      uint32
-	ReplicasEOF   map[int]uint32 // split_words replicaID -> expected batches
-	TotalExpected uint32
-	Finished      bool
-	dirty         uint32
-}
-
-func encodePartial(w *state.Writer, p partial) {
-	w.WriteBool(p.Finished)
-	w.WriteUint32(p.Received)
-	w.WriteUint32(p.TotalExpected)
-	w.WriteMapIntUint32(p.ReplicasEOF)
-	w.WriteUint32(uint32(len(p.Words)))
-	for word, st := range p.Words {
-		w.WriteString(word)
-		w.WriteBool(st.HasEn)
-		w.WriteBool(st.HasFr)
-		w.WriteBool(st.Emitted)
-	}
-}
-
-func decodePartial(r *state.Reader) partial {
-	p := partial{
-		Finished:      r.ReadBool(),
-		Received:      r.ReadUint32(),
-		TotalExpected: r.ReadUint32(),
-		ReplicasEOF:   r.ReadMapIntUint32(),
-	}
-	nWords := r.ReadCount()
-	p.Words = make(map[string]wordState, nWords)
-	for range nWords {
-		word := r.ReadString()
-		p.Words[word] = wordState{
-			HasEn:   r.ReadBool(),
-			HasFr:   r.ReadBool(),
-			Emitted: r.ReadBool(),
-		}
-	}
-	return p
-}
-
+// WordsShared is one partition of Q3: it gets every batch k of Abstract (with
+// the words of its partition, maybe none) and saves it in batchlog. once every
+// parser replica sent its ParsedEOF and all of them arrived, it publishes
+// the words seen in both languages
 type WordsShared struct {
-	partitionID      int
-	partitionsR      int
-	splitWordsAmount int
-	inputExchange    middleware.Middleware
-	resultsExchange  middleware.Middleware
-	results          *appendlog.Log
-	partialsStore    *state.ClientStore[partial]
-	recentFinished   *state.ExpiringSet
-	aborted          *state.ExpiringSet
-	mu               sync.Mutex
-	clientPartials   map[string]*partial
-	finishedClients  map[string]struct{}
+	partitionID     int
+	partitionsR     int
+	inputExchange   middleware.Middleware
+	resultsExchange middleware.Middleware
+	log             *batchlog.Log
+	languages       map[string]map[string]byte // client -> word -> languages
 }
 
-func NewWordsShared(
-	config WordsSharedConfig,
-	inputExchange, resultsExchange middleware.Middleware,
-) *WordsShared {
+func NewWordsShared(config WordsSharedConfig, inputExchange, resultsExchange middleware.Middleware) (*WordsShared, error) {
 	partitionsR := config.PartitionsR
 	if partitionsR <= 0 {
 		partitionsR = 2
 	}
-	splitWordsAmount := config.SplitWordsAmount
-	if splitWordsAmount <= 0 {
-		splitWordsAmount = 1
+	parserQuantity := config.ParserQuantity
+	if parserQuantity <= 0 {
+		parserQuantity = 1
+	}
+	dir := config.StateDir
+	if dir == "" {
+		dir = state.ResolveDir("words_shared", config.PartitionID)
 	}
 
-	dir := state.ResolveDir("words_shared", config.PartitionID)
-	partialsStore := state.NewClientStore[partial](filepath.Join(dir, "partials"), encodePartial, decodePartial)
-	recentFinished, err := state.NewExpiringSet(filepath.Join(dir, "finished_clients.bin"), state.DefaultEntryTTL)
-	if err != nil {
-		recentFinished, _ = state.NewExpiringSet("", state.DefaultEntryTTL)
-	}
-	aborted, err := state.NewExpiringSet(filepath.Join(dir, "aborted_clients.bin"), state.DefaultEntryTTL)
-	if err != nil {
-		aborted, _ = state.NewExpiringSet("", state.DefaultEntryTTL)
-	}
-	clientPartials := make(map[string]*partial)
-	finishedClients := make(map[string]struct{})
-	if loaded, err := partialsStore.LoadAll(); err == nil {
-		for cid, snap := range loaded {
-			if snap.Finished {
-				recentFinished.Add(cid)
-				_ = partialsStore.Drop(cid)
-				continue
-			}
-			s := snap
-			if s.Words == nil {
-				s.Words = make(map[string]wordState)
-			}
-			if s.ReplicasEOF == nil {
-				s.ReplicasEOF = make(map[int]uint32)
-			}
-			clientPartials[cid] = &s
-		}
-		if len(clientPartials) > 0 || len(finishedClients) > 0 {
-			slog.Info("recovered words_shared state from disk", "active_clients", len(clientPartials), "finished_clients", len(finishedClients))
-		}
+	ws := &WordsShared{
+		partitionID:     config.PartitionID,
+		partitionsR:     partitionsR,
+		inputExchange:   inputExchange,
+		resultsExchange: resultsExchange,
+		languages:       make(map[string]map[string]byte),
 	}
 
-	return &WordsShared{
-		partitionID:      config.PartitionID,
-		partitionsR:      partitionsR,
-		splitWordsAmount: splitWordsAmount,
-		inputExchange:    inputExchange,
-		resultsExchange:  resultsExchange,
-		results:          appendlog.New(dir),
-		partialsStore:    partialsStore,
-		recentFinished:   recentFinished,
-		aborted:          aborted,
-		clientPartials:   clientPartials,
-		finishedClients:  finishedClients,
+	log, err := batchlog.Open(dir, parserQuantity, 1, ws.apply)
+	if err != nil {
+		return nil, fmt.Errorf("opening batchlog: %w", err)
 	}
+	ws.log = log
+	return ws, nil
 }
 
 func (ws *WordsShared) Run() error {
 	defer ws.closeAll()
-	defer ws.flushState()
 	shutdown.StopConsumingOnSignal(ws.inputExchange)
-
-	return ws.inputExchange.StartConsuming(func(msg middleware.Message, ack, nack func()) {
-		ws.handleMessage(msg, ack, nack)
-	})
+	return ws.inputExchange.StartConsuming(ws.handleMessage)
 }
 
 func (ws *WordsShared) handleMessage(msg middleware.Message, ack func(), nack func()) {
-	if inner.MessageType(&msg) == inner.MsgClientAbort {
-		clientId, err := inner.DeserializeClientAbort(&msg)
-		if err != nil {
-			slog.Error("While deserializing ClientAbort", "err", err)
-			ack()
-			return
-		}
-		ws.abortClient(clientId)
+	err := ws.process(msg)
+	switch {
+	case err == nil:
 		ack()
-		return
+	case errors.Is(err, inner.ErrMalformed):
+		slog.Error("malformed message, dropping", "err", err)
+		ack()
+	default:
+		slog.Error("processing message, will be requeued", "err", err)
+		nack()
+	}
+}
+
+func (ws *WordsShared) process(msg middleware.Message) error {
+	if len(msg.Body) == 0 {
+		return fmt.Errorf("%w: empty", inner.ErrMalformed)
 	}
 
-	clientId, origin, pairs, isEOF, expected, err := inner.DeserializeSplitWordsBatch(&msg)
+	switch msg.Body[0] {
+	case inner.MsgSplitWordsBatch:
+		return ws.handleBatch(msg)
+	case inner.MsgParsedEOF:
+		return ws.handleParsedEOF(msg)
+	case inner.MsgClientAbort:
+		return ws.handleAbort(msg)
+	default:
+		slog.Warn("unknown message type, dropping", "type", msg.Body[0])
+		return nil
+	}
+}
+
+// batch k from split_words: its effect is the words whose languages changed
+func (ws *WordsShared) handleBatch(msg middleware.Message) error {
+	clientID, _, k, pairs, isEOF, _, err := inner.DeserializeSplitWordsBatchWithSeq(&msg)
 	if err != nil {
-		slog.Error("While deserializing split words batch", "client", clientId, "err", err)
-		ack()
-		return
+		return fmt.Errorf("%w: deserializing split words batch: %w", inner.ErrMalformed, err)
 	}
-	if ws.aborted != nil && ws.aborted.Has(clientId) {
-		ack()
-		return
-	}
-	slog.Debug("batch received", "client", clientId, "origin", origin, "pairs", len(pairs), "isEOF", isEOF)
 
 	if isEOF {
-		err = ws.handleEndOfRecordMessage(clientId, origin, expected)
-	} else {
-		err = ws.handleDataMessage(clientId, origin, pairs)
+		slog.Warn("legacy batch EOF ignored, waiting for ParsedEOF", "client", clientID)
+		return nil
 	}
+
+	effect := ws.changes(clientID, pairs)
+
+	res, err := ws.log.Batch(clientID, k, effect)
 	if err != nil {
-		slog.Error("While handling split words batch", "client", clientId, "err", err)
-		nack()
-		return
+		return fmt.Errorf("saving batch %d of client %s: %w", k, clientID, err)
 	}
-	ack()
+
+	if !res.Duplicate {
+		ws.apply(clientID, effect)
+	}
+	return ws.closeIfComplete(clientID, res)
 }
 
-func (ws *WordsShared) handleDataMessage(clientId string, origin int, pairs []inner.WordLanguagesPair) error {
-	ws.mu.Lock()
-	defer ws.mu.Unlock()
-
-	if ws.isFinished(clientId) {
-		slog.Warn("Data for already finished client", "client", clientId)
-		return nil
+// how many abstract batches a parser replica sent (all of them reach every
+// partition)
+func (ws *WordsShared) handleParsedEOF(msg middleware.Message) error {
+	clientID, parser, _, _, abstract, err := inner.DeserializeParsedEOF(&msg)
+	if err != nil {
+		return fmt.Errorf("%w: deserializing ParsedEOF: %w", inner.ErrMalformed, err)
 	}
 
-	p := ws.getPartial(clientId)
-	p.Received++
-	p.dirty++
+	slog.Info("ParsedEOF received", "client", clientID, "parser", parser, "abstract", abstract)
 
-	var matches []string
-	for _, pair := range pairs {
-		st := p.Words[pair.Word]
-		if st.Emitted {
-			continue
-		}
-		for _, lang := range pair.Languages {
-			if lang == "en" {
-				st.HasEn = true
-			} else if lang == "fr" {
-				st.HasFr = true
-			}
-		}
-		if st.HasEn && st.HasFr {
-			st.Emitted = true
-			matches = append(matches, pair.Word)
-		}
-		p.Words[pair.Word] = st
+	res, err := ws.log.SentCount(clientID, strconv.Itoa(parser), abstract)
+	if err != nil {
+		return fmt.Errorf("saving ParsedEOF of client %s: %w", clientID, err)
 	}
 
-	if len(matches) > 0 {
-		var buf bytes.Buffer
-		for _, word := range matches {
-			res := model.Q3Result{Word: word}
-			if err := external.WriteResultQ3(&buf, &res); err != nil {
-				return err
-			}
-		}
-		if err := ws.results.Append(clientId, buf.Bytes()); err != nil {
-			return fmt.Errorf("storing Q3 results for client %s: %w", clientId, err)
-		}
-	}
-
-	if p.dirty >= stagesync.DefaultFlushEvery {
-		_ = ws.partialsStore.Save(clientId, *p)
-		p.dirty = 0
-	}
-
-	return ws.checkLocalFinish(clientId, p)
+	return ws.closeIfComplete(clientID, res)
 }
 
-func (ws *WordsShared) handleEndOfRecordMessage(clientId string, origin int, expected uint32) error {
-	ws.mu.Lock()
-	defer ws.mu.Unlock()
-
-	if ws.isFinished(clientId) {
-		return nil
+func (ws *WordsShared) handleAbort(msg middleware.Message) error {
+	clientID, err := inner.DeserializeClientAbort(&msg)
+	if err != nil {
+		return fmt.Errorf("%w: deserializing ClientAbort: %w", inner.ErrMalformed, err)
 	}
 
-	p := ws.getPartial(clientId)
-	if _, already := p.ReplicasEOF[origin]; !already {
-		p.ReplicasEOF[origin] = expected
-		p.TotalExpected += expected
-		_ = ws.partialsStore.Save(clientId, *p)
-		p.dirty = 0
+	slog.Info("aborting client in words_shared", "client", clientID)
+
+	if err := ws.log.Finish(clientID); err != nil {
+		return err
 	}
 
-	return ws.checkLocalFinish(clientId, p)
-}
-
-func (ws *WordsShared) checkLocalFinish(clientId string, p *partial) error {
-	if len(p.ReplicasEOF) == ws.splitWordsAmount && p.Received == p.TotalExpected {
-		slog.Info("partition finished locally", "client", clientId, "partition", ws.partitionID, "received", p.Received)
-		return ws.finishClient(clientId)
-	}
+	delete(ws.languages, clientID)
 	return nil
 }
 
-func (ws *WordsShared) finishClient(clientId string) error {
-	var seq uint32
-	err := ws.results.ForEach(clientId, func(payload []byte) error {
-		seq++
-		msg, err := inner.SerializeQueryResultWithSeq(clientId, model.Query3, ws.partitionID, seq, false, string(payload))
-		if err != nil {
-			return err
+// effect of a batch: the words whose languages it changed, each with its
+// languages after the change (how many words, then word and languages). the
+// a words is in a log at most twice (2 languages)
+func (ws *WordsShared) changes(clientID string, pairs []inner.WordLanguagesPair) []byte {
+	words := ws.languages[clientID]
+	changed := make(map[string]byte)
+	var order []string
+	for _, pair := range pairs {
+		before, seen := changed[pair.Word]
+		if !seen {
+			before = words[pair.Word]
 		}
-		return ws.resultsExchange.SendWithKey(*msg, clientId)
+
+		after := before | languagesOf(pair)
+		if after == before {
+			continue
+		}
+
+		if !seen {
+			order = append(order, pair.Word)
+		}
+		changed[pair.Word] = after
+	}
+
+	w := binio.NewWriter()
+	w.WriteUint32(uint32(len(order)))
+
+	for _, word := range order {
+		w.WriteString(word)
+		w.WriteByte(changed[word])
+	}
+	return w.Bytes()
+}
+
+// a bit per language the word appeared in
+func languagesOf(pair inner.WordLanguagesPair) byte {
+	var langs byte
+	for _, lang := range pair.Languages {
+		switch lang {
+		case "en":
+			langs |= langEn
+		case "fr":
+			langs |= langFr
+		}
+	}
+	return langs
+}
+
+// calls function with each word of an effect and its languages
+func forEachWord(effect []byte, function func(word string, langs byte)) error {
+	r := binio.NewReader(effect)
+	for n := r.ReadUint32(); n > 0 && r.Err() == nil; n-- {
+		word := r.ReadString()
+		langs := r.ReadByte()
+		if r.Err() == nil {
+			function(word, langs)
+		}
+	}
+	return r.Err()
+}
+
+// sets the languages of the words of a saved batch
+func (ws *WordsShared) apply(clientID string, effect []byte) {
+	words, ok := ws.languages[clientID]
+	if !ok {
+		words = make(map[string]byte)
+		ws.languages[clientID] = words
+	}
+
+	err := forEachWord(effect, func(word string, langs byte) {
+		words[word] = langs
 	})
 	if err != nil {
-		return err
+		slog.Error("corrupt words_shared effect, skipping the rest", "client", clientID, "err", err)
 	}
+}
 
-	msg, err := inner.SerializeQueryEnd(clientId, model.Query3, ws.partitionID, ws.partitionsR)
+func (ws *WordsShared) closeIfComplete(clientID string, res batchlog.Result) error {
+	if !res.Complete {
+		return nil
+	}
+	slog.Info("client complete, publishing Q3 results", "client", clientID, "partition", ws.partitionID)
+	return ws.flush(clientID)
+}
+
+// publishes, for every saved batch, the words it completed, then
+// the end of query, then drops the client
+// SendPending skips batches confirmed
+func (ws *WordsShared) flush(clientID string) error {
+	err := ws.log.SendPending(clientID, func(k uint32, effect []byte) error {
+		return ws.sendResult(clientID, k, effect)
+	})
 	if err != nil {
+		return fmt.Errorf("publishing Q3 results of client %s: %w", clientID, err)
+	}
+	if err := ws.sendQueryEnd(clientID); err != nil {
 		return err
 	}
-	if err := ws.resultsExchange.SendWithKey(*msg, clientId); err != nil {
+	if err := ws.log.Finish(clientID); err != nil {
 		return err
 	}
-	slog.Info("query 3 completed and EOF sent to results", "client", clientId, "partition", ws.partitionID)
-
-	if err := ws.results.Drop(clientId); err != nil {
-		slog.Error("while dropping Q3 results", "client", clientId, "err", err)
-	}
-	delete(ws.clientPartials, clientId)
-	if ws.recentFinished != nil {
-		ws.recentFinished.Add(clientId)
-	} else {
-		ws.finishedClients[clientId] = struct{}{}
-	}
-	_ = ws.partialsStore.Drop(clientId)
+	delete(ws.languages, clientID)
 	return nil
 }
 
-func (ws *WordsShared) abortClient(clientId string) {
-	if ws.aborted != nil && !ws.aborted.Add(clientId) {
-		return
+// the words batch k completed, with seq = k. a batch that completed none is
+// not published, only marked as sent. a corrupt effect is logged and what
+// could be read is published: failing would retry it forever
+func (ws *WordsShared) sendResult(clientID string, k uint32, effect []byte) error {
+	var payload bytes.Buffer
+	err := forEachWord(effect, func(word string, langs byte) {
+		if langs == bothLanguages {
+			_ = external.WriteResultQ3(&payload, &model.Q3Result{Word: word})
+		}
+	})
+	if err != nil {
+		slog.Error("corrupt words_shared effect, publishing what could be read", "client", clientID, "k", k, "err", err)
 	}
-	slog.Info("aborting client in words_shared", "client", clientId)
-	ws.mu.Lock()
-	_ = ws.results.Drop(clientId)
-	_ = ws.partialsStore.Drop(clientId)
-	delete(ws.clientPartials, clientId)
-	delete(ws.finishedClients, clientId)
-	if ws.recentFinished != nil {
-		ws.recentFinished.Remove(clientId)
+	if payload.Len() == 0 {
+		return nil
 	}
-	ws.mu.Unlock()
+	msg, err := inner.SerializeQueryResultWithSeq(clientID, model.Query3, ws.partitionID, k, false, payload.String())
+	if err != nil {
+		return fmt.Errorf("serializing Q3 result message: %w", err)
+	}
+	return ws.resultsExchange.SendWithKey(*msg, clientID)
 }
 
-func (ws *WordsShared) flushState() {
-	ws.mu.Lock()
-	defer ws.mu.Unlock()
-	for cid, p := range ws.clientPartials {
-		if p.dirty == 0 {
-			continue
-		}
-		if err := ws.partialsStore.Save(cid, *p); err != nil {
-			slog.Error("while saving words_shared state", "client", cid, "err", err)
-		}
-		p.dirty = 0
+func (ws *WordsShared) sendQueryEnd(clientID string) error {
+	endMsg, err := inner.SerializeQueryEnd(clientID, model.Query3, ws.partitionID, ws.partitionsR)
+	if err != nil {
+		return fmt.Errorf("serializing end of Query3 for client %s: %w", clientID, err)
 	}
-}
-
-func (ws *WordsShared) isFinished(clientId string) bool {
-	_, ok := ws.finishedClients[clientId]
-	return ok
-}
-
-func (ws *WordsShared) getPartial(clientId string) *partial {
-	p, ok := ws.clientPartials[clientId]
-	if !ok {
-		p = &partial{
-			Words:       make(map[string]wordState),
-			ReplicasEOF: make(map[int]uint32),
-		}
-		ws.clientPartials[clientId] = p
+	if err := ws.resultsExchange.SendWithKey(*endMsg, clientID); err != nil {
+		return fmt.Errorf("publishing end of Query3 for client %s: %w", clientID, err)
 	}
-	return p
+	return nil
 }
 
 func (ws *WordsShared) closeAll() {
+	if err := ws.log.Close(); err != nil {
+		slog.Error("while closing batchlog", "err", err)
+	}
 	middlewares := []middleware.Middleware{ws.inputExchange, ws.resultsExchange}
 	for _, m := range middlewares {
 		if m != nil {
