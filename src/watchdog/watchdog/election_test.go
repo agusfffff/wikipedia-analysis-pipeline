@@ -544,6 +544,43 @@ func TestRejoinDoesNotStealLeadership(t *testing.T) {
 	waitLeader(t, n2.e, 2)
 }
 
+// TestStaleElectionAfterRejoinDoesNotReelect verifica que un ELECTION
+// atrasado de un peer menor (enviado mientras el destino estaba caído y
+// entregado tarde) no dispare una elección en un nodo ya asentado con un
+// coordinador conocido: el nodo reincorporado reanuncia al coordinador
+// vigente en vez de autoproclamarse.
+func TestStaleElectionAfterRejoinDoesNotReelect(t *testing.T) {
+	net := newFakeNetwork(1, 2, 3)
+	peers := map[int]string{1: "n1", 2: "n2", 3: "n3"}
+	n1 := startFakeElection(t, 1, peers, net, discardLogger())
+	n2 := startFakeElection(t, 2, peers, net, discardLogger())
+	waitLeader(t, n1.e, 2)
+	waitLeader(t, n2.e, 2)
+
+	// 3 reincorpora y acepta al coordinador vigente durante su observación.
+	n3 := startFakeElection(t, 3, peers, net, discardLogger())
+	up := ConnectivityEvent{Kind: ConnectivityUp, PeerID: 3, Generation: 2, PrevGeneration: 1}
+	if !n2.e.NotifyPeerEvent(context.Background(), up) {
+		t.Fatal("peer event not delivered")
+	}
+	change := nextLeaderChange(t, n3.e.LeaderChanges())
+	if change.OldLeader != 0 || change.NewLeader != 2 {
+		t.Fatalf("rejoined change = %+v, want {0 2}", change)
+	}
+	waitLeader(t, n3.e, 2)
+
+	// ELECTION atrasado de 1: quedó en vuelo cuando 3 estaba caído.
+	net.controls[3] <- protocol.Control{Type: protocol.ElectionType, FromID: 1}
+
+	// 3 ya tiene coordinador conocido: no se autoproclama ni transita a 3.
+	expectNoLeaderChange(t, n3.e.LeaderChanges(), 2*elTestTimeout)
+	if got := n3.e.Leader(); got != 2 {
+		t.Fatalf("leadership stolen by stale ELECTION: leader = %d, want 2", got)
+	}
+	waitLeader(t, n1.e, 2)
+	waitLeader(t, n2.e, 2)
+}
+
 func TestObserverExpiresWithoutCoordinator(t *testing.T) {
 	net := newFakeNetwork(3)
 	e := NewElection(3, map[int]string{3: "n3"}, net.sender(3), elTestConfig(), discardLogger())

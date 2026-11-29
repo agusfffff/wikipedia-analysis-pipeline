@@ -293,9 +293,12 @@ func (s *electionState) handleControl(msg protocol.Control) {
 }
 
 // handleElection answers a lower candidate with OK and, fuera del modo
-// observador y sin elección activa, lanza la propia elección. Un ELECTION
+// observador y sin elección activa, resuelve la candidatura. Un ELECTION
 // de un peer marcado caído se rechaza: estaría muerto y su mensaje es
-// atrasado.
+// atrasado. Con un coordinador ya conocido, la elección del menor es
+// obsoleta: se reanuncia el coordinador vigente en vez de lanzar una
+// elección propia, porque el nodo con mayor ID se autoproclamaría y robaría
+// el liderazgo ante un ELECTION atrasado (anti-flap).
 func (s *electionState) handleElection(fromID int) {
 	if s.down[fromID] || fromID > s.e.id {
 		return
@@ -306,6 +309,13 @@ func (s *electionState) handleElection(fromID int) {
 		eventAttr, "WD_ELECTION_OK_SENT", "to_id", fromID)
 
 	if s.observing() || s.electionActive() {
+		return
+	}
+	if leader := s.e.Leader(); leader != 0 {
+		reannounce := protocol.Control{Type: protocol.CoordinatorType, FromID: uint32(leader)}
+		s.e.sendControl(fromID, reannounce)
+		s.e.logger.Info("coordinator re-announced to lower candidate",
+			eventAttr, "WD_COORDINATOR_ANNOUNCED", "leader_id", leader, "to_id", fromID)
 		return
 	}
 	s.startElection(reasonElectionRecv)
