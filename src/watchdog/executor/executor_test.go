@@ -145,7 +145,7 @@ func TestExecutorCoalescesDuringCooldown(t *testing.T) {
 func TestExecutorGraceExpiryRetryUntilBackoff(t *testing.T) {
 	cfg := ExecutorConfig{
 		StartGrace:         20 * time.Millisecond,
-		FailBackoff:        60 * time.Millisecond,
+		FailBackoff:        180 * time.Millisecond,
 		MaxRestartAttempts: 2,
 	}
 	ctrl := &testutil.FakeContainerController{}
@@ -158,12 +158,11 @@ func TestExecutorGraceExpiryRetryUntilBackoff(t *testing.T) {
 	// drives the retry.
 	testutil.WaitForCalls(t, ctrl, 4, 2*time.Second)
 
-	// Attempts are exhausted: further grace expirations back off instead of
-	// restarting.
-	testutil.AssertNoExtraCalls(t, ctrl, 4, 150*time.Millisecond)
+	// Attempts are exhausted: during backoff no restart happens.
+	testutil.AssertNoExtraCalls(t, ctrl, 4, 100*time.Millisecond)
 
-	// After the backoff elapses, eligibility is recovered.
-	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 7}
+	// Once the backoff elapses without recovery, the executor automatically
+	// retries the still-down target without waiting for a new RestartRequested.
 	testutil.WaitForCalls(t, ctrl, 6, 2*time.Second)
 }
 

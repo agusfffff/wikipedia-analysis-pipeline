@@ -7,7 +7,6 @@ package leadership
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"sync"
 
@@ -151,7 +150,7 @@ func (s *LeaderSupervisor) startTerm(ctx context.Context, tracker *Tracker) {
 			eventAttr, "WD_PEER_RESTART_ENQUEUED", "peer_id", peerID)
 		chanutil.SendOrDone(term.ctx, term.events, executor.ExecutorEvent{
 			Kind:       executor.RestartRequested,
-			TargetID:   ContainerName(peerID),
+			TargetID:   tracker.ContainerName(peerID),
 			TargetKind: executor.TargetWatchdog,
 			Reason:     "peer_down",
 			Generation: tracker.Generation(peerID),
@@ -172,10 +171,4 @@ func (s *LeaderSupervisor) StopTerm() {
 	}
 	term.cancel()
 	term.wg.Wait()
-}
-
-// ContainerName is the container a watchdog restart targets for a peer: the
-// compose service name derived from its numeric ID.
-func ContainerName(peerID int) string {
-	return fmt.Sprintf("watchdog_%d", peerID)
 }

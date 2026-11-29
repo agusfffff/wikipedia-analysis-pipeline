@@ -54,6 +54,18 @@ func parsePort(key, fallback string) (int, error) {
 	return value, nil
 }
 
+func parseHostPort(envKey, entry string) (string, error) {
+	host, portStr, err := net.SplitHostPort(entry)
+	if err != nil || host == "" {
+		return "", fmt.Errorf("%s entry %q must be a host:port address", envKey, entry)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < minPortNumber || port > maxPortNumber {
+		return "", fmt.Errorf("%s entry %q has an invalid port, must be between 1 and 65535", envKey, entry)
+	}
+	return host, nil
+}
+
 func parsePeers(raw string) (map[int]string, error) {
 	peers := make(map[int]string)
 	parts := strings.Split(raw, ",")
@@ -62,13 +74,8 @@ func parsePeers(raw string) (map[int]string, error) {
 		if entry == "" {
 			return nil, fmt.Errorf("WD_PEERS has an empty entry at position %d", i+1)
 		}
-		host, portStr, err := net.SplitHostPort(entry)
-		if err != nil || host == "" {
-			return nil, fmt.Errorf("WD_PEERS entry %q must be a host:port address", entry)
-		}
-		port, err := strconv.Atoi(portStr)
-		if err != nil || port < minPortNumber || port > maxPortNumber {
-			return nil, fmt.Errorf("WD_PEERS entry %q has an invalid port, must be between 1 and 65535", entry)
+		if _, err := parseHostPort("WD_PEERS", entry); err != nil {
+			return nil, err
 		}
 		peers[i+1] = entry
 	}
@@ -87,13 +94,9 @@ func parseNodes(raw string) ([]monitor.NodeTarget, error) {
 		if entry == "" {
 			return nil, fmt.Errorf("WD_NODES has an empty entry at position %d", i+1)
 		}
-		host, portStr, err := net.SplitHostPort(entry)
-		if err != nil || host == "" {
-			return nil, fmt.Errorf("WD_NODES entry %q must be a host:port address", entry)
-		}
-		port, err := strconv.Atoi(portStr)
-		if err != nil || port < minPortNumber || port > maxPortNumber {
-			return nil, fmt.Errorf("WD_NODES entry %q has an invalid port, must be between 1 and 65535", entry)
+		host, err := parseHostPort("WD_NODES", entry)
+		if err != nil {
+			return nil, err
 		}
 		if prev, dup := positions[host]; dup {
 			return nil, fmt.Errorf("WD_NODES entry %q duplicates node id %q from position %d", entry, host, prev)

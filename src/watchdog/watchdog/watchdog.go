@@ -62,8 +62,8 @@ func (w *Watchdog) Leader() int {
 	return 0
 }
 
-// Run clears a stale readiness file, opens the control socket and delegates
-// to run, so a restart never inherits the readiness of a previous process.
+// Run clears a stale readiness file, opens the control socket, marks the
+// node ready and delegates to run, removing the readiness file on exit.
 func (w *Watchdog) Run(ctx context.Context) error {
 	if err := os.Remove(ready.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		w.logger.Warn("while clearing stale ready file", "err", err)
@@ -74,6 +74,13 @@ func (w *Watchdog) Run(ctx context.Context) error {
 		return fmt.Errorf("listen control port %d: %w", w.cfg.ControlPort, err)
 	}
 	defer control.Close()
+
+	ready.Mark()
+	defer func() {
+		if err := os.Remove(ready.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			w.logger.Warn("while removing ready file", "err", err)
+		}
+	}()
 
 	return w.run(ctx, control)
 }
@@ -111,8 +118,6 @@ func (w *Watchdog) run(ctx context.Context, control net.Listener) error {
 	w.logger.Info("watchdog started", eventAttr, "WD_STARTED",
 		"id", w.cfg.ID, "peers", w.cfg.Peers, "generation", w.generation)
 
-	ready.Mark()
-
 	loop := eventLoop{
 		events:  peerMesh.Events(),
 		changes: el.LeaderChanges(),
@@ -126,10 +131,6 @@ func (w *Watchdog) run(ctx context.Context, control net.Listener) error {
 	w.leadership.StopTerm()
 
 	wg.Wait()
-
-	if err := os.Remove(ready.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		w.logger.Warn("while removing ready file", "err", err)
-	}
 
 	if fatal {
 		return fmt.Errorf("watchdog component failed: %w", runErr)
@@ -207,15 +208,13 @@ func (w *Watchdog) consumeEvents(ctx context.Context, cancel context.CancelFunc,
 // events into the current leadership term.
 func (w *Watchdog) handlePeerEvent(ctx context.Context, ev mesh.ConnectivityEvent,
 	notify func(context.Context, mesh.ConnectivityEvent) bool, tracker *leadership.Tracker) {
-	notify(ctx, ev)
-
 	var fwd executor.ExecutorEvent
 	switch ev.Kind {
 	case mesh.ConnectivityDown:
 		tracker.Set(ev.PeerID, "down", ev.Generation)
 		fwd = executor.ExecutorEvent{
 			Kind:       executor.RestartRequested,
-			TargetID:   leadership.ContainerName(ev.PeerID),
+			TargetID:   tracker.ContainerName(ev.PeerID),
 			TargetKind: executor.TargetWatchdog,
 			Reason:     "peer_down",
 			Generation: ev.Generation,
@@ -224,13 +223,16 @@ func (w *Watchdog) handlePeerEvent(ctx context.Context, ev mesh.ConnectivityEven
 		tracker.Set(ev.PeerID, "up", ev.Generation)
 		fwd = executor.ExecutorEvent{
 			Kind:       executor.RecoveryObserved,
-			TargetID:   leadership.ContainerName(ev.PeerID),
+			TargetID:   tracker.ContainerName(ev.PeerID),
 			TargetKind: executor.TargetWatchdog,
 			Generation: ev.Generation,
 		}
 	default:
+		notify(ctx, ev)
 		return
 	}
+
+	notify(ctx, ev)
 	w.leadership.Forward(fwd)
 }
 

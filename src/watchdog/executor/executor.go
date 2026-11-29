@@ -72,10 +72,15 @@ type ContainerController interface {
 }
 
 // restartSignal is the only signal the executor uses to restart a container.
-const restartSignal = "SIGKILL"
+const (
+	eventAttr     = "event"
+	restartSignal = "SIGKILL"
+	startTimeout  = 10 * time.Second
+)
 
 type executorTargetState struct {
 	kind          TargetKind
+	reason        string
 	generation    uint64
 	attempts      int
 	restarting    bool
@@ -175,6 +180,9 @@ func (r *executorState) handleRestartRequested(ev ExecutorEvent, st *executorTar
 		return
 	}
 	st.generation = ev.Generation
+	if ev.Reason != "" {
+		st.reason = ev.Reason
+	}
 
 	switch {
 	case st.restarting:
@@ -197,15 +205,17 @@ func (r *executorState) handleRecoveryObserved(ev ExecutorEvent, st *executorTar
 	st.attempts = 0
 	st.restarting = false
 	r.stopTimer(ev.TargetID)
-	r.executor.logger.Info("executor recovery confirmed", "target", ev.TargetID, "generation", ev.Generation)
+	r.executor.logger.Info("executor recovery confirmed", eventAttr, "WD_RESTART_CONFIRMED", "target", ev.TargetID, "generation", ev.Generation)
 }
 
 func (r *executorState) schedule(targetID string, st *executorTargetState, d time.Duration, kind ExecutorEventKind) {
 	r.stopTimer(targetID)
 	st.cycleID++
+	cycleID := st.cycleID
+	targetKind := st.kind
 
 	f := func() {
-		ev := ExecutorEvent{Kind: kind, TargetID: targetID, TargetKind: st.kind, CycleID: st.cycleID}
+		ev := ExecutorEvent{Kind: kind, TargetID: targetID, TargetKind: targetKind, CycleID: cycleID}
 		chanutil.SendOrDone(r.ctx, r.executor.events, ev)
 	}
 
@@ -219,11 +229,12 @@ func (r *executorState) restart(targetID string, st *executorTargetState) {
 	st.attempts++
 	st.restarting = true
 	st.cooldownUntil = time.Now().Add(r.executor.cfg.RestartCooldown)
-	r.executor.logger.Info("executor restarting target", "target", targetID, "attempt", st.attempts, "signal", restartSignal)
+	r.executor.logger.Info("executor restarting target", eventAttr, "WD_RESTART_EXECUTED", "target", targetID, "reason", st.reason, "attempt", st.attempts, "signal", restartSignal)
 	if err := r.executor.containers.KillContainer(r.ctx, targetID, restartSignal); err != nil {
 		r.executor.logger.Warn("executor kill failed, attempting start anyway", "target", targetID, "error", err)
 	}
-	startCtx := context.WithoutCancel(r.ctx)
+	startCtx, cancel := context.WithTimeout(context.WithoutCancel(r.ctx), startTimeout)
+	defer cancel()
 	if err := r.executor.containers.StartContainer(startCtx, targetID); err != nil {
 		r.executor.logger.Warn("executor start failed", "target", targetID, "error", err)
 	}
@@ -237,7 +248,7 @@ func (r *executorState) handleGraceExpired(ev ExecutorEvent, st *executorTargetS
 	if st.attempts >= r.executor.cfg.MaxRestartAttempts {
 		st.restarting = false
 		r.schedule(ev.TargetID, st, r.executor.cfg.FailBackoff, BackoffExpired)
-		r.executor.logger.Warn("executor restart attempts exhausted, backing off", "target", ev.TargetID, "attempts", st.attempts)
+		r.executor.logger.Warn("executor restart attempts exhausted, backing off", eventAttr, "WD_TARGET_BACKOFF", "target", ev.TargetID, "attempts", st.attempts)
 		return
 	}
 	r.restart(ev.TargetID, st)
@@ -248,5 +259,6 @@ func (r *executorState) handleBackoffExpired(ev ExecutorEvent, st *executorTarge
 		return
 	}
 	st.attempts = 0
-	r.executor.logger.Info("executor restart eligibility recovered", "target", ev.TargetID)
+	r.executor.logger.Info("executor restart eligibility recovered", eventAttr, "WD_TARGET_ELIGIBLE", "target", ev.TargetID)
+	r.restart(ev.TargetID, st)
 }

@@ -710,3 +710,50 @@ func TestElectionStopsOnCancel(t *testing.T) {
 		t.Fatal("peer event delivered after Run returned")
 	}
 }
+
+func TestZeroObserverPeriodStartsImmediatelyWithoutPanic(t *testing.T) {
+	net := newFakeNetwork(1, 2)
+	peers := map[int]string{1: "n1", 2: "n2"}
+	cfg := ElectionConfig{Timeout: elTestTimeout, ObserverPeriod: 0}
+	e := NewElection(2, peers, net.sender(2), cfg, testutil.DiscardLogger())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runErr := make(chan error, 1)
+	go func() { runErr <- e.Run(ctx, net.controls[2]) }()
+
+	waitLeader(t, e, 2)
+	change := nextLeaderChange(t, e.LeaderChanges())
+	if change != (LeaderChange{OldLeader: 0, NewLeader: 2}) {
+		t.Fatalf("leader change = %+v, want {0 2}", change)
+	}
+	cancel()
+	<-runErr
+}
+
+func TestLowerCoordinatorReannouncesLeaderWithoutStealing(t *testing.T) {
+	net := newFakeNetwork(1, 2, 3)
+	peers := map[int]string{1: "n1", 2: "n2", 3: "n3"}
+	n3 := startFakeElection(t, 3, peers, net, testutil.DiscardLogger())
+
+	// Node 3 rejoins and accepts node 2 as leader during observer mode.
+	net.deliver(3, protocol.Control{Type: protocol.CoordinatorType, FromID: 2})
+	waitLeader(t, n3.e, 2)
+	nextLeaderChange(t, n3.e.LeaderChanges())
+
+	// A stale COORDINATOR from lower node 1 must NOT cause node 3 to steal
+	// leadership from 2; node 3 re-announces 2 to node 1 instead.
+	net.deliver(3, protocol.Control{Type: protocol.CoordinatorType, FromID: 1})
+
+	select {
+	case msg := <-net.controls[1]:
+		if msg != (protocol.Control{Type: protocol.CoordinatorType, FromID: 2}) {
+			t.Fatalf("node 1 got %+v, want COORDINATOR(2)", msg)
+		}
+	case <-time.After(elTestDeadline):
+		t.Fatal("node 1 did not receive re-announced COORDINATOR(2)")
+	}
+	if got := n3.e.Leader(); got != 2 {
+		t.Fatalf("node 3 leader = %d, want 2 (must not steal leadership)", got)
+	}
+}

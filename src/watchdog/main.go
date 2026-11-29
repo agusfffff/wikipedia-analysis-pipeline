@@ -24,7 +24,7 @@ func run() int {
 		slog.Error("While initializing logs", "err", err)
 		return 1
 	}
-	logger := slog.Default().With("wd_id", cfg.ID)
+	logger := slog.Default()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -34,11 +34,11 @@ func run() int {
 	wd := watchdog.New(cfg, generation, logger, containers)
 
 	if err := wd.Run(ctx); err != nil {
-		logger.Error("While running watchdog", "err", err)
+		logger.Error("While running watchdog", "wd_id", cfg.ID, "err", err)
 		return 1
 	}
 
-	logger.Info("watchdog stopped")
+	logger.Info("watchdog stopped", "wd_id", cfg.ID)
 	return 0
 }
 

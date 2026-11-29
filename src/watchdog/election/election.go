@@ -81,7 +81,7 @@ func NewElection(id int, peers map[int]string, sender ControlSender,
 		peers:         peers,
 		sender:        sender,
 		cfg:           cfg,
-		logger:        logger.With("wd_id", id),
+		logger:        logger,
 		events:        make(chan mesh.ConnectivityEvent, channelCapacity),
 		leaderChanges: make(chan LeaderChange, channelCapacity),
 		done:          make(chan struct{}),
@@ -123,7 +123,7 @@ func (e *Election) Run(ctx context.Context, controls <-chan protocol.Control) er
 	if err := e.cfg.validate(); err != nil {
 		return err
 	}
-	state := electionState{e: e, timer: time.NewTimer(time.Hour), down: make(map[int]bool)}
+	state := electionState{e: e, ctx: ctx, timer: time.NewTimer(time.Hour), down: make(map[int]bool)}
 	if !state.timer.Stop() {
 		<-state.timer.C
 	}
@@ -344,7 +344,8 @@ func (s *electionState) handleOK(fromID int) {
 // a peer reported down is always rejected. Otherwise, during observer mode
 // it is accepted even from a lower ID; outside it, a higher ID displaces the
 // leader, an equal one only confirms, and a lower one does not displace the
-// current leader and triggers an election.
+// current leader — the standing coordinator is re-announced to fromID so
+// anti-flap is preserved without stealing leadership.
 func (s *electionState) handleCoordinator(fromID int) {
 	if s.down[fromID] {
 		return
@@ -356,9 +357,10 @@ func (s *electionState) handleCoordinator(fromID int) {
 	case fromID == leader:
 		s.stopTimer()
 	default:
-		if !s.electionActive() {
-			s.startElection(reasonCoordinatorDown)
-		}
+		reannounce := protocol.Control{Type: protocol.CoordinatorType, FromID: uint32(leader)}
+		s.sendControl(fromID, reannounce)
+		s.e.logger.Info("coordinator re-announced to lower coordinator",
+			eventAttr, "WD_COORDINATOR_ANNOUNCED", "leader_id", leader, "to_id", fromID)
 	}
 }
 

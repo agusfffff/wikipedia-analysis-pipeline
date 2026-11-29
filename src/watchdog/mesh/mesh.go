@@ -57,6 +57,7 @@ const (
 	meshDefaultReconnectInterval = time.Second
 	meshDefaultKeepAlive         = 3 * time.Second
 	meshDefaultHandshakeTimeout  = 2 * time.Second
+	meshKeepAliveCount           = 3
 	meshChannelCapacity          = 16
 )
 
@@ -148,8 +149,11 @@ type PeerMesh struct {
 	cfg        MeshConfig
 	logger     *slog.Logger
 
-	mu     sync.Mutex
-	tracks map[int]*peerTrack
+	mu            sync.Mutex
+	closed        bool
+	tracks        map[int]*peerTrack
+	pendingEvents []ConnectivityEvent
+	eventNotify   chan struct{}
 
 	ctx context.Context
 	wg  sync.WaitGroup
@@ -173,15 +177,16 @@ func NewPeerMesh(id int, generation uint64, peers map[int]string, listener net.L
 		cfg.HandshakeTimeout = meshDefaultHandshakeTimeout
 	}
 	return &PeerMesh{
-		id:         id,
-		generation: generation,
-		peers:      peers,
-		listener:   listener,
-		cfg:        cfg,
-		logger:     logger.With("wd_id", id),
-		tracks:     make(map[int]*peerTrack),
-		controls:   make(chan protocol.Control, meshChannelCapacity),
-		events:     make(chan ConnectivityEvent, meshChannelCapacity),
+		id:          id,
+		generation:  generation,
+		peers:       peers,
+		listener:    listener,
+		cfg:         cfg,
+		logger:      logger,
+		tracks:      make(map[int]*peerTrack),
+		eventNotify: make(chan struct{}, 1),
+		controls:    make(chan protocol.Control, meshChannelCapacity),
+		events:      make(chan ConnectivityEvent, meshChannelCapacity),
 	}
 }
 
@@ -223,7 +228,7 @@ func (m *PeerMesh) Send(ctx context.Context, peerID int, msg protocol.Control) b
 	}
 	// Full queue: the writer goroutine cannot keep up, so this session is
 	// effectively dead. teardown only emits when s is still the current
-	// session, so stale sends stay quiet.
+	// session, so stale sends stay quiet; enqueueEventLocked never blocks.
 	m.teardown(s)
 	return false
 }
@@ -234,7 +239,8 @@ func (m *PeerMesh) Run(ctx context.Context) error {
 	}
 	m.ctx = ctx
 
-	m.wg.Add(1)
+	m.wg.Add(2)
+	go m.emitLoop()
 	go m.acceptLoop()
 
 	for peerID, addr := range m.peers {
@@ -257,6 +263,7 @@ func (m *PeerMesh) Run(ctx context.Context) error {
 func (m *PeerMesh) shutdownSessions() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.closed = true
 	for _, tr := range m.tracks {
 		if tr.session != nil {
 			tr.session.shutdown()
@@ -336,6 +343,9 @@ func (m *PeerMesh) connect(peerID int, addr string) {
 // peer; wantPeer < 0 (inbound accept) requires a known lower ID, since the
 // lower ID of a pair is the one that dials.
 func (m *PeerMesh) handshake(conn net.Conn, wantPeer int) (protocol.Hello, error) {
+	stopCancel := context.AfterFunc(m.ctx, func() { conn.Close() })
+	defer stopCancel()
+
 	if err := conn.SetDeadline(time.Now().Add(m.cfg.HandshakeTimeout)); err != nil {
 		return protocol.Hello{}, err
 	}
@@ -356,13 +366,12 @@ func (m *PeerMesh) setAliveProperties(conn net.Conn) error {
 		return nil
 	}
 
-	if err := tc.SetKeepAlive(true); err != nil {
-		return err
-	}
-	if err := tc.SetKeepAlivePeriod(m.cfg.KeepAlive); err != nil {
-		return err
-	}
-	return nil
+	return tc.SetKeepAliveConfig(net.KeepAliveConfig{
+		Enable:   true,
+		Idle:     m.cfg.KeepAlive,
+		Interval: m.cfg.KeepAlive,
+		Count:    meshKeepAliveCount,
+	})
 }
 
 func (m *PeerMesh) getHello(conn net.Conn, wantPeer int) (protocol.Hello, error) {
@@ -418,10 +427,15 @@ func (m *PeerMesh) activate(conn net.Conn, peerID int, generation uint64) {
 }
 
 // install registers s as the live session for its peer, replacing a stale
-// session from an older generation. It reports false when the current
-// session is at least as new, in which case the caller closes s.
+// session from an older generation. It reports false when the mesh is
+// closing or the current session is at least as new, in which case the
+// caller closes s.
 func (m *PeerMesh) install(s *peerSession) bool {
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return false
+	}
 	tr := m.tracks[s.peerID]
 	if tr == nil {
 		tr = &peerTrack{}
@@ -441,6 +455,7 @@ func (m *PeerMesh) install(s *peerSession) bool {
 	tr.prevGen = tr.curGen
 	tr.curGen = s.generation
 	tr.session = s
+	m.enqueueEventLocked(ev)
 	m.mu.Unlock()
 
 	if old != nil {
@@ -448,7 +463,6 @@ func (m *PeerMesh) install(s *peerSession) bool {
 	}
 	m.logger.Info("peer connected", eventAttr, "WD_MESH_UP",
 		"peer_id", s.peerID, "generation", s.generation)
-	m.emit(ev)
 	return true
 }
 
@@ -471,16 +485,52 @@ func (m *PeerMesh) teardown(s *peerSession) {
 		PrevGeneration: tr.prevGen,
 	}
 	tr.prevGen = tr.curGen
+	m.enqueueEventLocked(ev)
 	m.mu.Unlock()
 
 	m.logger.Info("peer disconnected", eventAttr, "WD_MESH_DOWN",
 		"peer_id", s.peerID, "generation", ev.Generation)
-	m.emit(ev)
 }
 
-// emit delivers one event, giving up once the mesh is shutting down.
-func (m *PeerMesh) emit(ev ConnectivityEvent) {
-	chanutil.SendOrDone(m.ctx, m.events, ev)
+func (m *PeerMesh) enqueueEventLocked(ev ConnectivityEvent) {
+	if m.closed {
+		return
+	}
+	m.pendingEvents = append(m.pendingEvents, ev)
+	select {
+	case m.eventNotify <- struct{}{}:
+	default:
+	}
+}
+
+func (m *PeerMesh) dequeueEvent() (ConnectivityEvent, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.pendingEvents) == 0 {
+		return ConnectivityEvent{}, false
+	}
+	ev := m.pendingEvents[0]
+	m.pendingEvents = m.pendingEvents[1:]
+	return ev, true
+}
+
+// emitLoop delivers connectivity transitions in the exact mutex order they
+// occurred, so a teardown can never overtake its own install.
+func (m *PeerMesh) emitLoop() {
+	defer m.wg.Done()
+	for {
+		if ev, ok := m.dequeueEvent(); ok {
+			if !chanutil.SendOrDone(m.ctx, m.events, ev) {
+				return
+			}
+			continue
+		}
+		select {
+		case <-m.ctx.Done():
+			return
+		case <-m.eventNotify:
+		}
+	}
 }
 
 // deliverControl queues one inbound message, giving up on shutdown.

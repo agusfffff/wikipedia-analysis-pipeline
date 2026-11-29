@@ -212,22 +212,8 @@ func WriteFrame(w io.Writer, payload []byte) error {
 	frame := make([]byte, 4+len(payload))
 	binary.BigEndian.PutUint32(frame[:4], uint32(len(payload)))
 	copy(frame[4:], payload)
-	return writeFull(w, frame)
-}
-
-// writeFull writes buf entirely, failing on a short write.
-func writeFull(w io.Writer, buf []byte) error {
-	for len(buf) > 0 {
-		n, err := w.Write(buf)
-		if err != nil {
-			return err
-		}
-		if n == 0 {
-			return io.ErrShortWrite
-		}
-		buf = buf[n:]
-	}
-	return nil
+	_, err := w.Write(frame)
+	return err
 }
 
 // ReadFrame reads a length-prefixed frame, rejecting payloads over MaxFrameSize.

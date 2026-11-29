@@ -30,6 +30,7 @@ func stalledIDs(tracker *Tracker, now time.Time) []string {
 func TestProgressStalledRequiresAdvancingReplica(t *testing.T) {
 	tracker, base := testTracker()
 	tracker.Observe(Sample{NodeID: "parser_1", Role: "parser", Count: 5, Generation: 1}, base)
+	tracker.Observe(Sample{NodeID: "parser_2", Role: "parser", Count: 0, Generation: 1}, base)
 	tracker.Observe(Sample{NodeID: "parser_2", Role: "parser", Count: 1, Generation: 1}, base.Add(10*time.Second))
 
 	// parser_1 has been quiet for 29s: inside the window, no detection yet.
@@ -145,6 +146,7 @@ func TestProgressDuplicateSampleIsNotAdvance(t *testing.T) {
 func TestProgressResetSuppressesRetrigger(t *testing.T) {
 	tracker, base := testTracker()
 	tracker.Observe(Sample{NodeID: "parser_1", Role: "parser", Count: 5, Generation: 1}, base)
+	tracker.Observe(Sample{NodeID: "parser_2", Role: "parser", Count: 0, Generation: 1}, base)
 	tracker.Observe(Sample{NodeID: "parser_2", Role: "parser", Count: 1, Generation: 1}, base.Add(10*time.Second))
 
 	got := stalledIDs(tracker, base.Add(39*time.Second))
@@ -214,6 +216,21 @@ func TestProgressQuietRoleRestartCascadeNeverStalls(t *testing.T) {
 	for now := 62 * time.Second; now <= 200*time.Second; now += 7 * time.Second {
 		if ids := stalledIDs(tracker, base.Add(now)); len(ids) != 0 {
 			t.Fatalf("quiet role with restarted replicas must not stall, got %v at +%s", ids, now)
+		}
+	}
+}
+
+func TestProgressFailoverIdleReplicasWithOffsetFirstSamplesNeverStall(t *testing.T) {
+	tracker, base := testTracker()
+	// After a leader failover, both replicas are idle with historical Count > 0,
+	// and their first pongs arrive slightly staggered. Neither actually
+	// advances, so neither may ever be flagged stalled.
+	tracker.Observe(Sample{NodeID: "parser_1", Role: "parser", Count: 500, Generation: 1}, base)
+	tracker.Observe(Sample{NodeID: "parser_2", Role: "parser", Count: 500, Generation: 1}, base.Add(2*time.Second))
+
+	for _, now := range []time.Duration{30 * time.Second, 31 * time.Second, 35 * time.Second, 60 * time.Second} {
+		if ids := stalledIDs(tracker, base.Add(now)); len(ids) != 0 {
+			t.Fatalf("idle replicas after failover must not stall, got %v at +%s", ids, now)
 		}
 	}
 }

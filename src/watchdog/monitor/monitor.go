@@ -105,6 +105,10 @@ type nodePinger struct {
 	target  NodeTarget
 	samples chan<- progress.Sample
 
+	conn      *net.UDPConn
+	stopClose func() bool
+	buf       []byte
+
 	state      nodeState
 	misses     int
 	generation uint64
@@ -116,14 +120,14 @@ type nodePinger struct {
 // the node state machine and emitting logs and executor events. All state
 // lives in this goroutine.
 func (m *NodeMonitor) runPinger(ctx context.Context, target NodeTarget, samples chan<- progress.Sample) {
-	p := &nodePinger{ctx: ctx, monitor: m, target: target, samples: samples}
-
-	var conn *net.UDPConn
-	defer func() {
-		if conn != nil {
-			conn.Close()
-		}
-	}()
+	p := &nodePinger{
+		ctx:     ctx,
+		monitor: m,
+		target:  target,
+		samples: samples,
+		buf:     make([]byte, protocol.MaxDatagramSize),
+	}
+	defer p.closeConn()
 
 	ticker := time.NewTicker(m.cfg.Interval)
 	defer ticker.Stop()
@@ -133,44 +137,53 @@ func (m *NodeMonitor) runPinger(ctx context.Context, target NodeTarget, samples 
 			return
 		case <-ticker.C:
 		}
-		if conn == nil {
-			conn = p.dial()
-			if conn == nil {
+		if p.conn == nil {
+			if !p.dial() {
 				p.handleMiss()
 				continue
 			}
 		}
-		if !p.pingOnce(conn) {
+		if !p.pingOnce() {
 			return
 		}
 	}
 }
 
+func (p *nodePinger) closeConn() {
+	if p.stopClose != nil {
+		p.stopClose()
+		p.stopClose = nil
+	}
+	if p.conn != nil {
+		p.conn.Close()
+		p.conn = nil
+	}
+}
+
 // dial opens the pinger's connected UDP socket and arranges for it to close
 // on cancellation, so an in-flight read never outlives the pinger. It
-// returns nil on failure; the caller counts the miss and retries next tick.
-func (p *nodePinger) dial() *net.UDPConn {
+// reports false on failure; the caller counts the miss and retries next tick.
+func (p *nodePinger) dial() bool {
 	addr, err := net.ResolveUDPAddr("udp", p.target.Addr)
 	if err != nil {
 		p.monitor.logger.Warn("node address unresolved", "node", p.target.ID, "addr", p.target.Addr, "err", err)
-		return nil
+		return false
 	}
 	conn, err := net.DialUDP("udp4", nil, addr)
 	if err != nil {
 		p.monitor.logger.Warn("node socket dial failed", "node", p.target.ID, "addr", p.target.Addr, "err", err)
-		return nil
+		return false
 	}
-	go func() {
-		<-p.ctx.Done()
-		conn.Close()
-	}()
-	return conn
+	p.conn = conn
+	p.stopClose = context.AfterFunc(p.ctx, func() { conn.Close() })
+	return true
 }
 
 // pingOnce sends one ping and waits up to the configured timeout for its
 // pong, dropping undecodable datagrams and stale answers to older pings. It
 // reports false when the pinger must stop because the context was cancelled.
-func (p *nodePinger) pingOnce(conn *net.UDPConn) bool {
+func (p *nodePinger) pingOnce() bool {
+	conn := p.conn
 	p.seq++
 	seq := p.seq
 	if _, err := conn.Write(protocol.EncodeNodePing(protocol.NodePing{Seq: seq})); err != nil {
@@ -186,9 +199,8 @@ func (p *nodePinger) pingOnce(conn *net.UDPConn) bool {
 		p.handleMiss()
 		return true
 	}
-	buf := make([]byte, protocol.MaxDatagramSize)
 	for {
-		n, err := conn.Read(buf)
+		n, err := conn.Read(p.buf)
 		if err != nil {
 			if p.ctx.Err() != nil {
 				return false
@@ -200,7 +212,7 @@ func (p *nodePinger) pingOnce(conn *net.UDPConn) bool {
 			p.handleMiss()
 			return true
 		}
-		pong, err := protocol.DecodeNodePong(buf[:n])
+		pong, err := protocol.DecodeNodePong(p.buf[:n])
 		if err != nil {
 			p.monitor.logger.Debug("dropping undecodable pong", "node", p.target.ID, "err", err)
 			continue
@@ -230,6 +242,9 @@ func (p *nodePinger) handleMiss() {
 	}
 	if p.state == nodeSuspected && p.misses >= p.monitor.cfg.MissedPings {
 		p.state = nodeDown
+		// Drop the connected UDP socket so the next tick re-resolves DNS
+		// in case a restarted container received a different IP address.
+		p.closeConn()
 		p.monitor.logger.Warn("node down", eventAttr, "WD_NODE_DOWN", "node", p.target.ID, "role", p.target.Role, "misses", p.misses)
 		p.sendEvent(executor.ExecutorEvent{Kind: executor.RestartRequested, TargetID: p.target.ID, TargetKind: executor.TargetNode, Reason: "down", Generation: p.generation})
 	}

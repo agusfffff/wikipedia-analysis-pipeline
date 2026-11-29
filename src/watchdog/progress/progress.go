@@ -29,10 +29,14 @@ type nodeProgress struct {
 	haveSample  bool
 	lastReport  time.Time
 	haveReport  bool
-	// lastWork is the last real count increase, as opposed to lastAdvance
-	// which also moves on generation resets. Only actual work may serve as
-	// role-advance evidence; a restarted replica is quiet until it processes
-	// again, otherwise one restart cascades stalled restarts across the role.
+	// hasWorked records whether the node has processed at least one item in
+	// its current generation (qualifying it for stalled detection).
+	hasWorked bool
+	// lastWork is the last observed count increase (s.Count > np.count).
+	// Only an actual observed increase may serve as role-advance evidence:
+	// a baseline sample (e.g. first pong after leader failover or restart)
+	// never counts as recent work, avoiding false stalled detections on
+	// idle roles.
 	lastWork time.Time
 }
 
@@ -79,21 +83,14 @@ func (t *Tracker) Observe(s Sample, now time.Time) {
 		np.count = s.Count
 		np.lastAdvance = now
 		np.haveSample = true
-		// Only real work is role-advance evidence. A (re)started replica
-		// reporting count 0 has done nothing yet in this generation; seeding
-		// lastWork from that baseline made an unsampled restarted replica
-		// look like recent progress and cascaded stalled restarts across
-		// healthy quiet replicas.
-		if s.Count > 0 {
-			np.lastWork = now
-		} else {
-			np.lastWork = time.Time{}
-		}
+		np.hasWorked = s.Count > 0
+		np.lastWork = time.Time{}
 		return
 	}
 	if s.Count > np.count {
 		np.count = s.Count
 		np.lastAdvance = now
+		np.hasWorked = true
 		np.lastWork = now
 	}
 }
@@ -116,7 +113,7 @@ func (t *Tracker) Stalled(now time.Time) []StalledNode {
 			if !np.haveSample || now.Sub(np.lastAdvance) < t.window {
 				continue
 			}
-			if np.lastWork.IsZero() {
+			if !np.hasWorked {
 				continue
 			}
 			if np.haveReport && now.Sub(np.lastReport) < t.window {
