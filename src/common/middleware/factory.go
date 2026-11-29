@@ -788,14 +788,18 @@ func (t *topicConsumerMiddleware) StopConsuming() error {
 func consumeLoop(ch *amqp.Channel, msgCh <-chan amqp.Delivery, callbackFunc func(msg Message, ack func(), nack func())) error {
 	for msgD := range msgCh {
 		msg := Message{Body: string(msgD.Body)}
+		progress.Enter()
 
 		ack := func() {
 			if err := msgD.Ack(false); err == nil {
-				progress.Increment()
+				progress.Complete()
+			} else {
+				progress.Leave()
 			}
 		}
 
 		nack := func() {
+			progress.Leave()
 			_ = msgD.Nack(false, true)
 		}
 

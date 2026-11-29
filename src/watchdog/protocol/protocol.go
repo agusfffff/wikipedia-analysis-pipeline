@@ -56,6 +56,7 @@ type NodePong struct {
 	Seq            uint64
 	NodeID         string
 	ProcessedCount uint64
+	InFlight       uint64
 	Generation     uint64
 	Timestamp      int64
 }
@@ -133,6 +134,7 @@ func EncodeNodePong(p NodePong) []byte {
 	w.WriteUint64(p.Seq)
 	w.WriteString(p.NodeID)
 	w.WriteUint64(p.ProcessedCount)
+	w.WriteUint64(p.InFlight)
 	w.WriteUint64(p.Generation)
 	w.WriteInt64(p.Timestamp)
 	return w.Bytes()
@@ -149,6 +151,7 @@ func DecodeNodePong(data []byte) (NodePong, error) {
 		Seq:            r.ReadUint64(),
 		NodeID:         r.ReadString(),
 		ProcessedCount: r.ReadUint64(),
+		InFlight:       r.ReadUint64(),
 		Generation:     r.ReadUint64(),
 		Timestamp:      r.ReadInt64(),
 	}

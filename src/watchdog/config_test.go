@@ -16,6 +16,49 @@ func setValidBaseEnv(t *testing.T) {
 	t.Setenv("WD_NODES", "parser_1:9201, filter_q5_2:9202, avg_joiner_3:9203")
 }
 
+func TestLoadConfigParsesNodeWindows(t *testing.T) {
+	setValidBaseEnv(t)
+	t.Setenv("WD_NODE_WINDOWS", "filter_q5_2=45s, parser_1=90s")
+
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig returned error: %v", err)
+	}
+	want := map[string]time.Duration{"filter_q5_2": 45 * time.Second, "parser_1": 90 * time.Second}
+	if len(cfg.Monitor.NodeWindows) != len(want) {
+		t.Fatalf("NodeWindows = %v, want %v", cfg.Monitor.NodeWindows, want)
+	}
+	for id, window := range want {
+		if cfg.Monitor.NodeWindows[id] != window {
+			t.Errorf("NodeWindows[%q] = %v, want %v", id, cfg.Monitor.NodeWindows[id], window)
+		}
+	}
+}
+
+func TestLoadConfigNodeWindowsDefaultEmpty(t *testing.T) {
+	setValidBaseEnv(t)
+
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig returned error: %v", err)
+	}
+	if len(cfg.Monitor.NodeWindows) != 0 {
+		t.Fatalf("NodeWindows = %v, want empty", cfg.Monitor.NodeWindows)
+	}
+}
+
+func TestLoadConfigRejectsInvalidNodeWindows(t *testing.T) {
+	for _, value := range []string{"parser_1", "parser_1=abc", "parser_1=-5s", "=90s", "parser_1=0s"} {
+		t.Run(value, func(t *testing.T) {
+			setValidBaseEnv(t)
+			t.Setenv("WD_NODE_WINDOWS", value)
+			if _, err := loadConfig(); err == nil {
+				t.Fatalf("expected error for WD_NODE_WINDOWS=%q", value)
+			}
+		})
+	}
+}
+
 func TestLoadConfigDefaults(t *testing.T) {
 	setValidBaseEnv(t)
 

@@ -97,6 +97,7 @@ func (h *IngestionHandler) HandleClientIngestion(session *ClientSession, already
 				return fmt.Errorf("error reading EndOfRecords from client %s: %w", session.ID, err)
 			}
 			session.EnsureSentBatchesAtLeast(clientTotal)
+			progress.Enter()
 
 			if !session.IsIngestionDone() {
 				totalSent := session.SentBatches()
@@ -118,10 +119,12 @@ func (h *IngestionHandler) HandleClientIngestion(session *ClientSession, already
 					eofMsg, err := inner.SerializeArticlesEOF(session.ID, eofSource, expectedForR)
 					if err != nil {
 						session.EndBatch()
+						progress.Leave()
 						return fmt.Errorf("error serializing EOF message for client %s: %w", session.ID, err)
 					}
 					if err := h.publisher.SendWithKey(*eofMsg, strconv.Itoa(r)); err != nil {
 						session.EndBatch()
+						progress.Leave()
 						return fmt.Errorf("error publishing EOF batch for client %s: %w", session.ID, err)
 					}
 				}
@@ -135,9 +138,10 @@ func (h *IngestionHandler) HandleClientIngestion(session *ClientSession, already
 			err = session.WriteSafe(external.WriteAck)
 			session.EndBatch()
 			if err != nil {
+				progress.Leave()
 				return fmt.Errorf("error sending ACK for EndOfRecords to client %s: %w", session.ID, err)
 			}
-			progress.Increment()
+			progress.Complete()
 
 			return nil
 
@@ -155,6 +159,7 @@ func (h *IngestionHandler) ProcessBatch(session *ClientSession, rawArticles []mo
 
 // ProcessBatchWithSeq projects raw articles with their client batchSeq, publishes to RabbitMQ, and returns an ACK.
 func (h *IngestionHandler) ProcessBatchWithSeq(session *ClientSession, rawArticles []model.RawArticle, batchSeq uint32, batchDiskBytes ...uint64) error {
+	progress.Enter()
 	articles := make([]model.Article, len(rawArticles))
 	for i := range rawArticles {
 		articles[i] = rawArticles[i].ToArticle()
@@ -162,6 +167,7 @@ func (h *IngestionHandler) ProcessBatchWithSeq(session *ClientSession, rawArticl
 
 	innerMsg, err := inner.SerializeArticlesBatch(session.ID, articles, false, batchSeq)
 	if err != nil {
+		progress.Leave()
 		return fmt.Errorf("error serializing article batch for client %s: %w", session.ID, err)
 	}
 
@@ -170,6 +176,7 @@ func (h *IngestionHandler) ProcessBatchWithSeq(session *ClientSession, rawArticl
 		target = int((batchSeq-1)%uint32(h.parserQuantity)) + 1
 	}
 	if err := h.publisher.SendWithKey(*innerMsg, strconv.Itoa(target)); err != nil {
+		progress.Leave()
 		return fmt.Errorf("error publishing article batch for client %s: %w", session.ID, err)
 	}
 
@@ -178,8 +185,9 @@ func (h *IngestionHandler) ProcessBatchWithSeq(session *ClientSession, rawArticl
 	}
 
 	if err := session.WriteSafe(external.WriteAck); err != nil {
+		progress.Leave()
 		return fmt.Errorf("error sending ACK to client %s: %w", session.ID, err)
 	}
-	progress.Increment()
+	progress.Complete()
 	return nil
 }

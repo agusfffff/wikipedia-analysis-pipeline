@@ -30,7 +30,10 @@ type MonitorConfig struct {
 	Interval         time.Duration
 	Timeout          time.Duration
 	NoProgressWindow time.Duration
-	MissedPings      int
+	// NodeWindows overrides the stalled window for specific nodes by id;
+	// nodes absent from the map use NoProgressWindow.
+	NodeWindows map[string]time.Duration
+	MissedPings int
 }
 
 func (c MonitorConfig) validate() error {
@@ -59,7 +62,8 @@ const (
 // node, each with its own connected UDP socket: a silent node never delays a
 // healthy one and no shared demultiplexing is needed. Valid pongs feed
 // progress samples to the monitor loop, which emits stalled restarts under
-// the comparative rule.
+// the in-flight rule: messages entered but never completed for a whole
+// window.
 type NodeMonitor struct {
 	cfg    MonitorConfig
 	events chan<- executor.ExecutorEvent
@@ -270,7 +274,7 @@ func (p *nodePinger) handlePong(pong protocol.NodePong) {
 		p.sendEvent(executor.ExecutorEvent{Kind: executor.RecoveryObserved, TargetID: p.target.ID, TargetKind: executor.TargetNode, Generation: pong.Generation})
 	}
 	p.generation = pong.Generation
-	chanutil.SendOrDone(p.ctx, p.samples, progress.Sample{NodeID: p.target.ID, Role: p.target.Role, Count: pong.ProcessedCount, Generation: pong.Generation})
+	chanutil.SendOrDone(p.ctx, p.samples, progress.Sample{NodeID: p.target.ID, Role: p.target.Role, Count: pong.ProcessedCount, InFlight: pong.InFlight, Generation: pong.Generation})
 }
 
 // runLoop consumes progress samples and periodically applies the stalled
@@ -282,7 +286,7 @@ func (m *NodeMonitor) runLoop(ctx context.Context, samples <-chan progress.Sampl
 	if stalledEnabled {
 		targets := make([]progress.Target, 0, len(m.cfg.Nodes))
 		for _, node := range m.cfg.Nodes {
-			targets = append(targets, progress.Target{ID: node.ID, Role: node.Role})
+			targets = append(targets, progress.Target{ID: node.ID, Role: node.Role, Window: m.cfg.NodeWindows[node.ID]})
 		}
 		tracker = progress.NewTracker(targets, m.cfg.NoProgressWindow)
 		cadence := max(m.cfg.NoProgressWindow/2, time.Millisecond)

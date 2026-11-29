@@ -18,15 +18,40 @@ import (
 const DefaultPort = 9100
 
 var processed atomic.Uint64
-
-// Increment adds one to the global processed-record counter.
-func Increment() {
-	processed.Add(1)
-}
+var inFlight atomic.Int64
 
 // Processed returns the number of records processed since startup.
 func Processed() uint64 {
 	return processed.Load()
+}
+
+// Enter records a message that started processing: the in-flight gauge
+// rises until the message Completes or Leaves.
+func Enter() {
+	inFlight.Add(1)
+}
+
+// Complete records a message that finished processing: the in-flight gauge
+// drops and the processed counter advances.
+func Complete() {
+	inFlight.Add(-1)
+	processed.Add(1)
+}
+
+// Leave records a message that exited without completing (e.g. it was
+// nacked back to the queue): the in-flight gauge drops without counting
+// as processed.
+func Leave() {
+	inFlight.Add(-1)
+}
+
+// InFlight returns the number of messages currently being processed.
+func InFlight() uint64 {
+	n := inFlight.Load()
+	if n < 0 {
+		return 0
+	}
+	return uint64(n)
 }
 
 // Server answers UDP node pings with the node's identity and progress.
@@ -102,6 +127,7 @@ func (s *Server) receive() {
 			Seq:            ping.Seq,
 			NodeID:         s.nodeID,
 			ProcessedCount: Processed(),
+			InFlight:       InFlight(),
 			Generation:     s.generation,
 			Timestamp:      time.Now().UnixNano(),
 		}

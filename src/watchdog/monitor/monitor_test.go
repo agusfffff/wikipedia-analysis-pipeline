@@ -192,6 +192,71 @@ func TestMonitorSilentNodeDoesNotDelayHealthyNode(t *testing.T) {
 	}
 }
 
+func TestMonitorStalledEmitsRestartWhenInflightNeverDrains(t *testing.T) {
+	_, addr := testutil.StartUDPNode(t, "worker_1", func(_ *testutil.UDPNode, seq uint64, _ *net.UDPAddr, reply func(uint64, protocol.NodePong)) {
+		// The node keeps answering (it is alive) but holds 2 messages that
+		// never complete: fixed count, constant in-flight.
+		reply(seq, protocol.NodePong{ProcessedCount: 10, InFlight: 2, Generation: 1})
+	})
+	cfg := MonitorConfig{
+		Nodes:            []NodeTarget{{ID: "worker_1", Role: "worker", Addr: addr}},
+		Interval:         5 * time.Millisecond,
+		Timeout:          50 * time.Millisecond,
+		NoProgressWindow: 60 * time.Millisecond,
+		MissedPings:      100,
+	}
+	collector, _, _ := startMonitor(t, cfg)
+
+	ev := collector.waitFor(t, 5*time.Second, func(ev executor.ExecutorEvent) bool {
+		return ev.Kind == executor.RestartRequested && ev.TargetID == "worker_1" && ev.Reason == "stalled"
+	})
+	if ev.Generation != 1 {
+		t.Fatalf("unexpected generation: %+v", ev)
+	}
+}
+
+func TestMonitorIdleNodeWithQuietCountNeverStalls(t *testing.T) {
+	node, addr := testutil.StartUDPNode(t, "worker_1", func(_ *testutil.UDPNode, seq uint64, _ *net.UDPAddr, reply func(uint64, protocol.NodePong)) {
+		// Alive and idle: no in-flight messages, count long frozen. It may
+		// simply have no load and must never be restarted as stalled.
+		reply(seq, protocol.NodePong{ProcessedCount: 10, InFlight: 0, Generation: 1})
+	})
+	cfg := MonitorConfig{
+		Nodes:            []NodeTarget{{ID: "worker_1", Role: "worker", Addr: addr}},
+		Interval:         5 * time.Millisecond,
+		Timeout:          50 * time.Millisecond,
+		NoProgressWindow: 60 * time.Millisecond,
+		MissedPings:      100,
+	}
+	collector, _, _ := startMonitor(t, cfg)
+
+	waitForPings(t, node, 20, 3*time.Second)
+	collector.assertNone(t, 300*time.Millisecond, 0, restartFor("worker_1"))
+}
+
+func TestMonitorPerNodeWindowOverride(t *testing.T) {
+	hung := func(_ *testutil.UDPNode, seq uint64, _ *net.UDPAddr, reply func(uint64, protocol.NodePong)) {
+		reply(seq, protocol.NodePong{ProcessedCount: 1, InFlight: 1, Generation: 1})
+	}
+	_, addrA := testutil.StartUDPNode(t, "worker_a", hung)
+	_, addrB := testutil.StartUDPNode(t, "worker_b", hung)
+	cfg := MonitorConfig{
+		Nodes: []NodeTarget{
+			{ID: "worker_a", Role: "worker", Addr: addrA},
+			{ID: "worker_b", Role: "worker", Addr: addrB},
+		},
+		Interval:         5 * time.Millisecond,
+		Timeout:          50 * time.Millisecond,
+		NoProgressWindow: time.Hour,
+		NodeWindows:      map[string]time.Duration{"worker_a": 60 * time.Millisecond},
+		MissedPings:      100,
+	}
+	collector, _, _ := startMonitor(t, cfg)
+
+	collector.waitFor(t, 5*time.Second, restartFor("worker_a"))
+	collector.assertNone(t, 200*time.Millisecond, 0, restartFor("worker_b"))
+}
+
 func TestMonitorOutOfOrderPongs(t *testing.T) {
 	var mu sync.Mutex
 	var buffered []uint64

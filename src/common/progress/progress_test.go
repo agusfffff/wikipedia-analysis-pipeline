@@ -39,7 +39,8 @@ func TestServerRepliesWithIdentityAndProgress(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer server.Close()
-	Increment()
+	Enter()
+	Complete()
 	pong := exchangePing(t, server)
 	if pong.NodeID != "parser_1" || pong.ProcessedCount != 1 || pong.Generation == 0 {
 		t.Fatalf("unexpected pong: %+v", pong)
@@ -98,7 +99,8 @@ func TestProcessedCountMonotonic(t *testing.T) {
 	base := Processed()
 	const n = 5
 	for i := 0; i < n; i++ {
-		Increment()
+		Enter()
+		Complete()
 	}
 	if got := Processed(); got != base+n {
 		t.Fatalf("Processed() = %d, want %d", got, base+n)
@@ -107,6 +109,48 @@ func TestProcessedCountMonotonic(t *testing.T) {
 	if pong.ProcessedCount != base+n {
 		t.Fatalf("pong count = %d, want %d", pong.ProcessedCount, base+n)
 	}
+}
+
+func TestInflightGaugeTracksEnterCompleteLeave(t *testing.T) {
+	baseProcessed := Processed()
+	baseInFlight := InFlight()
+
+	Enter()
+	Enter()
+	if got := InFlight(); got != baseInFlight+2 {
+		t.Fatalf("InFlight() = %d, want %d", got, baseInFlight+2)
+	}
+	Complete()
+	if got := InFlight(); got != baseInFlight+1 {
+		t.Fatalf("after Complete InFlight() = %d, want %d", got, baseInFlight+1)
+	}
+	if got := Processed(); got != baseProcessed+1 {
+		t.Fatalf("after Complete Processed() = %d, want %d", got, baseProcessed+1)
+	}
+	Leave()
+	if got := InFlight(); got != baseInFlight {
+		t.Fatalf("after Leave InFlight() = %d, want %d", got, baseInFlight)
+	}
+	if got := Processed(); got != baseProcessed+1 {
+		t.Fatalf("Leave must not count as processed, got %d", got)
+	}
+}
+
+func TestServerRepliesWithInflightCount(t *testing.T) {
+	server, err := Start("parser_3", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	baseInFlight := InFlight()
+	Enter()
+	Enter()
+	Complete()
+	pong := exchangePing(t, server)
+	if pong.InFlight != baseInFlight+1 {
+		t.Fatalf("pong in-flight = %d, want %d", pong.InFlight, baseInFlight+1)
+	}
+	Leave()
 }
 
 func TestMalformedDatagramsDoNotStopReceiver(t *testing.T) {

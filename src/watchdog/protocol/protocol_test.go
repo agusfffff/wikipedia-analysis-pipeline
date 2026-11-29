@@ -164,7 +164,7 @@ func TestNodePingRoundTrip(t *testing.T) {
 }
 
 func TestNodePongRoundTrip(t *testing.T) {
-	want := NodePong{Seq: 42, NodeID: "parser_1", ProcessedCount: 99, Generation: 3, Timestamp: 1234}
+	want := NodePong{Seq: 42, NodeID: "parser_1", ProcessedCount: 99, InFlight: 7, Generation: 3, Timestamp: 1234}
 	got, err := DecodeNodePong(EncodeNodePong(want))
 	if err != nil || got != want {
 		t.Fatalf("got %+v, %v; want %+v", got, err, want)

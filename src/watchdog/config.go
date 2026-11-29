@@ -111,6 +111,34 @@ func parseNodes(raw string) ([]monitor.NodeTarget, error) {
 	return targets, nil
 }
 
+// parseNodeWindows parses WD_NODE_WINDOWS: comma-separated node=duration
+// entries that override the stalled window for specific nodes by id. An
+// empty value means no overrides.
+func parseNodeWindows(raw string) (map[string]time.Duration, error) {
+	windows := make(map[string]time.Duration)
+	if raw == "" {
+		return windows, nil
+	}
+	parts := strings.Split(raw, ",")
+	for i, part := range parts {
+		entry := strings.TrimSpace(part)
+		node, windowRaw, ok := strings.Cut(entry, "=")
+		node = strings.TrimSpace(node)
+		if !ok || node == "" {
+			return nil, fmt.Errorf("WD_NODE_WINDOWS entry %q at position %d must be node=duration", entry, i+1)
+		}
+		window, err := time.ParseDuration(strings.TrimSpace(windowRaw))
+		if err != nil || window <= 0 {
+			return nil, fmt.Errorf("WD_NODE_WINDOWS entry %q at position %d has an invalid duration", entry, i+1)
+		}
+		if _, dup := windows[node]; dup {
+			return nil, fmt.Errorf("WD_NODE_WINDOWS duplicates node %q", node)
+		}
+		windows[node] = window
+	}
+	return windows, nil
+}
+
 // nodeRole derives the role of a node from its id by removing the final
 // _<digits> suffix; ids without one are their own role.
 func nodeRole(id string) string {
@@ -185,6 +213,10 @@ func loadConfig() (watchdog.Config, error) {
 	if err != nil {
 		return watchdog.Config{}, err
 	}
+	nodeWindows, err := parseNodeWindows(os.Getenv("WD_NODE_WINDOWS"))
+	if err != nil {
+		return watchdog.Config{}, err
+	}
 	startGrace, err := parsePositiveDuration("WD_START_GRACE", "20s")
 	if err != nil {
 		return watchdog.Config{}, err
@@ -226,6 +258,7 @@ func loadConfig() (watchdog.Config, error) {
 			Interval:         pingInterval,
 			Timeout:          pingTimeout,
 			NoProgressWindow: noProgressWindow,
+			NodeWindows:      nodeWindows,
 			MissedPings:      missedPings,
 		},
 		Executor: executor.ExecutorConfig{
