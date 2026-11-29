@@ -25,12 +25,13 @@ const (
 	RecoveryObserved
 	GraceExpired
 	BackoffExpired
+	CooldownExpired
 )
 
 // ExecutorEvent drives the ActionExecutor. External producers send
-// RestartRequested and RecoveryObserved; the executor reingests GraceExpired
-// and BackoffExpired through the same channel, stamped with the CycleID of
-// the timer that produced them.
+// RestartRequested and RecoveryObserved; the executor reingests GraceExpired,
+// BackoffExpired and CooldownExpired through the same channel, stamped with
+// the CycleID of the timer that produced them.
 type ExecutorEvent struct {
 	Kind       ExecutorEventKind
 	TargetID   string
@@ -155,7 +156,7 @@ func (r *executorState) stopAllTimers() {
 func (r *executorState) handleEvent(ev ExecutorEvent) {
 	st, ok := r.states[ev.TargetID]
 	if !ok {
-		if ev.Kind == GraceExpired || ev.Kind == BackoffExpired {
+		if ev.Kind == GraceExpired || ev.Kind == BackoffExpired || ev.Kind == CooldownExpired {
 			return
 		}
 		st = &executorTargetState{kind: ev.TargetKind}
@@ -171,6 +172,8 @@ func (r *executorState) handleEvent(ev ExecutorEvent) {
 		r.handleGraceExpired(ev, st)
 	case BackoffExpired:
 		r.handleBackoffExpired(ev, st)
+	case CooldownExpired:
+		r.handleCooldownExpired(ev, st)
 	}
 }
 
@@ -187,10 +190,11 @@ func (r *executorState) handleRestartRequested(ev ExecutorEvent, st *executorTar
 	switch {
 	case st.restarting:
 		r.executor.logger.Debug("executor coalescing restart request during grace", "target", ev.TargetID)
-	case time.Now().Before(st.cooldownUntil):
-		r.executor.logger.Debug("executor coalescing restart request during cooldown", "target", ev.TargetID)
 	case st.attempts >= r.executor.cfg.MaxRestartAttempts:
 		r.executor.logger.Debug("executor coalescing restart request during backoff", "target", ev.TargetID)
+	case time.Now().Before(st.cooldownUntil):
+		r.executor.logger.Debug("executor coalescing restart request during cooldown", "target", ev.TargetID)
+		r.schedule(ev.TargetID, st, time.Until(st.cooldownUntil), CooldownExpired)
 	default:
 		r.restart(ev.TargetID, st)
 	}
@@ -260,5 +264,20 @@ func (r *executorState) handleBackoffExpired(ev ExecutorEvent, st *executorTarge
 	}
 	st.attempts = 0
 	r.executor.logger.Info("executor restart eligibility recovered", eventAttr, "WD_TARGET_ELIGIBLE", "target", ev.TargetID)
+	r.restart(ev.TargetID, st)
+}
+
+// handleCooldownExpired retries a restart request that was coalesced during
+// the cooldown window. Recovery cancels the pending timer, so reaching this
+// handler means the target is still down or stalled.
+func (r *executorState) handleCooldownExpired(ev ExecutorEvent, st *executorTargetState) {
+	if ev.CycleID != st.cycleID || st.restarting {
+		return
+	}
+	if st.attempts >= r.executor.cfg.MaxRestartAttempts {
+		r.schedule(ev.TargetID, st, r.executor.cfg.FailBackoff, BackoffExpired)
+		r.executor.logger.Warn("executor restart attempts exhausted, backing off", eventAttr, "WD_TARGET_BACKOFF", "target", ev.TargetID, "attempts", st.attempts)
+		return
+	}
 	r.restart(ev.TargetID, st)
 }
