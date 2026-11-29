@@ -1722,6 +1722,7 @@ services:
       - WD_RESTART_COOLDOWN=10s
       - WD_MAX_RESTART_ATTEMPTS=5
       - WD_FAIL_BACKOFF=10m
+      - WD_NODE_WINDOWS=images_downloader_1=90s,images_downloader_2=90s,images_downloader_3=90s
       - WD_CONTROL_PORT=9101
       - LOG_LEVEL=info
     healthcheck:
@@ -1755,6 +1756,7 @@ services:
       - WD_RESTART_COOLDOWN=10s
       - WD_MAX_RESTART_ATTEMPTS=5
       - WD_FAIL_BACKOFF=10m
+      - WD_NODE_WINDOWS=images_downloader_1=90s,images_downloader_2=90s,images_downloader_3=90s
       - WD_CONTROL_PORT=9101
       - LOG_LEVEL=info
     healthcheck:
@@ -1788,6 +1790,7 @@ services:
       - WD_RESTART_COOLDOWN=10s
       - WD_MAX_RESTART_ATTEMPTS=5
       - WD_FAIL_BACKOFF=10m
+      - WD_NODE_WINDOWS=images_downloader_1=90s,images_downloader_2=90s,images_downloader_3=90s
       - WD_CONTROL_PORT=9101
       - LOG_LEVEL=info
     healthcheck:

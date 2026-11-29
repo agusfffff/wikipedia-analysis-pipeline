@@ -60,6 +60,7 @@ DEFAULTS = {
     "WD_PING_TIMEOUT": "250ms",
     "WD_MISSED_PINGS": 2,
     "WD_NO_PROGRESS_WINDOW": "30s",
+    "WD_IMAGES_DOWNLOADER_WINDOW": "90s",
     "WD_START_GRACE": "20s",
     "WD_RESTART_COOLDOWN": "10s",
     "WD_MAX_RESTART_ATTEMPTS": 5,
@@ -178,27 +179,37 @@ def watchdogs(cfg, monitored):
     They do not touch RabbitMQ, so they start independently."""
     peers = "watchdog_1:9101,watchdog_2:9101,watchdog_3:9101"
     nodes = ",".join(f"{name}:9100" for name in monitored)
+    # image downloads can legitimately take long: those nodes get a wider
+    # stalled window than the rest of the pipeline.
+    image_window = cfg["WD_IMAGES_DOWNLOADER_WINDOW"]
+    image_nodes = [name for name in monitored if name.startswith("images_downloader")]
+    node_windows = ",".join(f"{name}={image_window}" for name in image_nodes)
+    watchdog_env = [
+        "WD_ID=0",
+        f"WD_PEERS={peers}",
+        f"WD_NODES={nodes}",
+        f"WD_RECONNECT_INTERVAL={cfg['WD_RECONNECT_INTERVAL']}",
+        f"WD_TCP_KEEPALIVE={cfg['WD_TCP_KEEPALIVE']}",
+        f"WD_ELECTION_TIMEOUT={cfg['WD_ELECTION_TIMEOUT']}",
+        f"WD_REJOIN_OBSERVER_PERIOD={cfg['WD_REJOIN_OBSERVER_PERIOD']}",
+        f"WD_PING_INTERVAL={cfg['WD_PING_INTERVAL']}",
+        f"WD_PING_TIMEOUT={cfg['WD_PING_TIMEOUT']}",
+        f"WD_MISSED_PINGS={cfg['WD_MISSED_PINGS']}",
+        f"WD_NO_PROGRESS_WINDOW={cfg['WD_NO_PROGRESS_WINDOW']}",
+        f"WD_START_GRACE={cfg['WD_START_GRACE']}",
+        f"WD_RESTART_COOLDOWN={cfg['WD_RESTART_COOLDOWN']}",
+        f"WD_MAX_RESTART_ATTEMPTS={cfg['WD_MAX_RESTART_ATTEMPTS']}",
+        f"WD_FAIL_BACKOFF={cfg['WD_FAIL_BACKOFF']}",
+        "WD_CONTROL_PORT=9101",
+        "LOG_LEVEL=info",
+    ]
+    if node_windows:
+        watchdog_env.insert(-2, f"WD_NODE_WINDOWS={node_windows}")
     services = {}
     for i in (1, 2, 3):
-        service = node("watchdog", [
-            f"WD_ID={i}",
-            f"WD_PEERS={peers}",
-            f"WD_NODES={nodes}",
-            f"WD_RECONNECT_INTERVAL={cfg['WD_RECONNECT_INTERVAL']}",
-            f"WD_TCP_KEEPALIVE={cfg['WD_TCP_KEEPALIVE']}",
-            f"WD_ELECTION_TIMEOUT={cfg['WD_ELECTION_TIMEOUT']}",
-            f"WD_REJOIN_OBSERVER_PERIOD={cfg['WD_REJOIN_OBSERVER_PERIOD']}",
-            f"WD_PING_INTERVAL={cfg['WD_PING_INTERVAL']}",
-            f"WD_PING_TIMEOUT={cfg['WD_PING_TIMEOUT']}",
-            f"WD_MISSED_PINGS={cfg['WD_MISSED_PINGS']}",
-            f"WD_NO_PROGRESS_WINDOW={cfg['WD_NO_PROGRESS_WINDOW']}",
-            f"WD_START_GRACE={cfg['WD_START_GRACE']}",
-            f"WD_RESTART_COOLDOWN={cfg['WD_RESTART_COOLDOWN']}",
-            f"WD_MAX_RESTART_ATTEMPTS={cfg['WD_MAX_RESTART_ATTEMPTS']}",
-            f"WD_FAIL_BACKOFF={cfg['WD_FAIL_BACKOFF']}",
-            "WD_CONTROL_PORT=9101",
-            "LOG_LEVEL=info",
-        ], ports=None, depends_on_rabbit=False, healthcheck=True)
+        env = list(watchdog_env)
+        env[0] = f"WD_ID={i}"
+        service = node("watchdog", env, ports=None, depends_on_rabbit=False, healthcheck=True)
         service["container_name"] = f"watchdog_{i}"
         service["volumes"] = ["/var/run/docker.sock:/var/run/docker.sock"]
         services[f"watchdog_{i}"] = service
