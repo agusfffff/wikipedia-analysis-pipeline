@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"tp-wikimedia/common/ready"
+	"tp-wikimedia/watchdog/protocol"
 )
 
 // syncBuffer makes bytes.Buffer safe for concurrent slog output.
@@ -164,11 +165,9 @@ func TestConsumeEventsClassifiesFatalErrors(t *testing.T) {
 		errs := make(chan error, 2)
 		errs <- boom
 		events := make(chan ConnectivityEvent)
-		changes := make(chan LeaderChange)
 		close(events)
-		close(changes)
 
-		runErr, fatal := wd.consumeEvents(ctx, cancel, events, changes, nil, map[int]string{}, errs, 1)
+		runErr, fatal := wd.consumeEvents(ctx, cancel, events, nil, newPeerTracker(nil), errs, 1)
 
 		if !fatal {
 			t.Fatalf("expected fatal classification, runErr=%v", runErr)
@@ -184,11 +183,9 @@ func TestConsumeEventsClassifiesFatalErrors(t *testing.T) {
 		errs := make(chan error, 2)
 		errs <- context.Canceled
 		events := make(chan ConnectivityEvent)
-		changes := make(chan LeaderChange)
 		close(events)
-		close(changes)
 
-		runErr, fatal := wd.consumeEvents(ctx, cancel, events, changes, nil, map[int]string{}, errs, 1)
+		runErr, fatal := wd.consumeEvents(ctx, cancel, events, nil, newPeerTracker(nil), errs, 1)
 
 		if fatal {
 			t.Fatalf("expected graceful classification, runErr=%v", runErr)
@@ -197,6 +194,78 @@ func TestConsumeEventsClassifiesFatalErrors(t *testing.T) {
 			t.Fatalf("expected context.Canceled, got %v", runErr)
 		}
 	})
+}
+
+// TestWatchdogDrainsLeaderChangesAndPeerEventsConcurrently is a stress test
+// for the event loop: it drives both channels past their capacity (16) at
+// once — the election publishes almost 40 leader changes while 40
+// connectivity events are forwarded — and asserts the run makes progress and
+// terminates. With leader changes and event forwarding coupled in a single
+// select loop this deadlocks: the election owner blocks publishing to a full
+// leaderChanges channel, stops consuming peer events, and the loop blocks
+// forwarding to a full election queue, so nobody drains leaderChanges.
+func TestWatchdogDrainsLeaderChangesAndPeerEventsConcurrently(t *testing.T) {
+	const (
+		leaderSweep = 40 // coordinators injected → 39 leader changes (> 16)
+		eventChurn  = 40 // connectivity events forwarded (> 16)
+	)
+	peers := make(map[int]string, leaderSweep)
+	for id := 1; id <= leaderSweep; id++ {
+		peers[id] = fmt.Sprintf("n%d", id)
+	}
+	net := newFakeNetwork(1)
+	e := NewElection(1, peers, net.sender(1), ElectionConfig{
+		Timeout:        time.Hour, // keep the startup election from timing out
+		ObserverPeriod: 0,         // launch the startup election immediately
+	}, discardLogger())
+	controls := make(chan protocol.Control, leaderSweep)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errs := make(chan error, 1)
+	go func() { errs <- e.Run(ctx, controls) }()
+
+	// Fill the leader-change pipeline before the loop starts: every accepted
+	// COORDINATOR publishes one change and publish #17 blocks the owner
+	// until somebody drains the channel.
+	for id := 2; id <= leaderSweep; id++ {
+		controls <- protocol.Control{Type: protocol.CoordinatorType, FromID: uint32(id)}
+	}
+
+	// Peer 41 never coordinates, so its churn produces changes only via the
+	// 40 forwarded connectivity events (> 16).
+	events := make(chan ConnectivityEvent, eventChurn)
+	for i := 0; i < eventChurn/2; i++ {
+		events <- ConnectivityEvent{Kind: ConnectivityDown, PeerID: 41, Generation: 1}
+		events <- ConnectivityEvent{Kind: ConnectivityUp, PeerID: 41, Generation: 2, PrevGeneration: 1}
+	}
+	close(events)
+
+	wd := New(Config{ID: 1}, 1, discardLogger())
+	tracker := newPeerTracker(peers)
+	done := make(chan error, 1)
+	go func() {
+		runErr, _ := wd.consumeEvents(ctx, cancel, events, e, tracker, errs, 1)
+		done <- runErr
+	}()
+
+	// Closing the control stream ends the election; the loop must still
+	// drain everything pending and terminate.
+	close(controls)
+
+	select {
+	case runErr := <-done:
+		if !errors.Is(runErr, errControlsClosed) {
+			t.Fatalf("consumeEvents() = %v, want errControlsClosed", runErr)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("consumeEvents did not finish: leader changes and peer events stalled each other")
+	}
+	if got := wd.Leader(); got != leaderSweep {
+		t.Fatalf("leader = %d, want %d: leader changes were not fully drained", got, leaderSweep)
+	}
+	if got := tracker.get(41); got != "up" {
+		t.Fatalf("peer 41 state = %q, want up: connectivity events were not fully forwarded", got)
+	}
 }
 
 func TestWatchdogElectsAndReelectsOverRealNetwork(t *testing.T) {

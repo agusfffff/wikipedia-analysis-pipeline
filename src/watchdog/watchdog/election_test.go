@@ -135,8 +135,12 @@ type networkSender struct {
 }
 
 func (s *networkSender) Send(ctx context.Context, toID int, msg protocol.Control) bool {
+	ch, ok := s.net.controls[toID]
+	if !ok {
+		return false
+	}
 	select {
-	case s.net.controls[toID] <- msg:
+	case ch <- msg:
 		return true
 	case <-ctx.Done():
 		return false

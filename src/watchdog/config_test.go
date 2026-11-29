@@ -46,6 +46,61 @@ func TestLoadConfigDefaults(t *testing.T) {
 	}
 }
 
+func TestLoadConfigAcceptsFullPortRange(t *testing.T) {
+	for _, port := range []string{"1", "1999", "2000", "65535"} {
+		t.Run("peer port "+port, func(t *testing.T) {
+			t.Setenv("WD_ID", "1")
+			t.Setenv("WD_PEERS", "w1:"+port+", w2:9101")
+
+			if _, err := loadConfig(); err != nil {
+				t.Fatalf("loadConfig rejected peer port %s: %v", port, err)
+			}
+		})
+	}
+
+	t.Run("control port 1999", func(t *testing.T) {
+		setValidBaseEnv(t)
+		t.Setenv("WD_CONTROL_PORT", "1999")
+
+		if _, err := loadConfig(); err != nil {
+			t.Fatalf("loadConfig rejected control port 1999: %v", err)
+		}
+	})
+}
+
+func TestLoadConfigRejectsOutOfRangePorts(t *testing.T) {
+	cases := []struct {
+		name  string
+		peers string
+	}{
+		{"zero peer port", "w1:0, w2:9101"},
+		{"peer port above max", "w1:65536, w2:9101"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("WD_ID", "1")
+			t.Setenv("WD_PEERS", tc.peers)
+
+			_, err := loadConfig()
+			if err == nil || !strings.Contains(err.Error(), "invalid port") {
+				t.Fatalf("loadConfig error = %v, want invalid port error", err)
+			}
+		})
+	}
+
+	for _, port := range []string{"0", "65536"} {
+		t.Run("control port "+port, func(t *testing.T) {
+			setValidBaseEnv(t)
+			t.Setenv("WD_CONTROL_PORT", port)
+
+			_, err := loadConfig()
+			if err == nil || !strings.Contains(err.Error(), "between 1 and 65535") {
+				t.Fatalf("loadConfig error = %v, want port range error", err)
+			}
+		})
+	}
+}
+
 func TestLoadConfigRequiresIDAndPeers(t *testing.T) {
 	t.Run("missing ID", func(t *testing.T) {
 		t.Setenv("WD_PEERS", "w1:9001, w2:9101, w3:9102")

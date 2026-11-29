@@ -18,11 +18,54 @@ import (
 
 const eventAttr = "event"
 
+// peerTracker records the last known connectivity state of every peer for
+// logs. The event loop and the leader-change drainer access it
+// concurrently, so it guards the map with a mutex.
+type peerTracker struct {
+	mu     sync.Mutex
+	states map[int]string
+}
+
+func newPeerTracker(peers map[int]string) *peerTracker {
+	states := make(map[int]string, len(peers))
+	for peerID := range peers {
+		states[peerID] = "connecting"
+	}
+	return &peerTracker{states: states}
+}
+
+func (t *peerTracker) set(peerID int, state string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.states[peerID] = state
+}
+
+func (t *peerTracker) get(peerID int) string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.states[peerID]
+}
+
+func (t *peerTracker) snapshot() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	ids := make([]int, 0, len(t.states))
+	for id := range t.states {
+		ids = append(ids, id)
+	}
+	sort.Ints(ids)
+	parts := make([]string, 0, len(ids))
+	for _, id := range ids {
+		parts = append(parts, strconv.Itoa(id)+"="+t.states[id])
+	}
+	return strings.Join(parts, " ")
+}
+
 // Watchdog orchestrates the persistent TCP peer mesh and the bully election
 // over the control socket opened by Run (or supplied pre-bound by tests
 // through run). A single event loop forwards mesh connectivity events into
-// the election and tracks the coordinator, so all cross-component wiring
-// lives in one place.
+// the election while a dedicated goroutine drains leader changes, so all
+// cross-component wiring lives in one place.
 type Watchdog struct {
 	cfg        Config
 	generation uint64
@@ -95,8 +138,8 @@ func (w *Watchdog) run(ctx context.Context, control net.Listener) error {
 	ready.Mark()
 	w.readyCreated = true
 
-	peerStates := initialPeerStates(peers)
-	runErr, fatal := w.consumeEvents(ctx, cancel, mesh.Events(), el.LeaderChanges(), el, peerStates, errs, 2)
+	tracker := newPeerTracker(peers)
+	runErr, fatal := w.consumeEvents(ctx, cancel, mesh.Events(), el, tracker, errs, 2)
 
 	wg.Wait()
 
@@ -112,34 +155,44 @@ func (w *Watchdog) run(ctx context.Context, control net.Listener) error {
 	return nil
 }
 
-// consumeEvents is the single event loop: mesh connectivity events feed the
-// election and the leader-change stream feeds the local leader snapshot.
-// Each component sends exactly one error when it returns; the loop drains
-// them all (componentCount) before exiting, so a component failure is never
-// lost behind closed event channels. It returns the first component error
-// and whether it was fatal: a component ending while the parent context is
+// consumeEvents forwards mesh connectivity events into the election and
+// drains component errors until one fails or ctx is cancelled. Leader
+// changes are drained by a dedicated goroutine whose lifecycle is joined to
+// this loop: the election owner publishes changes with a blocking send and
+// this loop forwards events with a blocking send, so coupling both in one
+// select would be a circular wait whenever both queues fill up — a busy
+// election must never stall event forwarding and vice versa. Each component
+// sends exactly one error when it returns; the loop drains them all
+// (componentCount) before exiting, so a component failure is never lost
+// behind closed event channels. It returns the first component error and
+// whether it was fatal: a component ending while the parent context is
 // still alive failed on its own, while one ending after parent cancellation
 // is a graceful shutdown.
 func (w *Watchdog) consumeEvents(ctx context.Context, cancel context.CancelFunc,
-	events <-chan ConnectivityEvent, changes <-chan LeaderChange,
-	el *Election, peerStates map[int]string, errs <-chan error, componentCount int) (error, bool) {
+	events <-chan ConnectivityEvent, el *Election, tracker *peerTracker,
+	errs <-chan error, componentCount int) (error, bool) {
+	var changesDone chan struct{}
+	if el != nil {
+		changesDone = make(chan struct{})
+		go func() {
+			defer close(changesDone)
+			for change := range el.LeaderChanges() {
+				w.handleLeaderChange(change, tracker)
+			}
+		}()
+	}
+
 	var runErr error
 	fatal := false
 	pending := componentCount
-	for events != nil || changes != nil || pending > 0 {
+	for events != nil || pending > 0 {
 		select {
 		case ev, ok := <-events:
 			if !ok {
 				events = nil
 				continue
 			}
-			w.handlePeerEvent(ctx, ev, el, peerStates)
-		case change, ok := <-changes:
-			if !ok {
-				changes = nil
-				continue
-			}
-			w.handleLeaderChange(change, peerStates)
+			w.handlePeerEvent(ctx, ev, el, tracker)
 		case err := <-errs:
 			pending--
 			if runErr == nil {
@@ -149,23 +202,29 @@ func (w *Watchdog) consumeEvents(ctx context.Context, cancel context.CancelFunc,
 			cancel()
 		}
 	}
+	// The election closed leaderChanges when it returned (all component
+	// errors are drained by now), so the drainer terminates once it applied
+	// every pending change.
+	if changesDone != nil {
+		<-changesDone
+	}
 	return runErr, fatal
 }
 
 // handlePeerEvent forwards connectivity transitions into the election so it
 // can fence coordinators from down peers and re-announce to rejoined ones,
 // and keeps the snapshot used when this node becomes leader.
-func (w *Watchdog) handlePeerEvent(ctx context.Context, ev ConnectivityEvent, el *Election, peerStates map[int]string) {
+func (w *Watchdog) handlePeerEvent(ctx context.Context, ev ConnectivityEvent, el *Election, tracker *peerTracker) {
 	switch ev.Kind {
 	case ConnectivityDown:
-		peerStates[ev.PeerID] = "down"
+		tracker.set(ev.PeerID, "down")
 	case ConnectivityUp:
-		peerStates[ev.PeerID] = "up"
+		tracker.set(ev.PeerID, "up")
 	}
 	el.NotifyPeerEvent(ctx, ev)
 }
 
-func (w *Watchdog) handleLeaderChange(change LeaderChange, peerStates map[int]string) {
+func (w *Watchdog) handleLeaderChange(change LeaderChange, tracker *peerTracker) {
 	w.leader.Store(int64(change.NewLeader))
 
 	attrs := []any{
@@ -174,7 +233,7 @@ func (w *Watchdog) handleLeaderChange(change LeaderChange, peerStates map[int]st
 		"new_leader", change.NewLeader,
 	}
 	if change.NewLeader == w.cfg.ID {
-		attrs = append(attrs, "peers", peerSnapshot(peerStates))
+		attrs = append(attrs, "peers", tracker.snapshot())
 	}
 	w.logger.Info("leader changed", attrs...)
 }
@@ -187,25 +246,4 @@ func selflessPeers(selfID int, peers map[int]string) map[int]string {
 		}
 	}
 	return out
-}
-
-func initialPeerStates(peers map[int]string) map[int]string {
-	states := make(map[int]string, len(peers))
-	for peerID := range peers {
-		states[peerID] = "connecting"
-	}
-	return states
-}
-
-func peerSnapshot(states map[int]string) string {
-	ids := make([]int, 0, len(states))
-	for id := range states {
-		ids = append(ids, id)
-	}
-	sort.Ints(ids)
-	parts := make([]string, 0, len(ids))
-	for _, id := range ids {
-		parts = append(parts, strconv.Itoa(id)+"="+states[id])
-	}
-	return strings.Join(parts, " ")
 }

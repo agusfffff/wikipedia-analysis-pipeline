@@ -12,8 +12,8 @@ import (
 )
 
 const (
-	MaxPortNumber = 65535
-	MinPortNumber = 2000
+	minPortNumber = 1
+	maxPortNumber = 65535
 )
 
 func getEnvOrDefault(key, fallback string) string {
@@ -35,7 +35,7 @@ func parsePositiveDuration(key, fallback string) (time.Duration, error) {
 func parsePort(key, fallback string) (int, error) {
 	raw := getEnvOrDefault(key, fallback)
 	value, err := strconv.Atoi(raw)
-	if err != nil || value < MinPortNumber || value > MaxPortNumber {
+	if err != nil || value < minPortNumber || value > maxPortNumber {
 		return 0, fmt.Errorf("%s must be a port between 1 and 65535, got %q", key, raw)
 	}
 	return value, nil
@@ -54,8 +54,8 @@ func parsePeers(raw string) (map[int]string, error) {
 			return nil, fmt.Errorf("WD_PEERS entry %q must be a host:port address", entry)
 		}
 		port, err := strconv.Atoi(portStr)
-		if err != nil || port < 1 || port > 65535 {
-			return nil, fmt.Errorf("WD_PEERS entry %q has an invalid port", entry)
+		if err != nil || port < minPortNumber || port > maxPortNumber {
+			return nil, fmt.Errorf("WD_PEERS entry %q has an invalid port, must be between 1 and 65535", entry)
 		}
 		peers[i+1] = entry
 	}
