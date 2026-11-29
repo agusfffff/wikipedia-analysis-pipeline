@@ -19,6 +19,11 @@ type nodeProgress struct {
 	haveSample  bool
 	lastReport  time.Time
 	haveReport  bool
+	// lastWork is the last real count increase, as opposed to lastAdvance
+	// which also moves on generation resets. Only actual work may serve as
+	// role-advance evidence; a restarted replica is quiet until it processes
+	// again, otherwise one restart cascades stalled restarts across the role.
+	lastWork time.Time
 }
 
 // stalledNode is one stalled detection ready to be reported.
@@ -65,11 +70,15 @@ func (t *progressTracker) observe(s ProgressSample, now time.Time) {
 		np.count = s.Count
 		np.lastAdvance = now
 		np.haveSample = true
+		if np.lastWork.IsZero() {
+			np.lastWork = now
+		}
 		return
 	}
 	if s.Count > np.count {
 		np.count = s.Count
 		np.lastAdvance = now
+		np.lastWork = now
 	}
 }
 
@@ -105,7 +114,7 @@ func roleAdvanced(t *progressTracker, ids []string, self string, now time.Time) 
 			continue
 		}
 		np := t.nodes[id]
-		if np.haveSample && now.Sub(np.lastAdvance) < t.window {
+		if np.haveSample && !np.lastWork.IsZero() && now.Sub(np.lastWork) < t.window {
 			return true
 		}
 	}

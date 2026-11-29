@@ -131,3 +131,38 @@ func TestProgressResetSuppressesRetrigger(t *testing.T) {
 		t.Fatalf("expected [parser_1] once the suppression window elapsed, got %v", got)
 	}
 }
+
+func TestProgressRestartedReplicaIsNotAdvanceEvidence(t *testing.T) {
+	tracker, base := testTracker()
+	tracker.observe(ProgressSample{NodeID: "parser_1", Role: "parser", Count: 5, Generation: 1}, base)
+	tracker.observe(ProgressSample{NodeID: "parser_2", Role: "parser", Count: 1, Generation: 1}, base.Add(10*time.Second))
+
+	// parser_2 restarts at +35s: new generation, count reset, and no work
+	// afterwards. A restart is not role progress, so the role stays quiet
+	// and parser_1 must never be flagged — otherwise one restart cascades
+	// stalled restarts across healthy quiet replicas.
+	tracker.observe(ProgressSample{NodeID: "parser_2", Role: "parser", Count: 0, Generation: 2}, base.Add(35*time.Second))
+	tracker.observe(ProgressSample{NodeID: "parser_2", Role: "parser", Count: 0, Generation: 2}, base.Add(50*time.Second))
+	for _, now := range []time.Duration{60 * time.Second, 75 * time.Second, 91 * time.Second} {
+		if ids := stalledIDs(tracker, base.Add(now)); len(ids) != 0 {
+			t.Fatalf("restart in a quiet role must not stall replicas, got %v at +%s", ids, now)
+		}
+	}
+}
+
+func TestProgressQuietRoleRestartCascadeNeverStalls(t *testing.T) {
+	tracker, base := testTracker()
+	tracker.observe(ProgressSample{NodeID: "parser_1", Role: "parser", Count: 5, Generation: 1}, base)
+	tracker.observe(ProgressSample{NodeID: "parser_2", Role: "parser", Count: 1, Generation: 1}, base.Add(10*time.Second))
+
+	// Simulates the executor reaction loop: one replica restarts, and once
+	// the executor restarts the other, both are fresh and quiet. No count
+	// ever advances, so no stalled detection may fire at any point.
+	tracker.observe(ProgressSample{NodeID: "parser_2", Role: "parser", Count: 0, Generation: 2}, base.Add(35*time.Second))
+	tracker.observe(ProgressSample{NodeID: "parser_1", Role: "parser", Count: 0, Generation: 2}, base.Add(61*time.Second))
+	for now := 62 * time.Second; now <= 200*time.Second; now += 7 * time.Second {
+		if ids := stalledIDs(tracker, base.Add(now)); len(ids) != 0 {
+			t.Fatalf("quiet role with restarted replicas must not stall, got %v at +%s", ids, now)
+		}
+	}
+}
