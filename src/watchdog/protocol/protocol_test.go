@@ -7,13 +7,11 @@ import (
 	"testing"
 )
 
-func TestPingPongControlRoundTrip(t *testing.T) {
+func TestControlRoundTrip(t *testing.T) {
 	tests := []struct {
 		name  string
 		value any
 	}{
-		{"ping", Ping{Seq: 42, SenderID: 7}},
-		{"pong", Pong{Seq: 42, SenderID: 7, Generation: 3, HeartbeatSeq: 99}},
 		{"control_election", Control{Type: ElectionType, FromID: 5}},
 		{"control_ok", Control{Type: OKType, FromID: 5}},
 		{"control_coordinator", Control{Type: CoordinatorType, FromID: 5}},
@@ -26,12 +24,6 @@ func TestPingPongControlRoundTrip(t *testing.T) {
 				err     error
 			)
 			switch v := tc.value.(type) {
-			case Ping:
-				encoded = EncodePing(v)
-				decoded, err = DecodePing(encoded)
-			case Pong:
-				encoded = EncodePong(v)
-				decoded, err = DecodePong(encoded)
 			case Control:
 				encoded = EncodeControl(v)
 				decoded, err = DecodeControl(encoded)
@@ -57,18 +49,18 @@ func TestPingPongControlRoundTrip(t *testing.T) {
 }
 
 func TestDecodeRejectsInvalidInput(t *testing.T) {
-	validPing := EncodePing(Ping{Seq: 1, SenderID: 2})
+	validNodePing := EncodeNodePing(NodePing{Seq: 1})
 
-	badMagic := append([]byte(nil), validPing...)
+	badMagic := append([]byte(nil), validNodePing...)
 	badMagic[0] = 0x00
-	if _, err := DecodePing(badMagic); err == nil {
-		t.Fatal("DecodePing accepted bad magic")
+	if _, err := DecodeNodePing(badMagic); err == nil {
+		t.Fatal("DecodeNodePing accepted bad magic")
 	}
 
-	badType := append([]byte(nil), validPing...)
+	badType := append([]byte(nil), validNodePing...)
 	badType[1] = byte(PongType)
-	if _, err := DecodePing(badType); err == nil {
-		t.Fatal("DecodePing accepted wrong type")
+	if _, err := DecodeNodePing(badType); err == nil {
+		t.Fatal("DecodeNodePing accepted wrong type")
 	}
 
 	if _, err := TypeOf([]byte{0x00, byte(PingType)}); err == nil {
@@ -79,12 +71,12 @@ func TestDecodeRejectsInvalidInput(t *testing.T) {
 		t.Fatal("TypeOf accepted unknown type")
 	}
 
-	truncated := validPing[:len(validPing)-1]
-	if _, err := DecodePing(truncated); err == nil {
-		t.Fatal("DecodePing accepted truncated payload")
+	truncated := validNodePing[:len(validNodePing)-1]
+	if _, err := DecodeNodePing(truncated); err == nil {
+		t.Fatal("DecodeNodePing accepted truncated payload")
 	}
-	if _, err := DecodePong(truncated); err == nil {
-		t.Fatal("DecodePong accepted truncated payload")
+	if _, err := DecodeNodePong(truncated); err == nil {
+		t.Fatal("DecodeNodePong accepted truncated payload")
 	}
 	if _, err := DecodeControl([]byte{MsgWatchdogByte, byte(OKType)}); err == nil {
 		t.Fatal("DecodeControl accepted truncated payload")
@@ -111,7 +103,7 @@ func TestDecodeControlRejectsNonControlTypes(t *testing.T) {
 }
 
 func TestFrameRoundTrip(t *testing.T) {
-	payload := EncodePong(Pong{Seq: 9, SenderID: 3, Generation: 1, HeartbeatSeq: 2})
+	payload := EncodeHello(Hello{FromID: 9, Generation: 2})
 	var buf bytes.Buffer
 	if err := WriteFrame(&buf, payload); err != nil {
 		t.Fatalf("WriteFrame failed: %v", err)
@@ -197,12 +189,6 @@ func TestNodePongRejectsNodeIDOver255Bytes(t *testing.T) {
 }
 
 func TestDecodeRejectsTrailingBytes(t *testing.T) {
-	if _, err := DecodePing(append(EncodePing(Ping{Seq: 1, SenderID: 2}), 0)); err == nil {
-		t.Fatal("DecodePing accepted trailing byte")
-	}
-	if _, err := DecodePong(append(EncodePong(Pong{Seq: 1, SenderID: 2}), 0)); err == nil {
-		t.Fatal("DecodePong accepted trailing byte")
-	}
 	if _, err := DecodeControl(append(EncodeControl(Control{Type: ElectionType, FromID: 5}), 0)); err == nil {
 		t.Fatal("DecodeControl accepted trailing byte")
 	}

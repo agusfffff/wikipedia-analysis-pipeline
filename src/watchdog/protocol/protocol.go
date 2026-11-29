@@ -11,6 +11,8 @@ import (
 // Type identifies the watchdog wire message kind.
 type Type byte
 
+// PingType and PongType identify the UDP node liveness messages (NodePing
+// and NodePong) on the watchdog wire.
 const (
 	PingType Type = iota + 1
 	PongType
@@ -32,20 +34,6 @@ const MaxFrameSize = 64
 // MaxNodeID bounds the NodeID byte length carried by a NodePong.
 const MaxNodeID = 255
 
-// Ping is a heartbeat probe sent over UDP.
-type Ping struct {
-	Seq      uint64
-	SenderID uint32
-}
-
-// Pong is the heartbeat reply carrying the sender's generation.
-type Pong struct {
-	Seq          uint64
-	SenderID     uint32
-	Generation   uint64
-	HeartbeatSeq uint64
-}
-
 // Control is a bully-protocol message (election, OK, coordinator).
 type Control struct {
 	Type   Type
@@ -58,12 +46,12 @@ type Hello struct {
 	Generation uint64
 }
 
-// NodePing is a TCP liveness probe sent by the leader monitor.
+// NodePing is a UDP liveness probe sent by the leader monitor.
 type NodePing struct {
 	Seq uint64
 }
 
-// NodePong is the TCP liveness reply of a monitored node.
+// NodePong is the UDP liveness reply of a monitored node.
 type NodePong struct {
 	Seq            uint64
 	NodeID         string
@@ -74,53 +62,6 @@ type NodePong struct {
 
 func validType(t Type) bool {
 	return t >= PingType && t <= HelloType
-}
-
-// EncodePing serializes a Ping as magic, type and big-endian fields.
-func EncodePing(p Ping) []byte {
-	w := binio.NewWriter()
-	w.WriteUint8(MsgWatchdogByte)
-	w.WriteUint8(byte(PingType))
-	w.WriteUint64(p.Seq)
-	w.WriteUint32(p.SenderID)
-	return w.Bytes()
-}
-
-// DecodePing parses a datagram produced by EncodePing.
-func DecodePing(data []byte) (Ping, error) {
-	_, r, err := newHeaderReader(data, PingType)
-	if err != nil {
-		return Ping{}, err
-	}
-	p := Ping{Seq: r.ReadUint64(), SenderID: r.ReadUint32()}
-	return p, checkFullyConsumed(r)
-}
-
-// EncodePong serializes a Pong as magic, type and big-endian fields.
-func EncodePong(p Pong) []byte {
-	w := binio.NewWriter()
-	w.WriteUint8(MsgWatchdogByte)
-	w.WriteUint8(byte(PongType))
-	w.WriteUint64(p.Seq)
-	w.WriteUint32(p.SenderID)
-	w.WriteUint64(p.Generation)
-	w.WriteUint64(p.HeartbeatSeq)
-	return w.Bytes()
-}
-
-// DecodePong parses a datagram produced by EncodePong.
-func DecodePong(data []byte) (Pong, error) {
-	_, r, err := newHeaderReader(data, PongType)
-	if err != nil {
-		return Pong{}, err
-	}
-	p := Pong{
-		Seq:          r.ReadUint64(),
-		SenderID:     r.ReadUint32(),
-		Generation:   r.ReadUint64(),
-		HeartbeatSeq: r.ReadUint64(),
-	}
-	return p, checkFullyConsumed(r)
 }
 
 // EncodeControl serializes a Control as magic, type and from_id.
