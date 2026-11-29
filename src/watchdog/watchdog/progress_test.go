@@ -1,0 +1,133 @@
+package watchdog
+
+import (
+	"sort"
+	"testing"
+	"time"
+)
+
+// testTracker builds a tracker with two parser replicas and one gateway
+// singleton over a 30s window, plus a base instant for fake clock math.
+func testTracker() (*progressTracker, time.Time) {
+	base := time.Now()
+	tracker := newProgressTracker([]NodeTarget{
+		{ID: "parser_1", Role: "parser"},
+		{ID: "parser_2", Role: "parser"},
+		{ID: "gateway_1", Role: "gateway"},
+	}, 30*time.Second)
+	return tracker, base
+}
+
+func stalledIDs(tracker *progressTracker, now time.Time) []string {
+	var ids []string
+	for _, st := range tracker.stalled(now) {
+		ids = append(ids, st.id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func TestProgressStalledRequiresAdvancingReplica(t *testing.T) {
+	tracker, base := testTracker()
+	tracker.observe(ProgressSample{NodeID: "parser_1", Role: "parser", Count: 5, Generation: 1}, base)
+	tracker.observe(ProgressSample{NodeID: "parser_2", Role: "parser", Count: 1, Generation: 1}, base.Add(10*time.Second))
+
+	// parser_1 has been quiet for 29s: inside the window, no detection yet.
+	if ids := stalledIDs(tracker, base.Add(29*time.Second)); len(ids) != 0 {
+		t.Fatalf("unexpected stalled nodes: %v", ids)
+	}
+	// At 39s parser_1 is past the window and parser_2 advanced 29s ago.
+	got := stalledIDs(tracker, base.Add(39*time.Second))
+	if len(got) != 1 || got[0] != "parser_1" {
+		t.Fatalf("expected [parser_1], got %v", got)
+	}
+	stalled := tracker.stalled(base.Add(39 * time.Second))
+	if stalled[0].role != "parser" || stalled[0].generation != 1 {
+		t.Fatalf("unexpected stalled info: %+v", stalled[0])
+	}
+}
+
+func TestProgressAllReplicasQuietNoStall(t *testing.T) {
+	tracker, base := testTracker()
+	tracker.observe(ProgressSample{NodeID: "parser_1", Role: "parser", Count: 5, Generation: 1}, base)
+	tracker.observe(ProgressSample{NodeID: "parser_2", Role: "parser", Count: 1, Generation: 1}, base)
+
+	if ids := stalledIDs(tracker, base.Add(2*30*time.Second)); len(ids) != 0 {
+		t.Fatalf("all-quiet role must not stall, got %v", ids)
+	}
+}
+
+func TestProgressSingletonRoleNeverStalls(t *testing.T) {
+	tracker, base := testTracker()
+	tracker.observe(ProgressSample{NodeID: "gateway_1", Role: "gateway", Count: 3, Generation: 1}, base)
+
+	if ids := stalledIDs(tracker, base.Add(2*30*time.Second)); len(ids) != 0 {
+		t.Fatalf("singleton role must never stall, got %v", ids)
+	}
+}
+
+func TestProgressGenerationChangeResetsBaseline(t *testing.T) {
+	tracker, base := testTracker()
+	tracker.observe(ProgressSample{NodeID: "parser_1", Role: "parser", Count: 5, Generation: 1}, base)
+	tracker.observe(ProgressSample{NodeID: "parser_2", Role: "parser", Count: 1, Generation: 1}, base.Add(10*time.Second))
+
+	// parser_1 restarts: generation 2 resets its baseline at +35s.
+	tracker.observe(ProgressSample{NodeID: "parser_1", Role: "parser", Count: 0, Generation: 2}, base.Add(35*time.Second))
+	tracker.observe(ProgressSample{NodeID: "parser_2", Role: "parser", Count: 2, Generation: 1}, base.Add(60*time.Second))
+	if ids := stalledIDs(tracker, base.Add(64*time.Second)); len(ids) != 0 {
+		t.Fatalf("generation reset must clear the baseline, got %v", ids)
+	}
+	tracker.observe(ProgressSample{NodeID: "parser_2", Role: "parser", Count: 3, Generation: 1}, base.Add(65*time.Second))
+	got := stalledIDs(tracker, base.Add(66*time.Second))
+	if len(got) != 1 || got[0] != "parser_1" {
+		t.Fatalf("expected [parser_1] one window after reset, got %v", got)
+	}
+}
+
+func TestProgressAdvanceOutsideWindowDoesNotCount(t *testing.T) {
+	tracker, base := testTracker()
+	tracker.observe(ProgressSample{NodeID: "parser_1", Role: "parser", Count: 5, Generation: 1}, base)
+	tracker.observe(ProgressSample{NodeID: "parser_2", Role: "parser", Count: 1, Generation: 1}, base.Add(10*time.Second))
+
+	// parser_2's only advance is 31s old: outside the window, so the role
+	// counts as all-quiet and parser_1 must not be flagged.
+	if ids := stalledIDs(tracker, base.Add(41*time.Second)); len(ids) != 0 {
+		t.Fatalf("stale advance must not count as current progress, got %v", ids)
+	}
+}
+
+func TestProgressDuplicateSampleIsNotAdvance(t *testing.T) {
+	tracker, base := testTracker()
+	tracker.observe(ProgressSample{NodeID: "parser_1", Role: "parser", Count: 5, Generation: 1}, base)
+	tracker.observe(ProgressSample{NodeID: "parser_2", Role: "parser", Count: 1, Generation: 1}, base.Add(10*time.Second))
+	// Same count again: not an advance, lastAdvance stays at +10s.
+	tracker.observe(ProgressSample{NodeID: "parser_2", Role: "parser", Count: 1, Generation: 1}, base.Add(39*time.Second))
+
+	if ids := stalledIDs(tracker, base.Add(41*time.Second)); len(ids) != 0 {
+		t.Fatalf("duplicate sample must not count as advance, got %v", ids)
+	}
+}
+
+func TestProgressResetSuppressesRetrigger(t *testing.T) {
+	tracker, base := testTracker()
+	tracker.observe(ProgressSample{NodeID: "parser_1", Role: "parser", Count: 5, Generation: 1}, base)
+	tracker.observe(ProgressSample{NodeID: "parser_2", Role: "parser", Count: 1, Generation: 1}, base.Add(10*time.Second))
+
+	got := stalledIDs(tracker, base.Add(39*time.Second))
+	if len(got) != 1 || got[0] != "parser_1" {
+		t.Fatalf("expected [parser_1], got %v", got)
+	}
+	tracker.reset("parser_1", base.Add(39*time.Second))
+
+	// parser_2 keeps advancing while parser_1 is suppressed: no re-trigger
+	// before a full window since the report, and parser_2 is never flagged
+	// because parser_1's true baseline stays old.
+	tracker.observe(ProgressSample{NodeID: "parser_2", Role: "parser", Count: 2, Generation: 1}, base.Add(50*time.Second))
+	if ids := stalledIDs(tracker, base.Add(60*time.Second)); len(ids) != 0 {
+		t.Fatalf("reported node must be suppressed for a window, got %v", ids)
+	}
+	tracker.observe(ProgressSample{NodeID: "parser_2", Role: "parser", Count: 3, Generation: 1}, base.Add(70*time.Second))
+	if got := stalledIDs(tracker, base.Add(75*time.Second)); len(got) != 1 || got[0] != "parser_1" {
+		t.Fatalf("expected [parser_1] once the suppression window elapsed, got %v", got)
+	}
+}
