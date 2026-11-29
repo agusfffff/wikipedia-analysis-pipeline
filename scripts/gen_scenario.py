@@ -52,11 +52,18 @@ DEFAULTS = {
     "CHAOS_SIGNAL": "SIGTERM",
     "CHAOS_TARGETS": "",
     "CHAOS_EXCLUDE": "rabbitmq,client,chaos_monkey,watchdog",
-    "WD_HEARTBEAT_INTERVAL": "2s",
-    "WD_HEARTBEAT_TIMEOUT": "1s",
-    "WD_MISSED_PINGS": 3,
+    "WD_RECONNECT_INTERVAL": "1s",
+    "WD_TCP_KEEPALIVE": "5s",
     "WD_ELECTION_TIMEOUT": "5s",
     "WD_REJOIN_OBSERVER_PERIOD": "10s",
+    "WD_PING_INTERVAL": "2s",
+    "WD_PING_TIMEOUT": "1s",
+    "WD_MISSED_PINGS": 3,
+    "WD_NO_PROGRESS_WINDOW": "30s",
+    "WD_START_GRACE": "20s",
+    "WD_RESTART_COOLDOWN": "60s",
+    "WD_MAX_RESTART_ATTEMPTS": 5,
+    "WD_FAIL_BACKOFF": "10m",
 }
 
 OPTIONAL_QUANTITIES = {"CHAOS_MONKEY_QUANTITY"}
@@ -163,25 +170,38 @@ def node(name, env, ports=None, depends_on_rabbit=True, healthcheck=True):
     return service
 
 
-def watchdogs(cfg):
-    """Three fixed bully-election replicas over UDP heartbeats (M1: the count
-    is not configurable). They do not touch RabbitMQ, so they start
-    independently; peers reach each other over distri_net on port 9101."""
+def watchdogs(cfg, monitored):
+    """Three fixed bully-election replicas (M1: the count is not
+    configurable). They monitor every worker/gateway/router over UDP pongs
+    (port 9100) and reach each other over distri_net on port 9101; the leader
+    restarts dead nodes through the Docker socket, so only they mount it.
+    They do not touch RabbitMQ, so they start independently."""
     peers = "watchdog_1:9101,watchdog_2:9101,watchdog_3:9101"
+    nodes = ",".join(f"{name}:9100" for name in monitored)
     services = {}
     for i in (1, 2, 3):
-        services[f"watchdog_{i}"] = node("watchdog", [
+        service = node("watchdog", [
             f"WD_ID={i}",
             f"WD_PEERS={peers}",
-            f"WD_HEARTBEAT_INTERVAL={cfg['WD_HEARTBEAT_INTERVAL']}",
-            f"WD_HEARTBEAT_TIMEOUT={cfg['WD_HEARTBEAT_TIMEOUT']}",
-            f"WD_MISSED_PINGS={cfg['WD_MISSED_PINGS']}",
+            f"WD_NODES={nodes}",
+            f"WD_RECONNECT_INTERVAL={cfg['WD_RECONNECT_INTERVAL']}",
+            f"WD_TCP_KEEPALIVE={cfg['WD_TCP_KEEPALIVE']}",
             f"WD_ELECTION_TIMEOUT={cfg['WD_ELECTION_TIMEOUT']}",
             f"WD_REJOIN_OBSERVER_PERIOD={cfg['WD_REJOIN_OBSERVER_PERIOD']}",
+            f"WD_PING_INTERVAL={cfg['WD_PING_INTERVAL']}",
+            f"WD_PING_TIMEOUT={cfg['WD_PING_TIMEOUT']}",
+            f"WD_MISSED_PINGS={cfg['WD_MISSED_PINGS']}",
+            f"WD_NO_PROGRESS_WINDOW={cfg['WD_NO_PROGRESS_WINDOW']}",
+            f"WD_START_GRACE={cfg['WD_START_GRACE']}",
+            f"WD_RESTART_COOLDOWN={cfg['WD_RESTART_COOLDOWN']}",
+            f"WD_MAX_RESTART_ATTEMPTS={cfg['WD_MAX_RESTART_ATTEMPTS']}",
+            f"WD_FAIL_BACKOFF={cfg['WD_FAIL_BACKOFF']}",
             "WD_CONTROL_PORT=9101",
-            "WD_HEARTBEAT_PORT=9101",
             "LOG_LEVEL=info",
         ], ports=None, depends_on_rabbit=False, healthcheck=True)
+        service["container_name"] = f"watchdog_{i}"
+        service["volumes"] = ["/var/run/docker.sock:/var/run/docker.sock"]
+        services[f"watchdog_{i}"] = service
     return services
 
 
@@ -447,7 +467,23 @@ def build_services(cfg):
         chaos["depends_on"] = {"router": dict(healthy)}
         services["chaos_monkey"] = chaos
 
-    services.update(watchdogs(cfg))
+    # monitored targets: every worker plus the router, with stable container
+    # names (the watchdog restarts them by name). rabbitmq, clients and the
+    # chaos monkey are not monitored, and no target mounts the Docker socket.
+    excluded = {"rabbitmq", "chaos_monkey"}
+    monitored = sorted(
+        name for name in services
+        if name not in excluded
+        and not name.startswith(("client_", "watchdog_"))
+    )
+    for name in monitored:
+        services[name]["container_name"] = name
+        services[name]["environment"] += [
+            f"WD_NODE_ID={name}",
+            "WD_PONG_PORT=9100",
+        ]
+
+    services.update(watchdogs(cfg, monitored))
 
     return services
 

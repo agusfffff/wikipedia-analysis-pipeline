@@ -30,6 +30,8 @@ services:
       - RESULTS_EXCHANGE=results
       - CONTROL_EXCHANGE=gateway_control
       - PARSER_QUANTITY=3
+      - WD_NODE_ID=gateway_1
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -126,6 +128,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: gateway_1
 
   gateway_2:
     image: tp-wikimedia
@@ -141,6 +144,8 @@ services:
       - RESULTS_EXCHANGE=results
       - CONTROL_EXCHANGE=gateway_control
       - PARSER_QUANTITY=3
+      - WD_NODE_ID=gateway_2
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -237,6 +242,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: gateway_2
 
   gateway_3:
     image: tp-wikimedia
@@ -252,6 +258,8 @@ services:
       - RESULTS_EXCHANGE=results
       - CONTROL_EXCHANGE=gateway_control
       - PARSER_QUANTITY=3
+      - WD_NODE_ID=gateway_3
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -348,6 +356,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: gateway_3
 
   router:
     image: tp-wikimedia
@@ -362,6 +371,8 @@ services:
       - ROUTER_PORT=8000
       - "GATEWAY_HOSTS=gateway_1:8001,gateway_2:8002,gateway_3:8003"
       - STATE_DIR=/var/lib/tp-state
+      - WD_NODE_ID=router
+      - WD_PONG_PORT=9100
     depends_on:
       gateway_1:
         condition: service_healthy
@@ -393,6 +404,8 @@ services:
       - PARSER_QUANTITY=3
       - RESULTS_Q1_QUANTITY=3
       - REPLICA_ID=1
+      - WD_NODE_ID=parser_1
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -403,6 +416,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: parser_1
 
   parser_2:
     image: tp-wikimedia
@@ -420,6 +434,8 @@ services:
       - PARSER_QUANTITY=3
       - RESULTS_Q1_QUANTITY=3
       - REPLICA_ID=2
+      - WD_NODE_ID=parser_2
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -430,6 +446,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: parser_2
 
   parser_3:
     image: tp-wikimedia
@@ -447,6 +464,8 @@ services:
       - PARSER_QUANTITY=3
       - RESULTS_Q1_QUANTITY=3
       - REPLICA_ID=3
+      - WD_NODE_ID=parser_3
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -457,6 +476,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: parser_3
 
   results_q1_1:
     image: tp-wikimedia
@@ -472,6 +492,8 @@ services:
       - PARSER_QUANTITY=3
       - RESULTS_QUANTITY=3
       - REPLICA_ID=1
+      - WD_NODE_ID=results_q1_1
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -482,6 +504,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: results_q1_1
 
   results_q1_2:
     image: tp-wikimedia
@@ -497,6 +520,8 @@ services:
       - PARSER_QUANTITY=3
       - RESULTS_QUANTITY=3
       - REPLICA_ID=2
+      - WD_NODE_ID=results_q1_2
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -507,6 +532,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: results_q1_2
 
   results_q1_3:
     image: tp-wikimedia
@@ -522,6 +548,8 @@ services:
       - PARSER_QUANTITY=3
       - RESULTS_QUANTITY=3
       - REPLICA_ID=3
+      - WD_NODE_ID=results_q1_3
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -532,6 +560,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: results_q1_3
 
   tokenizer_1:
     image: tp-wikimedia
@@ -549,6 +578,8 @@ services:
       - SUM_Q4_QUANTITY=3
       - COUNT_WORDS_QUANTITY=3
       - REPLICA_ID=1
+      - WD_NODE_ID=tokenizer_1
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -559,6 +590,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: tokenizer_1
 
   tokenizer_2:
     image: tp-wikimedia
@@ -576,6 +608,8 @@ services:
       - SUM_Q4_QUANTITY=3
       - COUNT_WORDS_QUANTITY=3
       - REPLICA_ID=2
+      - WD_NODE_ID=tokenizer_2
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -586,6 +620,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: tokenizer_2
 
   tokenizer_3:
     image: tp-wikimedia
@@ -603,6 +638,8 @@ services:
       - SUM_Q4_QUANTITY=3
       - COUNT_WORDS_QUANTITY=3
       - REPLICA_ID=3
+      - WD_NODE_ID=tokenizer_3
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -613,6 +650,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: tokenizer_3
 
   images_downloader_1:
     image: tp-wikimedia
@@ -630,6 +668,8 @@ services:
       - LOG_LEVEL=info
       - USER_AGENT=WikimediaArticleAnalysisBot/1.0 (contact@fiuba.uba.ar)
       - MOCK_IMAGE_DOWNLOAD=true
+      - WD_NODE_ID=images_downloader_1
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -640,6 +680,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: images_downloader_1
 
   images_downloader_2:
     image: tp-wikimedia
@@ -657,6 +698,8 @@ services:
       - LOG_LEVEL=info
       - USER_AGENT=WikimediaArticleAnalysisBot/1.0 (contact@fiuba.uba.ar)
       - MOCK_IMAGE_DOWNLOAD=true
+      - WD_NODE_ID=images_downloader_2
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -667,6 +710,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: images_downloader_2
 
   images_downloader_3:
     image: tp-wikimedia
@@ -684,6 +728,8 @@ services:
       - LOG_LEVEL=info
       - USER_AGENT=WikimediaArticleAnalysisBot/1.0 (contact@fiuba.uba.ar)
       - MOCK_IMAGE_DOWNLOAD=true
+      - WD_NODE_ID=images_downloader_3
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -694,6 +740,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: images_downloader_3
 
   results_q2_1:
     image: tp-wikimedia
@@ -709,6 +756,8 @@ services:
       - PARSER_QUANTITY=3
       - RESULTS_QUANTITY=3
       - REPLICA_ID=1
+      - WD_NODE_ID=results_q2_1
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -719,6 +768,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: results_q2_1
 
   results_q2_2:
     image: tp-wikimedia
@@ -734,6 +784,8 @@ services:
       - PARSER_QUANTITY=3
       - RESULTS_QUANTITY=3
       - REPLICA_ID=2
+      - WD_NODE_ID=results_q2_2
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -744,6 +796,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: results_q2_2
 
   results_q2_3:
     image: tp-wikimedia
@@ -759,6 +812,8 @@ services:
       - PARSER_QUANTITY=3
       - RESULTS_QUANTITY=3
       - REPLICA_ID=3
+      - WD_NODE_ID=results_q2_3
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -769,6 +824,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: results_q2_3
 
   split_words_1:
     image: tp-wikimedia
@@ -783,6 +839,8 @@ services:
       - PARTITIONS_R=2
       - PARSER_QUANTITY=3
       - REPLICA_ID=1
+      - WD_NODE_ID=split_words_1
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -793,6 +851,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: split_words_1
 
   split_words_2:
     image: tp-wikimedia
@@ -807,6 +866,8 @@ services:
       - PARTITIONS_R=2
       - PARSER_QUANTITY=3
       - REPLICA_ID=2
+      - WD_NODE_ID=split_words_2
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -817,6 +878,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: split_words_2
 
   split_words_3:
     image: tp-wikimedia
@@ -831,6 +893,8 @@ services:
       - PARTITIONS_R=2
       - PARSER_QUANTITY=3
       - REPLICA_ID=3
+      - WD_NODE_ID=split_words_3
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -841,6 +905,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: split_words_3
 
   words_shared_0:
     image: tp-wikimedia
@@ -856,6 +921,8 @@ services:
       - SPLIT_WORDS_EXCHANGE=split_words
       - SPLIT_WORDS_AMOUNT=3
       - RESULTS_EXCHANGE=results
+      - WD_NODE_ID=words_shared_0
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -866,6 +933,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: words_shared_0
 
   words_shared_1:
     image: tp-wikimedia
@@ -881,6 +949,8 @@ services:
       - SPLIT_WORDS_EXCHANGE=split_words
       - SPLIT_WORDS_AMOUNT=3
       - RESULTS_EXCHANGE=results
+      - WD_NODE_ID=words_shared_1
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -891,6 +961,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: words_shared_1
 
   sum_q4_1:
     image: tp-wikimedia
@@ -908,6 +979,8 @@ services:
       - TOP20_AMOUNT=2
       - REPLICA_ID=1
       - LOG_LEVEL=info
+      - WD_NODE_ID=sum_q4_1
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -918,6 +991,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: sum_q4_1
 
   sum_q4_2:
     image: tp-wikimedia
@@ -935,6 +1009,8 @@ services:
       - TOP20_AMOUNT=2
       - REPLICA_ID=2
       - LOG_LEVEL=info
+      - WD_NODE_ID=sum_q4_2
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -945,6 +1021,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: sum_q4_2
 
   sum_q4_3:
     image: tp-wikimedia
@@ -962,6 +1039,8 @@ services:
       - TOP20_AMOUNT=2
       - REPLICA_ID=3
       - LOG_LEVEL=info
+      - WD_NODE_ID=sum_q4_3
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -972,6 +1051,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: sum_q4_3
 
   top20_reducer_0:
     image: tp-wikimedia
@@ -987,6 +1067,8 @@ services:
       - JOIN_PREFIX=top20_join
       - JOIN_AMOUNT=3
       - LOG_LEVEL=info
+      - WD_NODE_ID=top20_reducer_0
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -997,6 +1079,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: top20_reducer_0
 
   top20_reducer_1:
     image: tp-wikimedia
@@ -1012,6 +1095,8 @@ services:
       - JOIN_PREFIX=top20_join
       - JOIN_AMOUNT=3
       - LOG_LEVEL=info
+      - WD_NODE_ID=top20_reducer_1
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1022,6 +1107,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: top20_reducer_1
 
   top20_joiner_1:
     image: tp-wikimedia
@@ -1036,6 +1122,8 @@ services:
       - RESULTS_EXCHANGE=results
       - TOP20REDUCERS_AMOUNT=2
       - LOG_LEVEL=info
+      - WD_NODE_ID=top20_joiner_1
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1046,6 +1134,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: top20_joiner_1
 
   top20_joiner_2:
     image: tp-wikimedia
@@ -1060,6 +1149,8 @@ services:
       - RESULTS_EXCHANGE=results
       - TOP20REDUCERS_AMOUNT=2
       - LOG_LEVEL=info
+      - WD_NODE_ID=top20_joiner_2
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1070,6 +1161,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: top20_joiner_2
 
   top20_joiner_3:
     image: tp-wikimedia
@@ -1084,6 +1176,8 @@ services:
       - RESULTS_EXCHANGE=results
       - TOP20REDUCERS_AMOUNT=2
       - LOG_LEVEL=info
+      - WD_NODE_ID=top20_joiner_3
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1094,6 +1188,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: top20_joiner_3
 
   count_words_1:
     image: tp-wikimedia
@@ -1113,6 +1208,8 @@ services:
       - FILTER_Q5_QUANTITY=3
       - REPLICA_ID=1
       - LOG_LEVEL=info
+      - WD_NODE_ID=count_words_1
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1123,6 +1220,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: count_words_1
 
   count_words_2:
     image: tp-wikimedia
@@ -1142,6 +1240,8 @@ services:
       - FILTER_Q5_QUANTITY=3
       - REPLICA_ID=2
       - LOG_LEVEL=info
+      - WD_NODE_ID=count_words_2
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1152,6 +1252,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: count_words_2
 
   count_words_3:
     image: tp-wikimedia
@@ -1171,6 +1272,8 @@ services:
       - FILTER_Q5_QUANTITY=3
       - REPLICA_ID=3
       - LOG_LEVEL=info
+      - WD_NODE_ID=count_words_3
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1181,6 +1284,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: count_words_3
 
   sum_q5_1:
     image: tp-wikimedia
@@ -1197,6 +1301,8 @@ services:
       - COUNT_WORDS_QUANTITY=3
       - LOG_LEVEL=info
       - REPLICA_ID=1
+      - WD_NODE_ID=sum_q5_1
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1207,6 +1313,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: sum_q5_1
 
   sum_q5_2:
     image: tp-wikimedia
@@ -1223,6 +1330,8 @@ services:
       - COUNT_WORDS_QUANTITY=3
       - LOG_LEVEL=info
       - REPLICA_ID=2
+      - WD_NODE_ID=sum_q5_2
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1233,6 +1342,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: sum_q5_2
 
   sum_q5_3:
     image: tp-wikimedia
@@ -1249,6 +1359,8 @@ services:
       - COUNT_WORDS_QUANTITY=3
       - LOG_LEVEL=info
       - REPLICA_ID=3
+      - WD_NODE_ID=sum_q5_3
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1259,6 +1371,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: sum_q5_3
 
   avg_joiner_1:
     image: tp-wikimedia
@@ -1273,6 +1386,8 @@ services:
       - SUM_QUANTITY=3
       - LOG_LEVEL=info
       - REPLICA_ID=1
+      - WD_NODE_ID=avg_joiner_1
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1283,6 +1398,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: avg_joiner_1
 
   avg_joiner_2:
     image: tp-wikimedia
@@ -1297,6 +1413,8 @@ services:
       - SUM_QUANTITY=3
       - LOG_LEVEL=info
       - REPLICA_ID=2
+      - WD_NODE_ID=avg_joiner_2
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1307,6 +1425,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: avg_joiner_2
 
   avg_joiner_3:
     image: tp-wikimedia
@@ -1321,6 +1440,8 @@ services:
       - SUM_QUANTITY=3
       - LOG_LEVEL=info
       - REPLICA_ID=3
+      - WD_NODE_ID=avg_joiner_3
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1331,6 +1452,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: avg_joiner_3
 
   filter_q5_1:
     image: tp-wikimedia
@@ -1348,6 +1470,8 @@ services:
       - RESULTS_Q5_QUANTITY=3
       - REPLICA_ID=1
       - LOG_LEVEL=info
+      - WD_NODE_ID=filter_q5_1
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1358,6 +1482,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: filter_q5_1
 
   filter_q5_2:
     image: tp-wikimedia
@@ -1375,6 +1500,8 @@ services:
       - RESULTS_Q5_QUANTITY=3
       - REPLICA_ID=2
       - LOG_LEVEL=info
+      - WD_NODE_ID=filter_q5_2
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1385,6 +1512,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: filter_q5_2
 
   filter_q5_3:
     image: tp-wikimedia
@@ -1402,6 +1530,8 @@ services:
       - RESULTS_Q5_QUANTITY=3
       - REPLICA_ID=3
       - LOG_LEVEL=info
+      - WD_NODE_ID=filter_q5_3
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1412,6 +1542,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: filter_q5_3
 
   results_q5_1:
     image: tp-wikimedia
@@ -1427,6 +1558,8 @@ services:
       - FILTER_QUANTITY=3
       - RESULTS_QUANTITY=3
       - REPLICA_ID=1
+      - WD_NODE_ID=results_q5_1
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1437,6 +1570,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: results_q5_1
 
   results_q5_2:
     image: tp-wikimedia
@@ -1452,6 +1586,8 @@ services:
       - FILTER_QUANTITY=3
       - RESULTS_QUANTITY=3
       - REPLICA_ID=2
+      - WD_NODE_ID=results_q5_2
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1462,6 +1598,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: results_q5_2
 
   results_q5_3:
     image: tp-wikimedia
@@ -1477,6 +1614,8 @@ services:
       - FILTER_QUANTITY=3
       - RESULTS_QUANTITY=3
       - REPLICA_ID=3
+      - WD_NODE_ID=results_q5_3
+      - WD_PONG_PORT=9100
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1487,6 +1626,7 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: results_q5_3
 
   client_1:
     image: tp-wikimedia
@@ -1578,13 +1718,20 @@ services:
     environment:
       - WD_ID=1
       - "WD_PEERS=watchdog_1:9101,watchdog_2:9101,watchdog_3:9101"
-      - WD_HEARTBEAT_INTERVAL=2s
-      - WD_HEARTBEAT_TIMEOUT=1s
-      - WD_MISSED_PINGS=3
+      - "WD_NODES=avg_joiner_1:9100,avg_joiner_2:9100,avg_joiner_3:9100,count_words_1:9100,count_words_2:9100,count_words_3:9100,filter_q5_1:9100,filter_q5_2:9100,filter_q5_3:9100,gateway_1:9100,gateway_2:9100,gateway_3:9100,images_downloader_1:9100,images_downloader_2:9100,images_downloader_3:9100,parser_1:9100,parser_2:9100,parser_3:9100,results_q1_1:9100,results_q1_2:9100,results_q1_3:9100,results_q2_1:9100,results_q2_2:9100,results_q2_3:9100,results_q5_1:9100,results_q5_2:9100,results_q5_3:9100,router:9100,split_words_1:9100,split_words_2:9100,split_words_3:9100,sum_q4_1:9100,sum_q4_2:9100,sum_q4_3:9100,sum_q5_1:9100,sum_q5_2:9100,sum_q5_3:9100,tokenizer_1:9100,tokenizer_2:9100,tokenizer_3:9100,top20_joiner_1:9100,top20_joiner_2:9100,top20_joiner_3:9100,top20_reducer_0:9100,top20_reducer_1:9100,words_shared_0:9100,words_shared_1:9100"
+      - WD_RECONNECT_INTERVAL=1s
+      - WD_TCP_KEEPALIVE=5s
       - WD_ELECTION_TIMEOUT=5s
       - WD_REJOIN_OBSERVER_PERIOD=10s
+      - WD_PING_INTERVAL=2s
+      - WD_PING_TIMEOUT=1s
+      - WD_MISSED_PINGS=3
+      - WD_NO_PROGRESS_WINDOW=30s
+      - WD_START_GRACE=20s
+      - WD_RESTART_COOLDOWN=60s
+      - WD_MAX_RESTART_ATTEMPTS=5
+      - WD_FAIL_BACKOFF=10m
       - WD_CONTROL_PORT=9101
-      - WD_HEARTBEAT_PORT=9101
       - LOG_LEVEL=info
     healthcheck:
       test: ["CMD", "test", "-f", "/tmp/ready"]
@@ -1593,6 +1740,9 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: watchdog_1
+    volumes:
+      - "/var/run/docker.sock:/var/run/docker.sock"
 
   watchdog_2:
     image: tp-wikimedia
@@ -1601,13 +1751,20 @@ services:
     environment:
       - WD_ID=2
       - "WD_PEERS=watchdog_1:9101,watchdog_2:9101,watchdog_3:9101"
-      - WD_HEARTBEAT_INTERVAL=2s
-      - WD_HEARTBEAT_TIMEOUT=1s
-      - WD_MISSED_PINGS=3
+      - "WD_NODES=avg_joiner_1:9100,avg_joiner_2:9100,avg_joiner_3:9100,count_words_1:9100,count_words_2:9100,count_words_3:9100,filter_q5_1:9100,filter_q5_2:9100,filter_q5_3:9100,gateway_1:9100,gateway_2:9100,gateway_3:9100,images_downloader_1:9100,images_downloader_2:9100,images_downloader_3:9100,parser_1:9100,parser_2:9100,parser_3:9100,results_q1_1:9100,results_q1_2:9100,results_q1_3:9100,results_q2_1:9100,results_q2_2:9100,results_q2_3:9100,results_q5_1:9100,results_q5_2:9100,results_q5_3:9100,router:9100,split_words_1:9100,split_words_2:9100,split_words_3:9100,sum_q4_1:9100,sum_q4_2:9100,sum_q4_3:9100,sum_q5_1:9100,sum_q5_2:9100,sum_q5_3:9100,tokenizer_1:9100,tokenizer_2:9100,tokenizer_3:9100,top20_joiner_1:9100,top20_joiner_2:9100,top20_joiner_3:9100,top20_reducer_0:9100,top20_reducer_1:9100,words_shared_0:9100,words_shared_1:9100"
+      - WD_RECONNECT_INTERVAL=1s
+      - WD_TCP_KEEPALIVE=5s
       - WD_ELECTION_TIMEOUT=5s
       - WD_REJOIN_OBSERVER_PERIOD=10s
+      - WD_PING_INTERVAL=2s
+      - WD_PING_TIMEOUT=1s
+      - WD_MISSED_PINGS=3
+      - WD_NO_PROGRESS_WINDOW=30s
+      - WD_START_GRACE=20s
+      - WD_RESTART_COOLDOWN=60s
+      - WD_MAX_RESTART_ATTEMPTS=5
+      - WD_FAIL_BACKOFF=10m
       - WD_CONTROL_PORT=9101
-      - WD_HEARTBEAT_PORT=9101
       - LOG_LEVEL=info
     healthcheck:
       test: ["CMD", "test", "-f", "/tmp/ready"]
@@ -1616,6 +1773,9 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: watchdog_2
+    volumes:
+      - "/var/run/docker.sock:/var/run/docker.sock"
 
   watchdog_3:
     image: tp-wikimedia
@@ -1624,13 +1784,20 @@ services:
     environment:
       - WD_ID=3
       - "WD_PEERS=watchdog_1:9101,watchdog_2:9101,watchdog_3:9101"
-      - WD_HEARTBEAT_INTERVAL=2s
-      - WD_HEARTBEAT_TIMEOUT=1s
-      - WD_MISSED_PINGS=3
+      - "WD_NODES=avg_joiner_1:9100,avg_joiner_2:9100,avg_joiner_3:9100,count_words_1:9100,count_words_2:9100,count_words_3:9100,filter_q5_1:9100,filter_q5_2:9100,filter_q5_3:9100,gateway_1:9100,gateway_2:9100,gateway_3:9100,images_downloader_1:9100,images_downloader_2:9100,images_downloader_3:9100,parser_1:9100,parser_2:9100,parser_3:9100,results_q1_1:9100,results_q1_2:9100,results_q1_3:9100,results_q2_1:9100,results_q2_2:9100,results_q2_3:9100,results_q5_1:9100,results_q5_2:9100,results_q5_3:9100,router:9100,split_words_1:9100,split_words_2:9100,split_words_3:9100,sum_q4_1:9100,sum_q4_2:9100,sum_q4_3:9100,sum_q5_1:9100,sum_q5_2:9100,sum_q5_3:9100,tokenizer_1:9100,tokenizer_2:9100,tokenizer_3:9100,top20_joiner_1:9100,top20_joiner_2:9100,top20_joiner_3:9100,top20_reducer_0:9100,top20_reducer_1:9100,words_shared_0:9100,words_shared_1:9100"
+      - WD_RECONNECT_INTERVAL=1s
+      - WD_TCP_KEEPALIVE=5s
       - WD_ELECTION_TIMEOUT=5s
       - WD_REJOIN_OBSERVER_PERIOD=10s
+      - WD_PING_INTERVAL=2s
+      - WD_PING_TIMEOUT=1s
+      - WD_MISSED_PINGS=3
+      - WD_NO_PROGRESS_WINDOW=30s
+      - WD_START_GRACE=20s
+      - WD_RESTART_COOLDOWN=60s
+      - WD_MAX_RESTART_ATTEMPTS=5
+      - WD_FAIL_BACKOFF=10m
       - WD_CONTROL_PORT=9101
-      - WD_HEARTBEAT_PORT=9101
       - LOG_LEVEL=info
     healthcheck:
       test: ["CMD", "test", "-f", "/tmp/ready"]
@@ -1639,6 +1806,9 @@ services:
       retries: 60
     networks:
       - distri_net
+    container_name: watchdog_3
+    volumes:
+      - "/var/run/docker.sock:/var/run/docker.sock"
 networks:
 
   distri_net:
