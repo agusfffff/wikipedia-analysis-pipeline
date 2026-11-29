@@ -91,7 +91,11 @@ func (t *progressTracker) observe(s ProgressSample, now time.Time) {
 
 // stalled returns every node whose count did not advance for the whole
 // window while another replica of the same role did advance within it.
-// Singleton roles and all-quiet roles never produce detections.
+// A node only qualifies once it has done real work in its current
+// generation: a replica stuck before its first processed item is left to
+// the down-by-timeouts path, so a fresh idle replica is never restarted
+// just because its sibling is busy. Singleton roles and all-quiet roles
+// never produce detections.
 func (t *progressTracker) stalled(now time.Time) []stalledNode {
 	var out []stalledNode
 	for role, ids := range t.roles {
@@ -101,6 +105,9 @@ func (t *progressTracker) stalled(now time.Time) []stalledNode {
 		for _, id := range ids {
 			np := t.nodes[id]
 			if !np.haveSample || now.Sub(np.lastAdvance) < t.window {
+				continue
+			}
+			if np.lastWork.IsZero() {
 				continue
 			}
 			if np.haveReport && now.Sub(np.lastReport) < t.window {

@@ -71,16 +71,50 @@ func TestProgressGenerationChangeResetsBaseline(t *testing.T) {
 	tracker.observe(ProgressSample{NodeID: "parser_1", Role: "parser", Count: 5, Generation: 1}, base)
 	tracker.observe(ProgressSample{NodeID: "parser_2", Role: "parser", Count: 1, Generation: 1}, base.Add(10*time.Second))
 
-	// parser_1 restarts: generation 2 resets its baseline at +35s.
+	// parser_1 restarts: generation 2 resets its baseline at +35s. It has
+	// not processed anything in the new generation yet, so even when
+	// parser_2 keeps advancing it must not be declared stalled: a replica
+	// stuck before its first work of the generation is restarted by the
+	// down-by-timeouts path, not by the stalled rule.
 	tracker.observe(ProgressSample{NodeID: "parser_1", Role: "parser", Count: 0, Generation: 2}, base.Add(35*time.Second))
 	tracker.observe(ProgressSample{NodeID: "parser_2", Role: "parser", Count: 2, Generation: 1}, base.Add(60*time.Second))
-	if ids := stalledIDs(tracker, base.Add(64*time.Second)); len(ids) != 0 {
-		t.Fatalf("generation reset must clear the baseline, got %v", ids)
-	}
 	tracker.observe(ProgressSample{NodeID: "parser_2", Role: "parser", Count: 3, Generation: 1}, base.Add(65*time.Second))
-	got := stalledIDs(tracker, base.Add(66*time.Second))
+	for _, now := range []time.Duration{64 * time.Second, 66 * time.Second, 96 * time.Second} {
+		if ids := stalledIDs(tracker, base.Add(now)); len(ids) != 0 {
+			t.Fatalf("replica without work in its generation must not stall, got %v at +%s", ids, now)
+		}
+	}
+
+	// Once parser_1 does real work in generation 2 and then hangs while
+	// parser_2 keeps advancing, the stalled rule applies again.
+	tracker.observe(ProgressSample{NodeID: "parser_1", Role: "parser", Count: 1, Generation: 2}, base.Add(100*time.Second))
+	tracker.observe(ProgressSample{NodeID: "parser_2", Role: "parser", Count: 4, Generation: 1}, base.Add(125*time.Second))
+	got := stalledIDs(tracker, base.Add(131*time.Second))
 	if len(got) != 1 || got[0] != "parser_1" {
-		t.Fatalf("expected [parser_1] one window after reset, got %v", got)
+		t.Fatalf("expected [parser_1] after real work then quiet, got %v", got)
+	}
+}
+
+func TestProgressNeverWorkedReplicaNotStalledWhileSiblingAdvances(t *testing.T) {
+	tracker, base := testTracker()
+	// parser_1 works early, then restarts and stays at count 0 across
+	// several windows; parser_2 keeps advancing the whole time. The
+	// restarted replica never worked in its current generation, so no
+	// window may ever flag it, no matter how often it restarts.
+	tracker.observe(ProgressSample{NodeID: "parser_1", Role: "parser", Count: 5, Generation: 1}, base)
+	tracker.observe(ProgressSample{NodeID: "parser_2", Role: "parser", Count: 1, Generation: 1}, base.Add(5*time.Second))
+	tracker.observe(ProgressSample{NodeID: "parser_1", Role: "parser", Count: 0, Generation: 2}, base.Add(35*time.Second))
+	for now := 40 * time.Second; now <= 200*time.Second; now += 10 * time.Second {
+		tracker.observe(ProgressSample{NodeID: "parser_2", Role: "parser", Count: uint64(now/time.Second) + 1, Generation: 1}, base.Add(now))
+		if ids := stalledIDs(tracker, base.Add(now)); len(ids) != 0 {
+			t.Fatalf("count-0 replica with advancing sibling must never stall, got %v at +%s", ids, now)
+		}
+	}
+	// A second restart of parser_1 while parser_2 advances: still quiet.
+	tracker.observe(ProgressSample{NodeID: "parser_1", Role: "parser", Count: 0, Generation: 3}, base.Add(150*time.Second))
+	tracker.observe(ProgressSample{NodeID: "parser_2", Role: "parser", Count: 300, Generation: 1}, base.Add(180*time.Second))
+	if ids := stalledIDs(tracker, base.Add(185*time.Second)); len(ids) != 0 {
+		t.Fatalf("restarted count-0 replica must not stall, got %v", ids)
 	}
 }
 

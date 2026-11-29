@@ -205,6 +205,10 @@ func loadConfig() (watchdog.Config, error) {
 		Mesh: watchdog.MeshConfig{
 			ReconnectInterval: reconnectInterval,
 			KeepAlive:         keepAlive,
+			// WD_ELECTION_TIMEOUT is also the dial+handshake deadline of
+			// the peer mesh (spec §4.2), so the election timeout feeds the
+			// mesh handshake timeout instead of the internal fallback.
+			HandshakeTimeout: electionTimeout,
 		},
 		Election: watchdog.ElectionConfig{
 			Timeout:        electionTimeout,

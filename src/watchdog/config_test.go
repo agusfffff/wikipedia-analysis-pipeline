@@ -193,6 +193,12 @@ func TestLoadConfigComponentDefaults(t *testing.T) {
 	if cfg.Mesh.KeepAlive != 5*time.Second {
 		t.Errorf("Mesh.KeepAlive = %v, want 5s", cfg.Mesh.KeepAlive)
 	}
+	// The spec makes WD_ELECTION_TIMEOUT the deadline for mesh dial and
+	// handshake, so the default handshake timeout must be the default
+	// election timeout, not the mesh-internal fallback.
+	if cfg.Mesh.HandshakeTimeout != 5*time.Second {
+		t.Errorf("Mesh.HandshakeTimeout = %v, want 5s (WD_ELECTION_TIMEOUT default)", cfg.Mesh.HandshakeTimeout)
+	}
 	if cfg.Monitor.Interval != 2*time.Second {
 		t.Errorf("Monitor.Interval = %v, want 2s", cfg.Monitor.Interval)
 	}
@@ -344,6 +350,7 @@ func TestLoadConfigParsesOverrides(t *testing.T) {
 	setValidBaseEnv(t)
 	t.Setenv("WD_RECONNECT_INTERVAL", "250ms")
 	t.Setenv("WD_TCP_KEEPALIVE", "3s")
+	t.Setenv("WD_ELECTION_TIMEOUT", "7s")
 	t.Setenv("WD_PING_INTERVAL", "500ms")
 	t.Setenv("WD_PING_TIMEOUT", "250ms")
 	t.Setenv("WD_MISSED_PINGS", "7")
@@ -361,6 +368,7 @@ func TestLoadConfigParsesOverrides(t *testing.T) {
 
 	if cfg.Mesh.ReconnectInterval != 250*time.Millisecond ||
 		cfg.Mesh.KeepAlive != 3*time.Second ||
+		cfg.Mesh.HandshakeTimeout != 7*time.Second ||
 		cfg.Monitor.Interval != 500*time.Millisecond ||
 		cfg.Monitor.Timeout != 250*time.Millisecond ||
 		cfg.Monitor.MissedPings != 7 ||

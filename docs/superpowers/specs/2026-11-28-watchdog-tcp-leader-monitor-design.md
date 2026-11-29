@@ -147,6 +147,8 @@ El líder abre un socket UDP con puerto local efímero. Los nodos responden a la
 
 El rol se obtiene del `node_id` eliminando el sufijo `_<número>`; `parser_1` y `parser_2` pertenecen al mismo rol. Un rol con una sola réplica no genera detecciones `stalled`, porque falta evidencia comparativa. Si todo el rol está quieto, tampoco se declara colgado.
 
+Una réplica solo puede declararse `stalled` si procesó al menos un ítem en su generación vigente (cambio de generación reinicia esa evidencia). Una réplica que se trabó antes de su primer trabajo no es `stalled`, aunque su sibling avance: el trade-off aceptado es que esa falla queda cubierta por el camino de caída por timeouts (`WD_MISSED_PINGS`), y a cambio una réplica recién reiniciada e idle nunca se reinicia en cascada por el solo hecho de que su sibling esté ocupado.
+
 Los pings continúan durante gracia y cooldown; el executor decide si una detección debe producir otra acción.
 
 ## 6. Liderazgo y acciones
