@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -183,16 +184,27 @@ func waitFor(t *testing.T, desc string, cond func() bool) {
 func TestConsumeEventsClassifiesFatalErrors(t *testing.T) {
 	redirectReady(t)
 	wd := New(Config{ID: 1}, 1, slog.New(slog.NewTextHandler(&syncBuffer{}, nil)), nil)
+	closedLoop := func(errs <-chan error) eventLoop {
+		events := make(chan ConnectivityEvent)
+		close(events)
+		changes := make(chan LeaderChange)
+		close(changes)
+		return eventLoop{
+			events:  events,
+			changes: changes,
+			notify:  func(context.Context, ConnectivityEvent) bool { return true },
+			errs:    errs,
+		}
+	}
 	t.Run("component error while parent alive is fatal", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		boom := errors.New("mesh exploded")
 		errs := make(chan error, 2)
 		errs <- boom
-		events := make(chan ConnectivityEvent)
-		close(events)
+		close(errs)
 
-		runErr, fatal := wd.consumeEvents(ctx, cancel, events, nil, newPeerTracker(nil), errs, 1)
+		runErr, fatal := wd.consumeEvents(ctx, cancel, closedLoop(errs), newPeerTracker(nil))
 
 		if !fatal {
 			t.Fatalf("expected fatal classification, runErr=%v", runErr)
@@ -207,10 +219,9 @@ func TestConsumeEventsClassifiesFatalErrors(t *testing.T) {
 		cancel()
 		errs := make(chan error, 2)
 		errs <- context.Canceled
-		events := make(chan ConnectivityEvent)
-		close(events)
+		close(errs)
 
-		runErr, fatal := wd.consumeEvents(ctx, cancel, events, nil, newPeerTracker(nil), errs, 1)
+		runErr, fatal := wd.consumeEvents(ctx, cancel, closedLoop(errs), newPeerTracker(nil))
 
 		if fatal {
 			t.Fatalf("expected graceful classification, runErr=%v", runErr)
@@ -247,7 +258,10 @@ func TestWatchdogDrainsLeaderChangesAndPeerEventsConcurrently(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	errs := make(chan error, 1)
-	go func() { errs <- e.Run(ctx, controls) }()
+	go func() {
+		errs <- e.Run(ctx, controls)
+		close(errs)
+	}()
 
 	// Fill the leader-change pipeline before the loop starts: every accepted
 	// COORDINATOR publishes one change and publish #17 blocks the owner
@@ -266,10 +280,19 @@ func TestWatchdogDrainsLeaderChangesAndPeerEventsConcurrently(t *testing.T) {
 	close(events)
 
 	wd := New(Config{ID: 1}, 1, discardLogger(), nil)
-	tracker := newPeerTracker(peers)
+	var forwarded atomic.Int64
+	loop := eventLoop{
+		events:  events,
+		changes: e.LeaderChanges(),
+		notify: func(ctx context.Context, ev ConnectivityEvent) bool {
+			forwarded.Add(1)
+			return e.NotifyPeerEvent(ctx, ev)
+		},
+		errs: errs,
+	}
 	done := make(chan error, 1)
 	go func() {
-		runErr, _ := wd.consumeEvents(ctx, cancel, events, e, tracker, errs, 1)
+		runErr, _ := wd.consumeEvents(ctx, cancel, loop, newPeerTracker(nil))
 		done <- runErr
 	}()
 
@@ -285,11 +308,11 @@ func TestWatchdogDrainsLeaderChangesAndPeerEventsConcurrently(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("consumeEvents did not finish: leader changes and peer events stalled each other")
 	}
-	if got := wd.Leader(); got != leaderSweep {
+	if got := e.Leader(); got != leaderSweep {
 		t.Fatalf("leader = %d, want %d: leader changes were not fully drained", got, leaderSweep)
 	}
-	if got := tracker.get(41); got != "up" {
-		t.Fatalf("peer 41 state = %q, want up: connectivity events were not fully forwarded", got)
+	if got := forwarded.Load(); got != eventChurn {
+		t.Fatalf("forwarded %d connectivity events, want %d: events were not fully forwarded", got, eventChurn)
 	}
 }
 
@@ -562,16 +585,15 @@ func TestOnlyLeaderMonitorsAndFailoverHandsOff(t *testing.T) {
 		return trackerA.pingCount() >= 3 && trackerB.pingCount() >= 3
 	})
 
-	// Exactly one UDP source (the leader's monitor socket) pings both nodes.
+	// Each node is pinged from exactly one source: the leader's pinger
+	// socket for that node.
 	remotesA := trackerA.snapshotRemotes()
 	remotesB := trackerB.snapshotRemotes()
 	if len(remotesA) != 1 || len(remotesB) != 1 {
 		t.Fatalf("nodes pinged from %v and %v, want a single source each", remotesA, remotesB)
 	}
-	oldRemote := trackerA.dominantRemote()
-	if other := trackerB.dominantRemote(); other != oldRemote {
-		t.Fatalf("nodes pinged from different sources %q and %q", oldRemote, other)
-	}
+	oldRemoteA := trackerA.dominantRemote()
+	oldRemoteB := trackerB.dominantRemote()
 
 	// Stop the leader: its pings stop and the successor pings every node.
 	if err := handles[3].stop(); err != nil {
@@ -586,12 +608,15 @@ func TestOnlyLeaderMonitorsAndFailoverHandsOff(t *testing.T) {
 		return trackerA.pingCount() >= 3 && trackerB.pingCount() >= 3
 	})
 
-	newA := remotesExcept(trackerA.snapshotRemotes(), oldRemote)
-	newB := remotesExcept(trackerB.snapshotRemotes(), oldRemote)
-	if len(newA) != 1 || len(newB) != 1 || newA[0] != newB[0] {
-		t.Fatalf("successor sources = %v and %v, want one shared new source", newA, newB)
+	newA := remotesExcept(trackerA.snapshotRemotes(), oldRemoteA)
+	newB := remotesExcept(trackerB.snapshotRemotes(), oldRemoteB)
+	if len(newA) != 1 || len(newB) != 1 {
+		t.Fatalf("successor sources = %v and %v, want one new source per node", newA, newB)
 	}
-	if before := trackerA.countFrom(oldRemote); before != 0 {
+	if before := trackerA.countFrom(oldRemoteA); before != 0 {
+		t.Fatalf("old leader source still pinging after handoff: %d pings", before)
+	}
+	if before := trackerB.countFrom(oldRemoteB); before != 0 {
 		t.Fatalf("old leader source still pinging after handoff: %d pings", before)
 	}
 }

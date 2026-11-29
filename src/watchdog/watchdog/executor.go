@@ -2,6 +2,7 @@ package watchdog
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"time"
 )
@@ -45,6 +46,22 @@ type ExecutorConfig struct {
 	MaxRestartAttempts int
 }
 
+func (c ExecutorConfig) validate() error {
+	if c.StartGrace <= 0 {
+		return fmt.Errorf("executor: start grace must be positive")
+	}
+	if c.RestartCooldown < 0 {
+		return fmt.Errorf("executor: restart cooldown must not be negative")
+	}
+	if c.FailBackoff < 0 {
+		return fmt.Errorf("executor: fail backoff must not be negative")
+	}
+	if c.MaxRestartAttempts < 1 {
+		return fmt.Errorf("executor: max restart attempts must be at least 1")
+	}
+	return nil
+}
+
 // ContainerController restarts containers. It is satisfied by
 // common/docker.Client in production and by fakes in tests.
 type ContainerController interface {
@@ -81,122 +98,153 @@ func NewActionExecutor(cfg ExecutorConfig, containers ContainerController, event
 	return &ActionExecutor{cfg: cfg, containers: containers, events: events, logger: logger}
 }
 
+// executorState is the per-Run mutable state of the executor: every target
+// and timer lives here, owned exclusively by the Run goroutine.
+type executorState struct {
+	ctx      context.Context
+	executor *ActionExecutor
+	states   map[string]*executorTargetState
+	timers   map[string]*time.Timer
+}
+
 func (e *ActionExecutor) Run(ctx context.Context) error {
-	states := make(map[string]*executorTargetState)
-	timers := make(map[string]*time.Timer)
-
-	stopTimer := func(targetID string) {
-		if timer, ok := timers[targetID]; ok {
-			timer.Stop()
-			delete(timers, targetID)
-		}
+	if err := e.cfg.validate(); err != nil {
+		return err
 	}
-	stopAllTimers := func() {
-		for targetID, timer := range timers {
-			timer.Stop()
-			delete(timers, targetID)
-		}
+	run := &executorState{
+		ctx:      ctx,
+		executor: e,
+		states:   make(map[string]*executorTargetState),
+		timers:   make(map[string]*time.Timer),
 	}
-
-	schedule := func(targetID string, st *executorTargetState, d time.Duration, kind ExecutorEventKind) {
-		stopTimer(targetID)
-		st.cycleID++
-		cycleID := st.cycleID
-		targetKind := st.kind
-		timers[targetID] = time.AfterFunc(d, func() {
-			ev := ExecutorEvent{Kind: kind, TargetID: targetID, TargetKind: targetKind, CycleID: cycleID}
-			select {
-			case e.events <- ev:
-			case <-ctx.Done():
-			}
-		})
-	}
-
-	restart := func(targetID string, st *executorTargetState) {
-		if ctx.Err() != nil {
-			return
-		}
-		st.attempts++
-		st.restarting = true
-		st.cooldownUntil = time.Now().Add(e.cfg.RestartCooldown)
-		e.logger.Info("executor restarting target", "target", targetID, "attempt", st.attempts, "signal", restartSignal)
-		if err := e.containers.KillContainer(ctx, targetID, restartSignal); err != nil {
-			e.logger.Warn("executor kill failed, attempting start anyway", "target", targetID, "error", err)
-		}
-		startCtx := context.WithoutCancel(ctx)
-		if err := e.containers.StartContainer(startCtx, targetID); err != nil {
-			e.logger.Warn("executor start failed", "target", targetID, "error", err)
-		}
-		schedule(targetID, st, e.cfg.StartGrace, GraceExpired)
-	}
-
-	handle := func(ev ExecutorEvent) {
-		st, ok := states[ev.TargetID]
-		if !ok {
-			if ev.Kind == GraceExpired || ev.Kind == BackoffExpired {
-				return
-			}
-			st = &executorTargetState{kind: ev.TargetKind}
-			states[ev.TargetID] = st
-		}
-		switch ev.Kind {
-		case RestartRequested:
-			if ev.Generation < st.generation {
-				e.logger.Debug("executor dropping stale restart request", "target", ev.TargetID, "generation", ev.Generation)
-				return
-			}
-			st.generation = ev.Generation
-			switch {
-			case st.restarting:
-				e.logger.Debug("executor coalescing restart request during grace", "target", ev.TargetID)
-			case time.Now().Before(st.cooldownUntil):
-				e.logger.Debug("executor coalescing restart request during cooldown", "target", ev.TargetID)
-			case st.attempts >= e.cfg.MaxRestartAttempts:
-				e.logger.Debug("executor coalescing restart request during backoff", "target", ev.TargetID)
-			default:
-				restart(ev.TargetID, st)
-			}
-		case RecoveryObserved:
-			if ev.Generation <= st.generation {
-				e.logger.Debug("executor ignoring stale recovery", "target", ev.TargetID, "generation", ev.Generation)
-				return
-			}
-			st.generation = ev.Generation
-			st.attempts = 0
-			st.restarting = false
-			stopTimer(ev.TargetID)
-			e.logger.Info("executor recovery confirmed", "target", ev.TargetID, "generation", ev.Generation)
-		case GraceExpired:
-			if ev.CycleID != st.cycleID || !st.restarting {
-				return
-			}
-			if st.attempts >= e.cfg.MaxRestartAttempts {
-				st.restarting = false
-				schedule(ev.TargetID, st, e.cfg.FailBackoff, BackoffExpired)
-				e.logger.Warn("executor restart attempts exhausted, backing off", "target", ev.TargetID, "attempts", st.attempts)
-				return
-			}
-			restart(ev.TargetID, st)
-		case BackoffExpired:
-			if ev.CycleID != st.cycleID {
-				return
-			}
-			st.attempts = 0
-			e.logger.Info("executor restart eligibility recovered", "target", ev.TargetID)
-		}
-	}
+	defer run.stopAllTimers()
 
 	for {
 		select {
 		case <-ctx.Done():
-			stopAllTimers()
 			return ctx.Err()
 		case ev, ok := <-e.events:
 			if !ok {
-				stopAllTimers()
 				return nil
 			}
-			handle(ev)
+			run.handleEvent(ev)
 		}
 	}
+}
+
+func (r *executorState) stopTimer(targetID string) {
+	if timer, ok := r.timers[targetID]; ok {
+		timer.Stop()
+		delete(r.timers, targetID)
+	}
+}
+
+func (r *executorState) stopAllTimers() {
+	for targetID := range r.timers {
+		r.stopTimer(targetID)
+	}
+}
+
+func (r *executorState) handleEvent(ev ExecutorEvent) {
+	st, ok := r.states[ev.TargetID]
+	if !ok {
+		if ev.Kind == GraceExpired || ev.Kind == BackoffExpired {
+			return
+		}
+		st = &executorTargetState{kind: ev.TargetKind}
+		r.states[ev.TargetID] = st
+	}
+
+	switch ev.Kind {
+	case RestartRequested:
+		r.handleRestartRequested(ev, st)
+	case RecoveryObserved:
+		r.handleRecoveryObserved(ev, st)
+	case GraceExpired:
+		r.handleGraceExpired(ev, st)
+	case BackoffExpired:
+		r.handleBackoffExpired(ev, st)
+	}
+}
+
+func (r *executorState) handleRestartRequested(ev ExecutorEvent, st *executorTargetState) {
+	if ev.Generation < st.generation {
+		r.executor.logger.Debug("executor dropping stale restart request", "target", ev.TargetID, "generation", ev.Generation)
+		return
+	}
+	st.generation = ev.Generation
+
+	switch {
+	case st.restarting:
+		r.executor.logger.Debug("executor coalescing restart request during grace", "target", ev.TargetID)
+	case time.Now().Before(st.cooldownUntil):
+		r.executor.logger.Debug("executor coalescing restart request during cooldown", "target", ev.TargetID)
+	case st.attempts >= r.executor.cfg.MaxRestartAttempts:
+		r.executor.logger.Debug("executor coalescing restart request during backoff", "target", ev.TargetID)
+	default:
+		r.restart(ev.TargetID, st)
+	}
+}
+
+func (r *executorState) handleRecoveryObserved(ev ExecutorEvent, st *executorTargetState) {
+	if ev.Generation <= st.generation {
+		r.executor.logger.Debug("executor ignoring stale recovery", "target", ev.TargetID, "generation", ev.Generation)
+		return
+	}
+	st.generation = ev.Generation
+	st.attempts = 0
+	st.restarting = false
+	r.stopTimer(ev.TargetID)
+	r.executor.logger.Info("executor recovery confirmed", "target", ev.TargetID, "generation", ev.Generation)
+}
+
+func (r *executorState) schedule(targetID string, st *executorTargetState, d time.Duration, kind ExecutorEventKind) {
+	r.stopTimer(targetID)
+	st.cycleID++
+
+	f := func() {
+		ev := ExecutorEvent{Kind: kind, TargetID: targetID, TargetKind: st.kind, CycleID: st.cycleID}
+		sendOrDone(r.ctx, r.executor.events, ev)
+	}
+
+	r.timers[targetID] = time.AfterFunc(d, f)
+}
+
+func (r *executorState) restart(targetID string, st *executorTargetState) {
+	if r.ctx.Err() != nil {
+		return
+	}
+	st.attempts++
+	st.restarting = true
+	st.cooldownUntil = time.Now().Add(r.executor.cfg.RestartCooldown)
+	r.executor.logger.Info("executor restarting target", "target", targetID, "attempt", st.attempts, "signal", restartSignal)
+	if err := r.executor.containers.KillContainer(r.ctx, targetID, restartSignal); err != nil {
+		r.executor.logger.Warn("executor kill failed, attempting start anyway", "target", targetID, "error", err)
+	}
+	startCtx := context.WithoutCancel(r.ctx)
+	if err := r.executor.containers.StartContainer(startCtx, targetID); err != nil {
+		r.executor.logger.Warn("executor start failed", "target", targetID, "error", err)
+	}
+	r.schedule(targetID, st, r.executor.cfg.StartGrace, GraceExpired)
+}
+
+func (r *executorState) handleGraceExpired(ev ExecutorEvent, st *executorTargetState) {
+	if ev.CycleID != st.cycleID || !st.restarting {
+		return
+	}
+	if st.attempts >= r.executor.cfg.MaxRestartAttempts {
+		st.restarting = false
+		r.schedule(ev.TargetID, st, r.executor.cfg.FailBackoff, BackoffExpired)
+		r.executor.logger.Warn("executor restart attempts exhausted, backing off", "target", ev.TargetID, "attempts", st.attempts)
+		return
+	}
+	r.restart(ev.TargetID, st)
+}
+
+func (r *executorState) handleBackoffExpired(ev ExecutorEvent, st *executorTargetState) {
+	if ev.CycleID != st.cycleID {
+		return
+	}
+	st.attempts = 0
+	r.executor.logger.Info("executor restart eligibility recovered", "target", ev.TargetID)
 }

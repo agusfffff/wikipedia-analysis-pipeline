@@ -66,7 +66,6 @@ type Election struct {
 	events        chan ConnectivityEvent
 	leaderChanges chan LeaderChange
 
-	ctx  context.Context
 	done chan struct{}
 }
 
@@ -119,8 +118,9 @@ func (e *Election) NotifyPeerEvent(ctx context.Context, event ConnectivityEvent)
 }
 
 func (e *Election) Run(ctx context.Context, controls <-chan protocol.Control) error {
-	e.ctx = ctx
-
+	if err := e.cfg.validate(); err != nil {
+		return err
+	}
 	state := electionState{e: e, timer: time.NewTimer(time.Hour), down: make(map[int]bool)}
 	if !state.timer.Stop() {
 		<-state.timer.C
@@ -137,6 +137,7 @@ func (e *Election) Run(ctx context.Context, controls <-chan protocol.Control) er
 
 // run is the owner loop: the only place that mutates election state.
 func (s *electionState) run(ctx context.Context, controls <-chan protocol.Control) error {
+	s.ctx = ctx
 	for {
 		select {
 		case <-ctx.Done():
@@ -162,16 +163,20 @@ type electionState struct {
 	timer *time.Timer
 	phase timerPhase
 
+	// ctx is the Run context, captured once by the owner loop so outbound
+	// sends and leader-change publishes abort with the election.
+	ctx context.Context
+
 	lastReason string
 
-	// down marca los peers reportados caídos por el mesh. Un mensaje de
-	// control de un peer marcado se rechaza: como ConnectivityDown se emite
-	// una sola vez por caída, aceptarlo de nuevo dejaría al cluster atado a
-	// un líder muerto. El marcador se limpia con ConnectivityUp.
+	// down marks the peers the mesh reported down. A control message from a
+	// marked peer is rejected: since ConnectivityDown is emitted once per
+	// outage, accepting it again would tie the cluster to a dead leader. The
+	// marker is cleared on ConnectivityUp.
 	down map[int]bool
 
-	// lastLeader recuerda el último coordinador no nulo, para que el cambio
-	// posterior a una limpieza (líder 0) reporte OldLeader correcto.
+	// lastLeader remembers the last non-null coordinator, so the change
+	// after a clearing (leader 0) reports the correct OldLeader.
 	lastLeader int
 }
 
@@ -192,8 +197,8 @@ func (s *electionState) handlePeerEvent(ev ConnectivityEvent) {
 	}
 }
 
-// enterObserver arranca el período de observación anti-flap: no se lanza
-// elección hasta que venza el período o llegue un COORDINATOR.
+// enterObserver starts the anti-flap observation period: no election is
+// launched until the period expires or a COORDINATOR arrives.
 func (s *electionState) enterObserver() {
 	if s.e.cfg.ObserverPeriod <= 0 {
 		s.startElection(reasonStartup)
@@ -252,7 +257,7 @@ func (s *electionState) startElection(reason string) {
 	}
 	msg := protocol.Control{Type: protocol.ElectionType, FromID: uint32(s.e.id)}
 	for _, peerID := range higher {
-		s.e.sendControl(peerID, msg)
+		s.sendControl(peerID, msg)
 	}
 	s.scheduleTimer(s.e.cfg.Timeout, phaseWaitOK)
 }
@@ -270,7 +275,7 @@ func (s *electionState) becomeLeader() {
 
 	msg := protocol.Control{Type: protocol.CoordinatorType, FromID: uint32(s.e.id)}
 	for _, peerID := range s.e.otherPeers() {
-		s.e.sendControl(peerID, msg)
+		s.sendControl(peerID, msg)
 	}
 	s.e.logger.Info("coordinator announced",
 		eventAttr, "WD_COORDINATOR_ANNOUNCED", "leader_id", s.e.id)
@@ -292,19 +297,19 @@ func (s *electionState) handleControl(msg protocol.Control) {
 	}
 }
 
-// handleElection answers a lower candidate with OK and, fuera del modo
-// observador y sin elección activa, resuelve la candidatura. Un ELECTION
-// de un peer marcado caído se rechaza: estaría muerto y su mensaje es
-// atrasado. Con un coordinador ya conocido, la elección del menor es
-// obsoleta: se reanuncia el coordinador vigente en vez de lanzar una
-// elección propia, porque el nodo con mayor ID se autoproclamaría y robaría
-// el liderazgo ante un ELECTION atrasado (anti-flap).
+// handleElection answers a lower candidate with OK and, outside observer
+// mode and with no active election, resolves the candidacy. An ELECTION from
+// a peer marked down is rejected: it would be dead and its message stale.
+// With a known coordinator, the lower node's election is obsolete: the
+// standing coordinator is re-announced instead of launching an own election,
+// because the higher-ID node would proclaim itself and steal leadership on a
+// stale ELECTION (anti-flap).
 func (s *electionState) handleElection(fromID int) {
 	if s.down[fromID] || fromID > s.e.id {
 		return
 	}
 	reply := protocol.Control{Type: protocol.OKType, FromID: uint32(s.e.id)}
-	s.e.sendControl(fromID, reply)
+	s.sendControl(fromID, reply)
 	s.e.logger.Info("ok sent to lower candidate",
 		eventAttr, "WD_ELECTION_OK_SENT", "to_id", fromID)
 
@@ -313,7 +318,7 @@ func (s *electionState) handleElection(fromID int) {
 	}
 	if leader := s.e.Leader(); leader != 0 {
 		reannounce := protocol.Control{Type: protocol.CoordinatorType, FromID: uint32(leader)}
-		s.e.sendControl(fromID, reannounce)
+		s.sendControl(fromID, reannounce)
 		s.e.logger.Info("coordinator re-announced to lower candidate",
 			eventAttr, "WD_COORDINATOR_ANNOUNCED", "leader_id", leader, "to_id", fromID)
 		return
@@ -322,8 +327,8 @@ func (s *electionState) handleElection(fromID int) {
 }
 
 // handleOK accepts the first OK from a higher peer during an election: the
-// OK timer stops and a COORDINATOR timer starts. OKs duplicados, de un peer
-// marcado caído o fuera de elección no reinician timers.
+// OK timer stops and a COORDINATOR timer starts. Duplicate OKs, OKs from a
+// peer marked down or OKs outside an election never restart timers.
 func (s *electionState) handleOK(fromID int) {
 	if s.down[fromID] || fromID <= s.e.id || s.phase != phaseWaitOK {
 		return
@@ -333,11 +338,11 @@ func (s *electionState) handleOK(fromID int) {
 	s.scheduleTimer(s.e.cfg.Timeout, phaseWaitCoordinator)
 }
 
-// handleCoordinator applies an announcement from fromID. Un COORDINATOR de
-// un peer reportado caído se rechaza siempre. En el resto, durante el modo
-// observador se acepta incluso de un ID menor; fuera de él, un ID mayor
-// desplaza al líder, uno igual solo confirma, y uno menor no desplaza al
-// líder actual y dispara elección.
+// handleCoordinator applies an announcement from fromID. A COORDINATOR from
+// a peer reported down is always rejected. Otherwise, during observer mode
+// it is accepted even from a lower ID; outside it, a higher ID displaces the
+// leader, an equal one only confirms, and a lower one does not displace the
+// current leader and triggers an election.
 func (s *electionState) handleCoordinator(fromID int) {
 	if s.down[fromID] {
 		return
@@ -362,10 +367,10 @@ func (s *electionState) acceptLeader(fromID int) {
 	s.setLeader(fromID)
 }
 
-// handleCoordinatorDown marca al peer como caído y, si era el líder,
-// limpia al líder y re-elege (salvo en observador o con elección activa).
-// Se marca siempre: ConnectivityDown se emite por cada caída, no solo por
-// la del líder.
+// handleCoordinatorDown marks the peer as down and, if it was the leader,
+// clears the leader and re-elects (unless observing or with an active
+// election). The peer is always marked: ConnectivityDown is emitted on every
+// outage, not only the leader's.
 func (s *electionState) handleCoordinatorDown(peerID int) {
 	s.down[peerID] = true
 	if peerID != s.e.Leader() {
@@ -378,16 +383,16 @@ func (s *electionState) handleCoordinatorDown(peerID int) {
 	s.startElection(reasonCoordinatorDown)
 }
 
-// handlePeerUp clears the down marker and, si self es el líder, reenvía
-// COORDINATOR al peer recuperado para que conozca al coordinador durante
-// su período de observación.
+// handlePeerUp clears the down marker and, if self is the leader, re-sends
+// COORDINATOR to the rejoined peer so it learns the coordinator during its
+// observer period.
 func (s *electionState) handlePeerUp(peerID int) {
 	delete(s.down, peerID)
 	if s.e.Leader() != s.e.id {
 		return
 	}
 	msg := protocol.Control{Type: protocol.CoordinatorType, FromID: uint32(s.e.id)}
-	s.e.sendControl(peerID, msg)
+	s.sendControl(peerID, msg)
 	s.e.logger.Info("coordinator re-announced to rejoined peer",
 		eventAttr, "WD_COORDINATOR_ANNOUNCED", "leader_id", s.e.id)
 }
@@ -414,14 +419,7 @@ func (s *electionState) setLeader(newLeader int) {
 	if oldLeader == 0 {
 		change.OldLeader = s.lastLeader
 	}
-	ctx := s.e.ctx
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	select {
-	case s.e.leaderChanges <- change:
-	case <-ctx.Done():
-	}
+	sendOrDone(s.ctx, s.e.leaderChanges, change)
 }
 
 func (s *electionState) knownPeer(peerID int) bool {
@@ -431,15 +429,8 @@ func (s *electionState) knownPeer(peerID int) bool {
 
 // sendControl hands one control message to the sender under the election
 // context; delivery failures (disconnected peer) are the mesh's log to keep.
-func (e *Election) sendControl(toID int, msg protocol.Control) {
-	if e.sender == nil {
-		return
-	}
-	ctx := e.ctx
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	e.sender.Send(ctx, toID, msg)
+func (s *electionState) sendControl(toID int, msg protocol.Control) {
+	s.e.sender.Send(s.ctx, toID, msg)
 }
 
 // otherPeers returns every known peer except self, sorted for stable sends.

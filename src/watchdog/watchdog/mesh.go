@@ -11,11 +11,25 @@ import (
 	"tp-wikimedia/watchdog/protocol"
 )
 
-// MeshConfig tunes the persistent TCP peer mesh.
+// MeshConfig tunes the persistent TCP peer mesh. Zero values get the
+// package defaults; negative values are rejected by validate.
 type MeshConfig struct {
 	ReconnectInterval time.Duration
 	KeepAlive         time.Duration
 	HandshakeTimeout  time.Duration
+}
+
+func (c MeshConfig) validate() error {
+	if c.ReconnectInterval <= 0 {
+		return fmt.Errorf("mesh: reconnect interval must be positive")
+	}
+	if c.KeepAlive <= 0 {
+		return fmt.Errorf("mesh: keep alive must be positive")
+	}
+	if c.HandshakeTimeout <= 0 {
+		return fmt.Errorf("mesh: handshake timeout must be positive")
+	}
+	return nil
 }
 
 // ConnectivityEventKind identifies a peer connectivity transition.
@@ -50,6 +64,7 @@ type peerSession struct {
 	outgoing   chan protocol.Control
 	done       chan struct{}
 	closeOnce  sync.Once
+	logger     *slog.Logger
 }
 
 func (s *peerSession) shutdown() {
@@ -57,6 +72,55 @@ func (s *peerSession) shutdown() {
 		close(s.done)
 		s.conn.Close()
 	})
+}
+
+// run owns the session's I/O: it starts the writer goroutine and runs the
+// reader in the caller, returning once both stopped. deliver queues one
+// inbound message and teardown retires the session; both belong to the mesh,
+// which is the only place that decides whether this session is still the
+// peer's current one.
+func (s *peerSession) run(deliver func(protocol.Control) bool, teardown func(*peerSession)) {
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		s.writeLoop(teardown)
+	}()
+	s.readLoop(deliver, teardown)
+	wg.Wait()
+}
+
+func (s *peerSession) readLoop(deliver func(protocol.Control) bool, teardown func(*peerSession)) {
+	for {
+		payload, err := protocol.ReadFrame(s.conn)
+		if err != nil {
+			teardown(s)
+			return
+		}
+		msg, err := protocol.DecodeControl(payload)
+		if err != nil {
+			s.logger.Debug("dropping undecodable control frame", "peer_id", s.peerID, "err", err)
+			continue
+		}
+		if !deliver(msg) {
+			teardown(s)
+			return
+		}
+	}
+}
+
+func (s *peerSession) writeLoop(teardown func(*peerSession)) {
+	for {
+		select {
+		case msg := <-s.outgoing:
+			if err := protocol.WriteFrame(s.conn, protocol.EncodeControl(msg)); err != nil {
+				teardown(s)
+				return
+			}
+		case <-s.done:
+			return
+		}
+	}
 }
 
 // peerTrack holds the live session of one peer plus the generation
@@ -96,13 +160,13 @@ func NewPeerMesh(id int, generation uint64, peers map[int]string, listener net.L
 	if logger == nil {
 		logger = slog.Default()
 	}
-	if cfg.ReconnectInterval <= 0 {
+	if cfg.ReconnectInterval == 0 {
 		cfg.ReconnectInterval = meshDefaultReconnectInterval
 	}
-	if cfg.KeepAlive <= 0 {
+	if cfg.KeepAlive == 0 {
 		cfg.KeepAlive = meshDefaultKeepAlive
 	}
-	if cfg.HandshakeTimeout <= 0 {
+	if cfg.HandshakeTimeout == 0 {
 		cfg.HandshakeTimeout = meshDefaultHandshakeTimeout
 	}
 	return &PeerMesh{
@@ -162,6 +226,9 @@ func (m *PeerMesh) Send(ctx context.Context, peerID int, msg protocol.Control) b
 }
 
 func (m *PeerMesh) Run(ctx context.Context) error {
+	if err := m.cfg.validate(); err != nil {
+		return err
+	}
 	m.ctx = ctx
 
 	m.wg.Add(1)
@@ -269,6 +336,33 @@ func (m *PeerMesh) handshake(conn net.Conn, wantPeer int) (protocol.Hello, error
 	if err := conn.SetDeadline(time.Now().Add(m.cfg.HandshakeTimeout)); err != nil {
 		return protocol.Hello{}, err
 	}
+	remote, err := m.getHello(conn, wantPeer)
+	if err != nil {
+		return protocol.Hello{}, err
+	}
+
+	if err := m.setAliveProperties(conn); err != nil {
+		return protocol.Hello{}, err
+	}
+	return remote, conn.SetDeadline(time.Time{})
+}
+
+func (m *PeerMesh) setAliveProperties(conn net.Conn) error {
+	tc, ok := conn.(*net.TCPConn)
+	if !ok {
+		return nil
+	}
+
+	if err := tc.SetKeepAlive(true); err != nil {
+		return err
+	}
+	if err := tc.SetKeepAlivePeriod(m.cfg.KeepAlive); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (m *PeerMesh) getHello(conn net.Conn, wantPeer int) (protocol.Hello, error) {
 	hello := protocol.Hello{FromID: uint32(m.id), Generation: m.generation}
 	if err := protocol.WriteFrame(conn, protocol.EncodeHello(hello)); err != nil {
 		return protocol.Hello{}, err
@@ -291,15 +385,7 @@ func (m *PeerMesh) handshake(conn net.Conn, wantPeer int) (protocol.Hello, error
 	} else if int(remote.FromID) > m.id {
 		return protocol.Hello{}, fmt.Errorf("hello from higher peer %d, lower IDs must dial", remote.FromID)
 	}
-	if tc, ok := conn.(*net.TCPConn); ok {
-		if err := tc.SetKeepAlive(true); err != nil {
-			return protocol.Hello{}, err
-		}
-		if err := tc.SetKeepAlivePeriod(m.cfg.KeepAlive); err != nil {
-			return protocol.Hello{}, err
-		}
-	}
-	return remote, conn.SetDeadline(time.Time{})
+	return remote, nil
 }
 
 // activate installs conn as the session for peerID and starts its reader
@@ -315,19 +401,16 @@ func (m *PeerMesh) activate(conn net.Conn, peerID int, generation uint64) {
 		conn:       conn,
 		outgoing:   make(chan protocol.Control, meshChannelCapacity),
 		done:       make(chan struct{}),
+		logger:     m.logger,
 	}
 	if !m.install(s) {
 		conn.Close()
 		return
 	}
-	m.wg.Add(2)
+	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
-		m.readLoop(s)
-	}()
-	go func() {
-		defer m.wg.Done()
-		m.writeLoop(s)
+		s.run(m.deliverControl, m.teardown)
 	}()
 }
 
@@ -394,59 +477,10 @@ func (m *PeerMesh) teardown(s *peerSession) {
 
 // emit delivers one event, giving up once the mesh is shutting down.
 func (m *PeerMesh) emit(ev ConnectivityEvent) {
-	if m.ctx.Err() != nil {
-		return
-	}
-	select {
-	case m.events <- ev:
-	case <-m.ctx.Done():
-	}
+	sendOrDone(m.ctx, m.events, ev)
 }
 
 // deliverControl queues one inbound message, giving up on shutdown.
 func (m *PeerMesh) deliverControl(msg protocol.Control) bool {
-	if m.ctx.Err() != nil {
-		return false
-	}
-	select {
-	case m.controls <- msg:
-		return true
-	case <-m.ctx.Done():
-		return false
-	}
-}
-
-func (m *PeerMesh) readLoop(s *peerSession) {
-	for {
-		payload, err := protocol.ReadFrame(s.conn)
-		if err != nil {
-			m.teardown(s)
-			return
-		}
-		msg, err := protocol.DecodeControl(payload)
-		if err != nil {
-			m.logger.Debug("dropping undecodable control frame", "peer_id", s.peerID, "err", err)
-			continue
-		}
-		if !m.deliverControl(msg) {
-			m.teardown(s)
-			return
-		}
-	}
-}
-
-func (m *PeerMesh) writeLoop(s *peerSession) {
-	for {
-		select {
-		case msg := <-s.outgoing:
-			if err := protocol.WriteFrame(s.conn, protocol.EncodeControl(msg)); err != nil {
-				m.teardown(s)
-				return
-			}
-		case <-s.done:
-			return
-		case <-m.ctx.Done():
-			return
-		}
-	}
+	return sendOrDone(m.ctx, m.controls, msg)
 }
