@@ -1643,9 +1643,6 @@ services:
     volumes:
       - "./datasets:/data:ro"
       - "./output/client_1:/output:rw"
-    depends_on:
-      router:
-        condition: service_healthy
 
   client_2:
     image: tp-wikimedia
@@ -1662,9 +1659,6 @@ services:
     volumes:
       - "./datasets:/data:ro"
       - "./output/client_2:/output:rw"
-    depends_on:
-      router:
-        condition: service_healthy
 
   client_3:
     image: tp-wikimedia
@@ -1681,9 +1675,6 @@ services:
     volumes:
       - "./datasets:/data:ro"
       - "./output/client_3:/output:rw"
-    depends_on:
-      router:
-        condition: service_healthy
 
   chaos_monkey:
     image: tp-wikimedia
@@ -1691,9 +1682,9 @@ services:
     entrypoint: ["/app/chaos_monkey"]
     environment:
       - DOCKER_SOCKET=/var/run/docker.sock
-      - CHAOS_INTERVAL=1s
-      - CHAOS_INITIAL_DELAY=1s
-      - CHAOS_COOLDOWN=4s
+      - CHAOS_INTERVAL=15s
+      - CHAOS_INITIAL_DELAY=20s
+      - CHAOS_COOLDOWN=15s
       - CHAOS_SIGNAL=SIGTERM
       - CHAOS_CONTROL_PORT=9090
       - CHAOS_EXCLUDE=rabbitmq,client,chaos_monkey,watcher,watchdog
@@ -1723,12 +1714,12 @@ services:
       - WD_TCP_KEEPALIVE=5s
       - WD_ELECTION_TIMEOUT=5s
       - WD_REJOIN_OBSERVER_PERIOD=10s
-      - WD_PING_INTERVAL=2s
-      - WD_PING_TIMEOUT=1s
-      - WD_MISSED_PINGS=3
+      - WD_PING_INTERVAL=500ms
+      - WD_PING_TIMEOUT=250ms
+      - WD_MISSED_PINGS=2
       - WD_NO_PROGRESS_WINDOW=30s
       - WD_START_GRACE=20s
-      - WD_RESTART_COOLDOWN=60s
+      - WD_RESTART_COOLDOWN=10s
       - WD_MAX_RESTART_ATTEMPTS=5
       - WD_FAIL_BACKOFF=10m
       - WD_CONTROL_PORT=9101
@@ -1756,12 +1747,12 @@ services:
       - WD_TCP_KEEPALIVE=5s
       - WD_ELECTION_TIMEOUT=5s
       - WD_REJOIN_OBSERVER_PERIOD=10s
-      - WD_PING_INTERVAL=2s
-      - WD_PING_TIMEOUT=1s
-      - WD_MISSED_PINGS=3
+      - WD_PING_INTERVAL=500ms
+      - WD_PING_TIMEOUT=250ms
+      - WD_MISSED_PINGS=2
       - WD_NO_PROGRESS_WINDOW=30s
       - WD_START_GRACE=20s
-      - WD_RESTART_COOLDOWN=60s
+      - WD_RESTART_COOLDOWN=10s
       - WD_MAX_RESTART_ATTEMPTS=5
       - WD_FAIL_BACKOFF=10m
       - WD_CONTROL_PORT=9101
@@ -1789,12 +1780,12 @@ services:
       - WD_TCP_KEEPALIVE=5s
       - WD_ELECTION_TIMEOUT=5s
       - WD_REJOIN_OBSERVER_PERIOD=10s
-      - WD_PING_INTERVAL=2s
-      - WD_PING_TIMEOUT=1s
-      - WD_MISSED_PINGS=3
-      - WD_NO_PROGRESS_WINDOW=30s
+      - WD_PING_INTERVAL=500ms
+      - WD_PING_TIMEOUT=250ms
+      - WD_MISSED_PINGS=2
+      - WD_NO_PROGRESS_WINDOW=36s
       - WD_START_GRACE=20s
-      - WD_RESTART_COOLDOWN=60s
+      - WD_RESTART_COOLDOWN=10s
       - WD_MAX_RESTART_ATTEMPTS=5
       - WD_FAIL_BACKOFF=10m
       - WD_CONTROL_PORT=9101
