@@ -132,8 +132,9 @@ func (m *PeerMesh) Events() <-chan ConnectivityEvent {
 
 // Send queues one control message for peerID and reports whether it was
 // accepted. It reports false while the peer is disconnected or when ctx is
-// done; a full queue applies backpressure instead of dropping the message,
-// and a failed delivery closes the session with a ConnectivityDown event.
+// done. A full writer queue means the peer cannot keep up: Send closes that
+// session (emitting ConnectivityDown) and reports false, instead of blocking
+// the caller or dropping the control silently.
 func (m *PeerMesh) Send(ctx context.Context, peerID int, msg protocol.Control) bool {
 	s := m.sessionFor(peerID)
 	if s == nil {
@@ -151,7 +152,13 @@ func (m *PeerMesh) Send(ctx context.Context, peerID int, msg protocol.Control) b
 		return false
 	case <-ctx.Done():
 		return false
+	default:
 	}
+	// Full queue: the writer goroutine cannot keep up, so this session is
+	// effectively dead. teardown only emits when s is still the current
+	// session, so stale sends stay quiet.
+	m.teardown(s)
+	return false
 }
 
 func (m *PeerMesh) Run(ctx context.Context) error {

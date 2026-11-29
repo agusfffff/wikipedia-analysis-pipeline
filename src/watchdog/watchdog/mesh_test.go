@@ -1,11 +1,13 @@
 package watchdog
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"log/slog"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -355,6 +357,134 @@ func TestMeshStaleCloseDoesNotDownCurrentSession(t *testing.T) {
 	coordinator := protocol.Control{Type: protocol.CoordinatorType, FromID: 2}
 	writeRawControl(t, c2, coordinator)
 	assertMeshControl(t, nextMeshControl(t, n.m.Controls()), coordinator)
+}
+
+// blockingConn stubs a peer connection that answers the mesh handshake with
+// a scripted HELLO and then parks every Write until the connection is
+// closed, so the mesh writer goroutine stays blocked mid-write and the
+// outgoing queue fills deterministically.
+type blockingConn struct {
+	net.Conn
+	mu           sync.Mutex
+	script       []byte
+	off          int
+	writes       atomic.Int64
+	closeCh      chan struct{}
+	closeOnce    sync.Once
+	writeOnce    sync.Once
+	writeStarted chan struct{}
+}
+
+func newBlockingConn(script []byte) *blockingConn {
+	return &blockingConn{
+		script:       script,
+		closeCh:      make(chan struct{}),
+		writeStarted: make(chan struct{}),
+	}
+}
+
+func (c *blockingConn) Read(p []byte) (int, error) {
+	c.mu.Lock()
+	if c.off < len(c.script) {
+		n := copy(p, c.script[c.off:])
+		c.off += n
+		c.mu.Unlock()
+		return n, nil
+	}
+	c.mu.Unlock()
+	<-c.closeCh
+	return 0, io.ErrClosedPipe
+}
+
+// The first Write is the mesh handshake HELLO and goes out; every later
+// Write belongs to the session writer and blocks until close.
+func (c *blockingConn) Write(p []byte) (int, error) {
+	if c.writes.Add(1) == 1 {
+		return len(p), nil
+	}
+	c.writeOnce.Do(func() { close(c.writeStarted) })
+	<-c.closeCh
+	return 0, io.ErrClosedPipe
+}
+
+func (c *blockingConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closeCh) })
+	return nil
+}
+
+func (c *blockingConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
+func (c *blockingConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
+func (c *blockingConn) SetDeadline(time.Time) error      { return nil }
+func (c *blockingConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *blockingConn) SetWriteDeadline(time.Time) error { return nil }
+
+// stubAcceptListener hands blockingConn to the first accepted connection.
+type stubAcceptListener struct {
+	net.Listener
+	conn *blockingConn
+}
+
+func (l *stubAcceptListener) Accept() (net.Conn, error) {
+	raw, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	raw.Close()
+	return l.conn, nil
+}
+
+func TestMeshFullSendQueueClosesSession(t *testing.T) {
+	logger := discardLogger()
+	ln := listenTCP(t)
+	peers := map[int]string{2: "127.0.0.1:1", 3: ln.Addr().String()}
+	var framed bytes.Buffer
+	if err := protocol.WriteFrame(&framed, protocol.EncodeHello(protocol.Hello{FromID: 2, Generation: 1})); err != nil {
+		t.Fatalf("frame hello: %v", err)
+	}
+	conn := newBlockingConn(framed.Bytes())
+	n := startMesh(t, 3, 1, peers, &stubAcceptListener{Listener: ln, conn: conn}, logger)
+
+	// The dial only triggers the accept; the mesh talks to blockingConn.
+	c := rawDial(t, ln.Addr().String())
+	defer c.Close()
+	up := nextMeshEvent(t, n.m.Events())
+	if up.Kind != ConnectivityUp || up.PeerID != 2 || up.Generation != 1 {
+		t.Fatalf("event = %+v, want up peer 2 gen 1", up)
+	}
+
+	msg := protocol.Control{Type: protocol.ElectionType, FromID: 3}
+	if !n.m.Send(context.Background(), 2, msg) {
+		t.Fatal("first send on live session failed")
+	}
+	<-conn.writeStarted // writer is parked in Write, the queue is empty
+
+	s := n.m.sessionFor(2)
+	if s == nil {
+		t.Fatal("session missing after connect")
+	}
+	for i := 0; i < meshChannelCapacity; i++ {
+		s.outgoing <- msg
+	}
+
+	sent := make(chan bool, 1)
+	go func() { sent <- n.m.Send(context.Background(), 2, msg) }()
+	select {
+	case ok := <-sent:
+		if ok {
+			t.Fatal("send on full queue returned true")
+		}
+	case <-time.After(meshTestDeadline):
+		t.Fatal("send on full queue blocked instead of closing the session")
+	}
+
+	if n.m.sessionFor(2) != nil {
+		t.Fatal("full queue did not close the session")
+	}
+	down := nextMeshEvent(t, n.m.Events())
+	if down.Kind != ConnectivityDown || down.PeerID != 2 || down.Generation != 1 {
+		t.Fatalf("event = %+v, want down peer 2 gen 1", down)
+	}
+	expectNoMeshEvent(t, n.m.Events()) // exactly one Down: stale teardowns stay quiet
 }
 
 func TestMeshRejectsWrongDirectionHello(t *testing.T) {
