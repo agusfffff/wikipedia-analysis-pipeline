@@ -292,4 +292,3 @@ func (r *Reader) ReadMapIntBool() map[int]bool {
 	}
 	return m
 }
-
