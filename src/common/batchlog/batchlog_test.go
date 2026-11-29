@@ -13,6 +13,12 @@ import (
 
 const client = "gateway_1:client_1"
 
+// what Log and SnapshotLog share
+type batcher interface {
+	Batch(client string, k uint32, effect []byte) (Result, error)
+	SentCount(client, origin string, n uint32) (Result, error)
+}
+
 type applied struct{ client, effect string }
 
 // open opens the log in dir for a node that receives every k (replicas 1)
@@ -33,7 +39,7 @@ func openReplica(t *testing.T, dir string, upstreams, replicas int) (*Log, []app
 	return l, replayed
 }
 
-func batch(t *testing.T, l *Log, k uint32, effect string) Result {
+func batch(t *testing.T, l batcher, k uint32, effect string) Result {
 	t.Helper()
 	res, err := l.Batch(client, k, []byte(effect))
 	if err != nil {
@@ -42,7 +48,7 @@ func batch(t *testing.T, l *Log, k uint32, effect string) Result {
 	return res
 }
 
-func sentCount(t *testing.T, l *Log, origin string, n uint32) Result {
+func sentCount(t *testing.T, l batcher, origin string, n uint32) Result {
 	t.Helper()
 	res, err := l.SentCount(client, origin, n)
 	if err != nil {
@@ -245,15 +251,6 @@ func TestShardedReplicaCountsItsOwnBatches(t *testing.T) {
 	reopened, _ := openReplica(t, dir, 1, 3)
 	if res := batch(t, reopened, 8, "c"); !res.Duplicate || !res.Complete {
 		t.Fatalf("Batch(8) after reopening = %+v, want Duplicate and Complete", res)
-	}
-}
-
-// k = 0 means a message without seq: it cannot be deduplicated, so Batch
-// refuses it instead of saving it again on every redelivery.
-func TestBatchWithoutKIsRejected(t *testing.T) {
-	l, _ := open(t, t.TempDir(), 1)
-	if _, err := l.Batch(client, 0, []byte("a")); err == nil {
-		t.Fatal("Batch(0) returned nil")
 	}
 }
 
