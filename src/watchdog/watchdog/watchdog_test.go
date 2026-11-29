@@ -505,17 +505,8 @@ func remotesExcept(remotes map[string]int, exclude string) []string {
 	return out
 }
 
-// peerContainerName is the container a watchdog restart targets for a peer
-// address: the host part of the configured host:port.
-func peerContainerName(t *testing.T, addr string) string {
-	t.Helper()
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		t.Fatalf("SplitHostPort(%q): %v", addr, err)
-	}
-	return host
-}
-
+// waitForCall polls the fake controller until a call matching pred is
+// recorded and returns it.
 func waitForCall(t *testing.T, f *fakeContainerController, timeout time.Duration, pred func(containerCall) bool) containerCall {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -622,7 +613,7 @@ func TestLeaderRestartsAlreadyDownPeerOnAssumption(t *testing.T) {
 	if err := handles[1].stop(); err != nil {
 		t.Fatalf("watchdog 1 did not stop cleanly: %v", err)
 	}
-	wantContainer := peerContainerName(t, handles[1].addr)
+	const wantContainer = "watchdog_1"
 	waitForCall(t, ctrl3, 5*time.Second, killCallFor(wantContainer))
 
 	// While a follower, 2 generates no actions at all.
@@ -661,7 +652,7 @@ func TestFollowerDoesNotRestartNodesOrPeers(t *testing.T) {
 	if err := handles[1].stop(); err != nil {
 		t.Fatalf("watchdog 1 did not stop cleanly: %v", err)
 	}
-	waitForCall(t, ctrl3, 5*time.Second, killCallFor(peerContainerName(t, handles[1].addr)))
+	waitForCall(t, ctrl3, 5*time.Second, killCallFor("watchdog_1"))
 
 	// Followers never ping nodes nor restart anything.
 	assertNoExtraCalls(t, ctrl1, 0, 300*time.Millisecond)

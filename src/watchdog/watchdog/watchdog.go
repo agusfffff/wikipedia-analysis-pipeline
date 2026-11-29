@@ -295,7 +295,7 @@ func (w *Watchdog) handlePeerEvent(ctx context.Context, ev ConnectivityEvent, el
 	case ConnectivityDown:
 		w.forwardPeerEvent(ExecutorEvent{
 			Kind:       RestartRequested,
-			TargetID:   w.peerContainer(ev.PeerID),
+			TargetID:   watchdogContainer(ev.PeerID),
 			TargetKind: TargetWatchdog,
 			Reason:     "peer_down",
 			Generation: ev.Generation,
@@ -303,7 +303,7 @@ func (w *Watchdog) handlePeerEvent(ctx context.Context, ev ConnectivityEvent, el
 	case ConnectivityUp:
 		w.forwardPeerEvent(ExecutorEvent{
 			Kind:       RecoveryObserved,
-			TargetID:   w.peerContainer(ev.PeerID),
+			TargetID:   watchdogContainer(ev.PeerID),
 			TargetKind: TargetWatchdog,
 			Generation: ev.Generation,
 		})
@@ -409,7 +409,7 @@ func (w *Watchdog) startLeadership(ctx context.Context, tracker *peerTracker) {
 		select {
 		case term.events <- ExecutorEvent{
 			Kind:       RestartRequested,
-			TargetID:   w.peerContainer(peerID),
+			TargetID:   watchdogContainer(peerID),
 			TargetKind: TargetWatchdog,
 			Reason:     "peer_down",
 			Generation: tracker.generation(peerID),
@@ -434,15 +434,10 @@ func (w *Watchdog) stopLeadership() {
 	<-term.done
 }
 
-// peerContainer maps a peer ID to the container the executor restarts: the
-// host part of the configured host:port address.
-func (w *Watchdog) peerContainer(peerID int) string {
-	addr := w.cfg.Peers[peerID]
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		return addr
-	}
-	return host
+// watchdogContainer is the container a watchdog restart targets for a peer:
+// the compose service name derived from its numeric ID.
+func watchdogContainer(peerID int) string {
+	return fmt.Sprintf("watchdog_%d", peerID)
 }
 
 func selflessPeers(selfID int, peers map[int]string) map[int]string {

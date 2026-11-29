@@ -146,11 +146,11 @@ func loadConfig() (watchdog.Config, error) {
 		return watchdog.Config{}, err
 	}
 
-	reconnectInterval, err := parsePositiveDuration("WD_MESH_RECONNECT_INTERVAL", "1s")
+	reconnectInterval, err := parsePositiveDuration("WD_RECONNECT_INTERVAL", "1s")
 	if err != nil {
 		return watchdog.Config{}, err
 	}
-	keepAlive, err := parsePositiveDuration("WD_MESH_KEEPALIVE", "5s")
+	keepAlive, err := parsePositiveDuration("WD_TCP_KEEPALIVE", "5s")
 	if err != nil {
 		return watchdog.Config{}, err
 	}
@@ -162,35 +162,35 @@ func loadConfig() (watchdog.Config, error) {
 	if err != nil {
 		return watchdog.Config{}, err
 	}
-	pingInterval, err := parsePositiveDuration("WD_NODE_PING_INTERVAL", "2s")
+	pingInterval, err := parsePositiveDuration("WD_PING_INTERVAL", "2s")
 	if err != nil {
 		return watchdog.Config{}, err
 	}
-	pingTimeout, err := parsePositiveDuration("WD_NODE_PING_TIMEOUT", "1s")
+	pingTimeout, err := parsePositiveDuration("WD_PING_TIMEOUT", "1s")
 	if err != nil {
 		return watchdog.Config{}, err
 	}
-	missedPings, err := parsePositiveInt("WD_NODE_MISSED_PINGS", "3")
+	missedPings, err := parsePositiveInt("WD_MISSED_PINGS", "3")
 	if err != nil {
 		return watchdog.Config{}, err
 	}
-	noProgressWindow, err := parsePositiveDuration("WD_NODE_NO_PROGRESS_WINDOW", "30s")
+	noProgressWindow, err := parsePositiveDuration("WD_NO_PROGRESS_WINDOW", "30s")
 	if err != nil {
 		return watchdog.Config{}, err
 	}
-	startGrace, err := parsePositiveDuration("WD_EXECUTOR_START_GRACE", "20s")
+	startGrace, err := parsePositiveDuration("WD_START_GRACE", "20s")
 	if err != nil {
 		return watchdog.Config{}, err
 	}
-	restartCooldown, err := parsePositiveDuration("WD_EXECUTOR_RESTART_COOLDOWN", "60s")
+	restartCooldown, err := parsePositiveDuration("WD_RESTART_COOLDOWN", "60s")
 	if err != nil {
 		return watchdog.Config{}, err
 	}
-	failBackoff, err := parsePositiveDuration("WD_EXECUTOR_FAIL_BACKOFF", "10m")
+	failBackoff, err := parsePositiveDuration("WD_FAIL_BACKOFF", "10m")
 	if err != nil {
 		return watchdog.Config{}, err
 	}
-	maxRestartAttempts, err := parsePositiveInt("WD_EXECUTOR_MAX_RESTART_ATTEMPTS", "5")
+	maxRestartAttempts, err := parsePositiveInt("WD_MAX_RESTART_ATTEMPTS", "5")
 	if err != nil {
 		return watchdog.Config{}, err
 	}

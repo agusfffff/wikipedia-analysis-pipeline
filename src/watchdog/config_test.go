@@ -309,19 +309,19 @@ func TestLoadConfigRejectsInvalidPositiveValues(t *testing.T) {
 		key   string
 		value string
 	}{
-		{"zero mesh reconnect interval", "WD_MESH_RECONNECT_INTERVAL", "0s"},
-		{"negative mesh keepalive", "WD_MESH_KEEPALIVE", "-1s"},
-		{"zero ping interval", "WD_NODE_PING_INTERVAL", "0s"},
-		{"negative ping timeout", "WD_NODE_PING_TIMEOUT", "-500ms"},
-		{"zero missed pings", "WD_NODE_MISSED_PINGS", "0"},
-		{"negative missed pings", "WD_NODE_MISSED_PINGS", "-2"},
-		{"unparsable missed pings", "WD_NODE_MISSED_PINGS", "abc"},
-		{"zero no-progress window", "WD_NODE_NO_PROGRESS_WINDOW", "0s"},
-		{"zero start grace", "WD_EXECUTOR_START_GRACE", "0s"},
-		{"negative restart cooldown", "WD_EXECUTOR_RESTART_COOLDOWN", "-1s"},
-		{"zero fail backoff", "WD_EXECUTOR_FAIL_BACKOFF", "0s"},
-		{"zero max restart attempts", "WD_EXECUTOR_MAX_RESTART_ATTEMPTS", "0"},
-		{"negative max restart attempts", "WD_EXECUTOR_MAX_RESTART_ATTEMPTS", "-1"},
+		{"zero reconnect interval", "WD_RECONNECT_INTERVAL", "0s"},
+		{"negative tcp keepalive", "WD_TCP_KEEPALIVE", "-1s"},
+		{"zero ping interval", "WD_PING_INTERVAL", "0s"},
+		{"negative ping timeout", "WD_PING_TIMEOUT", "-500ms"},
+		{"zero missed pings", "WD_MISSED_PINGS", "0"},
+		{"negative missed pings", "WD_MISSED_PINGS", "-2"},
+		{"unparsable missed pings", "WD_MISSED_PINGS", "abc"},
+		{"zero no-progress window", "WD_NO_PROGRESS_WINDOW", "0s"},
+		{"zero start grace", "WD_START_GRACE", "0s"},
+		{"negative restart cooldown", "WD_RESTART_COOLDOWN", "-1s"},
+		{"zero fail backoff", "WD_FAIL_BACKOFF", "0s"},
+		{"zero max restart attempts", "WD_MAX_RESTART_ATTEMPTS", "0"},
+		{"negative max restart attempts", "WD_MAX_RESTART_ATTEMPTS", "-1"},
 	}
 
 	for _, tc := range cases {
@@ -342,16 +342,16 @@ func TestLoadConfigRejectsInvalidPositiveValues(t *testing.T) {
 
 func TestLoadConfigParsesOverrides(t *testing.T) {
 	setValidBaseEnv(t)
-	t.Setenv("WD_MESH_RECONNECT_INTERVAL", "250ms")
-	t.Setenv("WD_MESH_KEEPALIVE", "3s")
-	t.Setenv("WD_NODE_PING_INTERVAL", "500ms")
-	t.Setenv("WD_NODE_PING_TIMEOUT", "250ms")
-	t.Setenv("WD_NODE_MISSED_PINGS", "7")
-	t.Setenv("WD_NODE_NO_PROGRESS_WINDOW", "45s")
-	t.Setenv("WD_EXECUTOR_START_GRACE", "5s")
-	t.Setenv("WD_EXECUTOR_RESTART_COOLDOWN", "30s")
-	t.Setenv("WD_EXECUTOR_FAIL_BACKOFF", "2m")
-	t.Setenv("WD_EXECUTOR_MAX_RESTART_ATTEMPTS", "9")
+	t.Setenv("WD_RECONNECT_INTERVAL", "250ms")
+	t.Setenv("WD_TCP_KEEPALIVE", "3s")
+	t.Setenv("WD_PING_INTERVAL", "500ms")
+	t.Setenv("WD_PING_TIMEOUT", "250ms")
+	t.Setenv("WD_MISSED_PINGS", "7")
+	t.Setenv("WD_NO_PROGRESS_WINDOW", "45s")
+	t.Setenv("WD_START_GRACE", "5s")
+	t.Setenv("WD_RESTART_COOLDOWN", "30s")
+	t.Setenv("WD_FAIL_BACKOFF", "2m")
+	t.Setenv("WD_MAX_RESTART_ATTEMPTS", "9")
 	t.Setenv("WD_DOCKER_SOCKET", "/tmp/docker.sock")
 
 	cfg, err := loadConfig()
@@ -374,14 +374,50 @@ func TestLoadConfigParsesOverrides(t *testing.T) {
 	}
 }
 
+func TestLoadConfigIgnoresInventedEnvNames(t *testing.T) {
+	// Names from an earlier draft are not part of the spec: setting them must
+	// not change any value.
+	setValidBaseEnv(t)
+	t.Setenv("WD_MESH_RECONNECT_INTERVAL", "9s")
+	t.Setenv("WD_MESH_KEEPALIVE", "9s")
+	t.Setenv("WD_NODE_PING_INTERVAL", "9s")
+	t.Setenv("WD_NODE_PING_TIMEOUT", "9s")
+	t.Setenv("WD_NODE_MISSED_PINGS", "9")
+	t.Setenv("WD_NODE_NO_PROGRESS_WINDOW", "9s")
+	t.Setenv("WD_EXECUTOR_START_GRACE", "9s")
+	t.Setenv("WD_EXECUTOR_RESTART_COOLDOWN", "9s")
+	t.Setenv("WD_EXECUTOR_FAIL_BACKOFF", "9s")
+	t.Setenv("WD_EXECUTOR_MAX_RESTART_ATTEMPTS", "9")
+
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig returned error: %v", err)
+	}
+
+	if cfg.Mesh.ReconnectInterval != time.Second ||
+		cfg.Mesh.KeepAlive != 5*time.Second ||
+		cfg.Monitor.Interval != 2*time.Second ||
+		cfg.Monitor.Timeout != time.Second ||
+		cfg.Monitor.MissedPings != 3 ||
+		cfg.Monitor.NoProgressWindow != 30*time.Second ||
+		cfg.Executor.StartGrace != 20*time.Second ||
+		cfg.Executor.RestartCooldown != time.Minute ||
+		cfg.Executor.FailBackoff != 10*time.Minute ||
+		cfg.Executor.MaxRestartAttempts != 5 {
+		t.Errorf("invented env names changed the config: %+v", cfg)
+	}
+}
+
 func TestLoadConfigIgnoresRemovedHeartbeatEnv(t *testing.T) {
+	// Heartbeat-era variables are gone; setting them must not affect the
+	// config nor fail validation.
 	setValidBaseEnv(t)
 	t.Setenv("WD_HEARTBEAT_INTERVAL", "garbage")
 	t.Setenv("WD_HEARTBEAT_TIMEOUT", "not-a-duration")
 	t.Setenv("WD_HEARTBEAT_PORT", "0")
-	t.Setenv("WD_MISSED_PINGS", "-1")
+	t.Setenv("WD_ACTION_VERIFY_PINGS", "-1")
 
 	if _, err := loadConfig(); err != nil {
-		t.Fatalf("loadConfig failed with removed heartbeat variables set: %v", err)
+		t.Fatalf("loadConfig failed with removed variables set: %v", err)
 	}
 }
