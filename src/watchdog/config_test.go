@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"tp-wikimedia/watchdog/monitor"
 	"tp-wikimedia/watchdog/watchdog"
 )
 
@@ -238,7 +239,7 @@ func TestLoadConfigParsesNodes(t *testing.T) {
 		t.Fatalf("loadConfig returned error: %v", err)
 	}
 
-	want := []watchdog.NodeTarget{
+	want := []monitor.NodeTarget{
 		{ID: "parser_1", Role: "parser", Addr: "parser_1:9201"},
 		{ID: "images_downloader_2", Role: "images_downloader", Addr: "images_downloader_2:9202"},
 		{ID: "client_3", Role: "client", Addr: "client_3:9203"},

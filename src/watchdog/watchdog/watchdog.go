@@ -1,3 +1,5 @@
+// Package watchdog orchestrates the peer mesh, the bully election and the
+// leadership lifecycle of one watchdog node.
 package watchdog
 
 import (
@@ -7,102 +9,37 @@ import (
 	"log/slog"
 	"net"
 	"os"
-	"sort"
-	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 
 	"tp-wikimedia/common/ready"
+	"tp-wikimedia/watchdog/election"
+	"tp-wikimedia/watchdog/executor"
+	"tp-wikimedia/watchdog/leadership"
+	"tp-wikimedia/watchdog/mesh"
 )
 
 const eventAttr = "event"
-
-// peerState is the last known connectivity of one peer, with the generation
-// of the session involved, so a leadership term can restart a peer with the
-// same generation bookkeeping the live event stream uses.
-type peerState struct {
-	state      string
-	generation uint64
-}
-
-// peerTracker records the last known connectivity state of every peer for
-// logs and for leadership handoff. The event loop and the leader-change
-// drainer access it concurrently, so it guards the map with a mutex.
-type peerTracker struct {
-	mu     sync.Mutex
-	states map[int]peerState
-}
-
-func newPeerTracker(peers map[int]string) *peerTracker {
-	states := make(map[int]peerState, len(peers))
-	for peerID := range peers {
-		states[peerID] = peerState{state: "connecting"}
-	}
-	return &peerTracker{states: states}
-}
-
-func (t *peerTracker) set(peerID int, state string, generation uint64) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.states[peerID] = peerState{state: state, generation: generation}
-}
-
-func (t *peerTracker) generation(peerID int) uint64 {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.states[peerID].generation
-}
-
-// downPeers returns the IDs of every peer currently known down, sorted for
-// deterministic restarts on leadership assumption.
-func (t *peerTracker) downPeers() []int {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	var ids []int
-	for id, st := range t.states {
-		if st.state == "down" {
-			ids = append(ids, id)
-		}
-	}
-	sort.Ints(ids)
-	return ids
-}
-
-func (t *peerTracker) snapshot() string {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	ids := make([]int, 0, len(t.states))
-	for id := range t.states {
-		ids = append(ids, id)
-	}
-	sort.Ints(ids)
-	parts := make([]string, 0, len(ids))
-	for _, id := range ids {
-		parts = append(parts, strconv.Itoa(id)+"="+t.states[id].state)
-	}
-	return strings.Join(parts, " ")
-}
 
 // Watchdog orchestrates the persistent TCP peer mesh and the bully election
 // over the control socket opened by Run (or supplied pre-bound by tests
 // through run). A single event loop forwards mesh connectivity events into
 // the election while a dedicated goroutine drains leader changes, so all
 // cross-component wiring lives in one place. Leadership terms (monitor plus
-// executor per self-leadership period) are delegated to the leaderSupervisor.
+// executor per self-leadership period) are delegated to the LeaderSupervisor.
 type Watchdog struct {
 	cfg        Config
 	generation uint64
 	logger     *slog.Logger
-	containers ContainerController
+	containers executor.ContainerController
 
-	leadership *leaderSupervisor
+	leadership *leadership.LeaderSupervisor
 	// election is stored on run so Leader can answer from the election, the
 	// single source of truth for the current coordinator.
-	election atomic.Pointer[Election]
+	election atomic.Pointer[election.Election]
 }
 
-func New(cfg Config, generation uint64, logger *slog.Logger, containers ContainerController) *Watchdog {
+func New(cfg Config, generation uint64, logger *slog.Logger, containers executor.ContainerController) *Watchdog {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -112,7 +49,7 @@ func New(cfg Config, generation uint64, logger *slog.Logger, containers Containe
 		generation: generation,
 		logger:     logger,
 		containers: containers,
-		leadership: newLeaderSupervisor(cfg, logger, containers),
+		leadership: leadership.NewLeaderSupervisor(cfg.ID, cfg.Monitor, cfg.Executor, containers, logger),
 	}
 }
 
@@ -150,9 +87,9 @@ func (w *Watchdog) run(ctx context.Context, control net.Listener) error {
 
 	cfg := w.cfg
 	peers := selflessPeers(cfg.ID, cfg.Peers)
-	tracker := newPeerTracker(peers)
-	mesh := NewPeerMesh(cfg.ID, w.generation, peers, control, cfg.Mesh, w.logger)
-	el := NewElection(cfg.ID, peers, mesh, cfg.Election, w.logger)
+	tracker := leadership.NewTracker(peers)
+	peerMesh := mesh.NewPeerMesh(cfg.ID, w.generation, peers, control, cfg.Mesh, w.logger)
+	el := election.NewElection(cfg.ID, peers, peerMesh, cfg.Election, w.logger)
 	w.election.Store(el)
 
 	errs := make(chan error, 2)
@@ -160,11 +97,11 @@ func (w *Watchdog) run(ctx context.Context, control net.Listener) error {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		errs <- mesh.Run(ctx)
+		errs <- peerMesh.Run(ctx)
 	}()
 	go func() {
 		defer wg.Done()
-		errs <- el.Run(ctx, mesh.Controls())
+		errs <- el.Run(ctx, peerMesh.Controls())
 	}()
 	go func() {
 		wg.Wait()
@@ -177,7 +114,7 @@ func (w *Watchdog) run(ctx context.Context, control net.Listener) error {
 	ready.Mark()
 
 	loop := eventLoop{
-		events:  mesh.Events(),
+		events:  peerMesh.Events(),
 		changes: el.LeaderChanges(),
 		notify:  el.NotifyPeerEvent,
 		errs:    errs,
@@ -186,7 +123,7 @@ func (w *Watchdog) run(ctx context.Context, control net.Listener) error {
 
 	// Join the leadership term (if any) so a stopped watchdog never keeps
 	// pinging or restarting behind the caller's back.
-	w.leadership.stopTerm()
+	w.leadership.StopTerm()
 
 	wg.Wait()
 
@@ -205,10 +142,10 @@ func (w *Watchdog) run(ctx context.Context, control net.Listener) error {
 type eventLoop struct {
 	// events carries mesh connectivity transitions; changes carries election
 	// leader transitions.
-	events  <-chan ConnectivityEvent
-	changes <-chan LeaderChange
+	events  <-chan mesh.ConnectivityEvent
+	changes <-chan election.LeaderChange
 	// notify feeds a connectivity event back into the election.
-	notify func(context.Context, ConnectivityEvent) bool
+	notify func(context.Context, mesh.ConnectivityEvent) bool
 	// errs receives one error per component and is closed once all returned.
 	errs <-chan error
 }
@@ -222,12 +159,12 @@ type eventLoop struct {
 // component error and whether it was fatal: a component ending while the
 // parent context is still alive failed on its own, while one ending after
 // parent cancellation is a graceful shutdown.
-func (w *Watchdog) consumeEvents(ctx context.Context, cancel context.CancelFunc, loop eventLoop, tracker *peerTracker) (error, bool) {
+func (w *Watchdog) consumeEvents(ctx context.Context, cancel context.CancelFunc, loop eventLoop, tracker *leadership.Tracker) (error, bool) {
 	changesDone := make(chan struct{})
 	go func() {
 		defer close(changesDone)
 		for change := range loop.changes {
-			w.leadership.handleChange(ctx, change, tracker)
+			w.leadership.HandleChange(ctx, change, tracker)
 		}
 	}()
 	defer func() { <-changesDone }()
@@ -252,7 +189,7 @@ func (w *Watchdog) consumeEvents(ctx context.Context, cancel context.CancelFunc,
 				fatal = err != nil && ctx.Err() == nil
 			}
 			cancel()
-		case err := <-w.leadership.fatalErrs:
+		case err := <-w.leadership.FatalErrs():
 			if runErr == nil {
 				runErr = err
 				fatal = true
@@ -268,33 +205,33 @@ func (w *Watchdog) consumeEvents(ctx context.Context, cancel context.CancelFunc,
 // ones, and keeps the snapshot used when this node becomes leader. Only
 // while leading (a term exists) it also forwards watchdog restart/recovery
 // events into the current leadership term.
-func (w *Watchdog) handlePeerEvent(ctx context.Context, ev ConnectivityEvent,
-	notify func(context.Context, ConnectivityEvent) bool, tracker *peerTracker) {
+func (w *Watchdog) handlePeerEvent(ctx context.Context, ev mesh.ConnectivityEvent,
+	notify func(context.Context, mesh.ConnectivityEvent) bool, tracker *leadership.Tracker) {
 	notify(ctx, ev)
 
-	var fwd ExecutorEvent
+	var fwd executor.ExecutorEvent
 	switch ev.Kind {
-	case ConnectivityDown:
-		tracker.set(ev.PeerID, "down", ev.Generation)
-		fwd = ExecutorEvent{
-			Kind:       RestartRequested,
-			TargetID:   watchdogContainer(ev.PeerID),
-			TargetKind: TargetWatchdog,
+	case mesh.ConnectivityDown:
+		tracker.Set(ev.PeerID, "down", ev.Generation)
+		fwd = executor.ExecutorEvent{
+			Kind:       executor.RestartRequested,
+			TargetID:   leadership.ContainerName(ev.PeerID),
+			TargetKind: executor.TargetWatchdog,
 			Reason:     "peer_down",
 			Generation: ev.Generation,
 		}
-	case ConnectivityUp:
-		tracker.set(ev.PeerID, "up", ev.Generation)
-		fwd = ExecutorEvent{
-			Kind:       RecoveryObserved,
-			TargetID:   watchdogContainer(ev.PeerID),
-			TargetKind: TargetWatchdog,
+	case mesh.ConnectivityUp:
+		tracker.Set(ev.PeerID, "up", ev.Generation)
+		fwd = executor.ExecutorEvent{
+			Kind:       executor.RecoveryObserved,
+			TargetID:   leadership.ContainerName(ev.PeerID),
+			TargetKind: executor.TargetWatchdog,
 			Generation: ev.Generation,
 		}
 	default:
 		return
 	}
-	w.leadership.forward(fwd)
+	w.leadership.Forward(fwd)
 }
 
 func selflessPeers(selfID int, peers map[int]string) map[int]string {

@@ -1,10 +1,12 @@
-package watchdog
+package executor
 
 import (
 	"context"
 	"fmt"
 	"log/slog"
 	"time"
+
+	"tp-wikimedia/watchdog/internal/chanutil"
 )
 
 // TargetKind identifies which kind of monitored target a restart applies to.
@@ -204,7 +206,7 @@ func (r *executorState) schedule(targetID string, st *executorTargetState, d tim
 
 	f := func() {
 		ev := ExecutorEvent{Kind: kind, TargetID: targetID, TargetKind: st.kind, CycleID: st.cycleID}
-		sendOrDone(r.ctx, r.executor.events, ev)
+		chanutil.SendOrDone(r.ctx, r.executor.events, ev)
 	}
 
 	r.timers[targetID] = time.AfterFunc(d, f)

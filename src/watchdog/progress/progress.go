@@ -1,10 +1,20 @@
-package watchdog
+// Package progress folds node progress evidence into stalled detections
+// using the comparative rule: a node is stalled when its count did not
+// advance for a whole window while another replica of the same role did.
+// It is pure logic with no concurrency; the caller owns the clock.
+package progress
 
 import "time"
 
-// ProgressSample distills a valid node pong into progress evidence for the
+// Target identifies one monitored node for stalled detection.
+type Target struct {
+	ID   string
+	Role string
+}
+
+// Sample distills a valid node pong into progress evidence for the
 // stalled-comparative rule.
-type ProgressSample struct {
+type Sample struct {
 	NodeID     string
 	Role       string
 	Count      uint64
@@ -26,24 +36,23 @@ type nodeProgress struct {
 	lastWork time.Time
 }
 
-// stalledNode is one stalled detection ready to be reported.
-type stalledNode struct {
-	id         string
-	role       string
-	generation uint64
+// StalledNode is one stalled detection ready to be reported.
+type StalledNode struct {
+	ID         string
+	Role       string
+	Generation uint64
 }
 
-// progressTracker folds progress samples per node and role using the
-// monitor's local monotonic clock. It is owned by the monitor loop and is
-// not safe for concurrent use.
-type progressTracker struct {
+// Tracker folds progress samples per node and role using the caller's
+// monotonic clock. It is not safe for concurrent use.
+type Tracker struct {
 	window time.Duration
 	nodes  map[string]*nodeProgress
 	roles  map[string][]string
 }
 
-func newProgressTracker(targets []NodeTarget, window time.Duration) *progressTracker {
-	t := &progressTracker{
+func NewTracker(targets []Target, window time.Duration) *Tracker {
+	t := &Tracker{
 		window: window,
 		nodes:  make(map[string]*nodeProgress, len(targets)),
 		roles:  make(map[string][]string),
@@ -58,9 +67,9 @@ func newProgressTracker(targets []NodeTarget, window time.Duration) *progressTra
 	return t
 }
 
-// observe folds one sample taken at now. A generation change resets the node
+// Observe folds one sample taken at now. A generation change resets the node
 // baseline, so stalled detection only measures the current process.
-func (t *progressTracker) observe(s ProgressSample, now time.Time) {
+func (t *Tracker) Observe(s Sample, now time.Time) {
 	np := t.nodes[s.NodeID]
 	if np == nil {
 		return
@@ -89,15 +98,15 @@ func (t *progressTracker) observe(s ProgressSample, now time.Time) {
 	}
 }
 
-// stalled returns every node whose count did not advance for the whole
+// Stalled returns every node whose count did not advance for the whole
 // window while another replica of the same role did advance within it.
 // A node only qualifies once it has done real work in its current
 // generation: a replica stuck before its first processed item is left to
 // the down-by-timeouts path, so a fresh idle replica is never restarted
 // just because its sibling is busy. Singleton roles and all-quiet roles
 // never produce detections.
-func (t *progressTracker) stalled(now time.Time) []stalledNode {
-	var out []stalledNode
+func (t *Tracker) Stalled(now time.Time) []StalledNode {
+	var out []StalledNode
 	for role, ids := range t.roles {
 		if len(ids) < 2 {
 			continue
@@ -113,16 +122,16 @@ func (t *progressTracker) stalled(now time.Time) []stalledNode {
 			if np.haveReport && now.Sub(np.lastReport) < t.window {
 				continue
 			}
-			if !roleAdvanced(t, ids, id, now) {
+			if !t.roleAdvanced(ids, id, now) {
 				continue
 			}
-			out = append(out, stalledNode{id: id, role: role, generation: np.generation})
+			out = append(out, StalledNode{ID: id, Role: role, Generation: np.generation})
 		}
 	}
 	return out
 }
 
-func roleAdvanced(t *progressTracker, ids []string, self string, now time.Time) bool {
+func (t *Tracker) roleAdvanced(ids []string, self string, now time.Time) bool {
 	for _, id := range ids {
 		if id == self {
 			continue
@@ -135,10 +144,10 @@ func roleAdvanced(t *progressTracker, ids []string, self string, now time.Time) 
 	return false
 }
 
-// reset records a stall report so the node is not re-reported before a full
+// Reset records a stall report so the node is not re-reported before a full
 // window elapsed. The true progress baseline is preserved: a reported node
 // must not count as role-advance evidence for its replicas.
-func (t *progressTracker) reset(id string, now time.Time) {
+func (t *Tracker) Reset(id string, now time.Time) {
 	if np := t.nodes[id]; np != nil {
 		np.lastReport = now
 		np.haveReport = true

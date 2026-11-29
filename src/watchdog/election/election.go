@@ -1,4 +1,4 @@
-package watchdog
+package election
 
 import (
 	"context"
@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"tp-wikimedia/watchdog/internal/chanutil"
+	"tp-wikimedia/watchdog/mesh"
 	"tp-wikimedia/watchdog/protocol"
 )
 
@@ -27,9 +29,9 @@ const (
 
 const channelCapacity = 16
 
-// errControlsClosed signals that the control stream feeding the election
+// ErrControlsClosed signals that the control stream feeding the election
 // dried up (the mesh shut down) while the context was still alive.
-var errControlsClosed = errors.New("control stream closed")
+var ErrControlsClosed = errors.New("control stream closed")
 
 // ControlSender delivers one control message to a peer, reporting whether it
 // was accepted. PeerMesh implements it: sends fail while the peer is
@@ -63,7 +65,7 @@ type Election struct {
 
 	leader atomic.Int64
 
-	events        chan ConnectivityEvent
+	events        chan mesh.ConnectivityEvent
 	leaderChanges chan LeaderChange
 
 	done chan struct{}
@@ -80,7 +82,7 @@ func NewElection(id int, peers map[int]string, sender ControlSender,
 		sender:        sender,
 		cfg:           cfg,
 		logger:        logger.With("wd_id", id),
-		events:        make(chan ConnectivityEvent, channelCapacity),
+		events:        make(chan mesh.ConnectivityEvent, channelCapacity),
 		leaderChanges: make(chan LeaderChange, channelCapacity),
 		done:          make(chan struct{}),
 	}
@@ -97,11 +99,11 @@ func (e *Election) LeaderChanges() <-chan LeaderChange {
 	return e.leaderChanges
 }
 
-// NotifyPeerEvent reports a peer connectivity transition (ConnectivityDown or
-// ConnectivityUp) to the owner loop. The send is cancellable through ctx,
+// NotifyPeerEvent reports a peer connectivity transition (mesh.ConnectivityDown or
+// mesh.ConnectivityUp) to the owner loop. The send is cancellable through ctx,
 // reports false once the election has stopped and never drops the event on a
 // full queue: it blocks until delivered or cancelled.
-func (e *Election) NotifyPeerEvent(ctx context.Context, event ConnectivityEvent) bool {
+func (e *Election) NotifyPeerEvent(ctx context.Context, event mesh.ConnectivityEvent) bool {
 	select {
 	case <-e.done:
 		return false
@@ -147,7 +149,7 @@ func (s *electionState) run(ctx context.Context, controls <-chan protocol.Contro
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
-				return errControlsClosed
+				return ErrControlsClosed
 			}
 			s.handleControl(msg)
 		case ev := <-s.e.events:
@@ -170,9 +172,9 @@ type electionState struct {
 	lastReason string
 
 	// down marks the peers the mesh reported down. A control message from a
-	// marked peer is rejected: since ConnectivityDown is emitted once per
+	// marked peer is rejected: since mesh.ConnectivityDown is emitted once per
 	// outage, accepting it again would tie the cluster to a dead leader. The
-	// marker is cleared on ConnectivityUp.
+	// marker is cleared on mesh.ConnectivityUp.
 	down map[int]bool
 
 	// lastLeader remembers the last non-null coordinator, so the change
@@ -188,11 +190,11 @@ func (s *electionState) electionActive() bool {
 	return s.phase == phaseWaitOK || s.phase == phaseWaitCoordinator
 }
 
-func (s *electionState) handlePeerEvent(ev ConnectivityEvent) {
+func (s *electionState) handlePeerEvent(ev mesh.ConnectivityEvent) {
 	switch ev.Kind {
-	case ConnectivityDown:
+	case mesh.ConnectivityDown:
 		s.handleCoordinatorDown(ev.PeerID)
-	case ConnectivityUp:
+	case mesh.ConnectivityUp:
 		s.handlePeerUp(ev.PeerID)
 	}
 }
@@ -369,7 +371,7 @@ func (s *electionState) acceptLeader(fromID int) {
 
 // handleCoordinatorDown marks the peer as down and, if it was the leader,
 // clears the leader and re-elects (unless observing or with an active
-// election). The peer is always marked: ConnectivityDown is emitted on every
+// election). The peer is always marked: mesh.ConnectivityDown is emitted on every
 // outage, not only the leader's.
 func (s *electionState) handleCoordinatorDown(peerID int) {
 	s.down[peerID] = true
@@ -419,7 +421,7 @@ func (s *electionState) setLeader(newLeader int) {
 	if oldLeader == 0 {
 		change.OldLeader = s.lastLeader
 	}
-	sendOrDone(s.ctx, s.e.leaderChanges, change)
+	chanutil.SendOrDone(s.ctx, s.e.leaderChanges, change)
 }
 
 func (s *electionState) knownPeer(peerID int) bool {

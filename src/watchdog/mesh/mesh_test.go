@@ -1,4 +1,4 @@
-package watchdog
+package mesh
 
 import (
 	"bytes"
@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"tp-wikimedia/watchdog/internal/testutil"
 	"tp-wikimedia/watchdog/protocol"
 )
 
@@ -19,6 +20,16 @@ const (
 	meshTestDeadline  = 3 * time.Second
 	meshNoEventWindow = 200 * time.Millisecond
 )
+
+func listenTCP(t *testing.T) *net.TCPListener {
+	t.Helper()
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatalf("ListenTCP: %v", err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	return ln
+}
 
 func meshTestConfig() MeshConfig {
 	return MeshConfig{
@@ -226,7 +237,7 @@ func assertMeshControl(t *testing.T, got, want protocol.Control) {
 }
 
 func TestMeshUsesOneConnectionForBothDirections(t *testing.T) {
-	logger := discardLogger()
+	logger := testutil.DiscardLogger()
 	lns := meshListeners(t, []int{1, 2})
 	peers := meshAddrs(lns)
 	counted := &countingListener{Listener: lns[2]}
@@ -264,7 +275,7 @@ func TestMeshUsesOneConnectionForBothDirections(t *testing.T) {
 }
 
 func TestMeshDisconnectAndReconnect(t *testing.T) {
-	logger := discardLogger()
+	logger := testutil.DiscardLogger()
 	lns := meshListeners(t, []int{1, 2})
 	peers := meshAddrs(lns)
 
@@ -313,7 +324,7 @@ func TestMeshDisconnectAndReconnect(t *testing.T) {
 }
 
 func TestMeshStaleCloseDoesNotDownCurrentSession(t *testing.T) {
-	logger := discardLogger()
+	logger := testutil.DiscardLogger()
 	ln := listenTCP(t)
 	addr := ln.Addr().String()
 	peers := map[int]string{2: "127.0.0.1:1", 3: addr}
@@ -434,7 +445,7 @@ func (l *stubAcceptListener) Accept() (net.Conn, error) {
 }
 
 func TestMeshFullSendQueueClosesSession(t *testing.T) {
-	logger := discardLogger()
+	logger := testutil.DiscardLogger()
 	ln := listenTCP(t)
 	peers := map[int]string{2: "127.0.0.1:1", 3: ln.Addr().String()}
 	var framed bytes.Buffer
@@ -488,7 +499,7 @@ func TestMeshFullSendQueueClosesSession(t *testing.T) {
 }
 
 func TestMeshRejectsWrongDirectionHello(t *testing.T) {
-	logger := discardLogger()
+	logger := testutil.DiscardLogger()
 	ln := listenTCP(t)
 	addr := ln.Addr().String()
 	peers := map[int]string{1: addr, 2: "127.0.0.1:1"}
@@ -503,7 +514,7 @@ func TestMeshRejectsWrongDirectionHello(t *testing.T) {
 }
 
 func TestMeshRejectsUnknownPeer(t *testing.T) {
-	logger := discardLogger()
+	logger := testutil.DiscardLogger()
 	ln := listenTCP(t)
 	addr := ln.Addr().String()
 	peers := map[int]string{3: addr, 4: "127.0.0.1:1"}

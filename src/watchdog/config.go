@@ -8,6 +8,10 @@ import (
 	"strings"
 	"time"
 
+	"tp-wikimedia/watchdog/election"
+	"tp-wikimedia/watchdog/executor"
+	"tp-wikimedia/watchdog/mesh"
+	"tp-wikimedia/watchdog/monitor"
 	"tp-wikimedia/watchdog/watchdog"
 )
 
@@ -71,12 +75,12 @@ func parsePeers(raw string) (map[int]string, error) {
 	return peers, nil
 }
 
-func parseNodes(raw string) ([]watchdog.NodeTarget, error) {
+func parseNodes(raw string) ([]monitor.NodeTarget, error) {
 	if raw == "" {
 		return nil, fmt.Errorf("WD_NODES is required")
 	}
 	parts := strings.Split(raw, ",")
-	targets := make([]watchdog.NodeTarget, 0, len(parts))
+	targets := make([]monitor.NodeTarget, 0, len(parts))
 	positions := make(map[string]int, len(parts))
 	for i, part := range parts {
 		entry := strings.TrimSpace(part)
@@ -95,7 +99,7 @@ func parseNodes(raw string) ([]watchdog.NodeTarget, error) {
 			return nil, fmt.Errorf("WD_NODES entry %q duplicates node id %q from position %d", entry, host, prev)
 		}
 		positions[host] = i + 1
-		targets = append(targets, watchdog.NodeTarget{
+		targets = append(targets, monitor.NodeTarget{
 			ID:   host,
 			Role: nodeRole(host),
 			Addr: entry,
@@ -202,7 +206,7 @@ func loadConfig() (watchdog.Config, error) {
 	return watchdog.Config{
 		ID:    id,
 		Peers: peers,
-		Mesh: watchdog.MeshConfig{
+		Mesh: mesh.MeshConfig{
 			ReconnectInterval: reconnectInterval,
 			KeepAlive:         keepAlive,
 			// WD_ELECTION_TIMEOUT is also the dial+handshake deadline of
@@ -210,18 +214,18 @@ func loadConfig() (watchdog.Config, error) {
 			// mesh handshake timeout instead of the internal fallback.
 			HandshakeTimeout: electionTimeout,
 		},
-		Election: watchdog.ElectionConfig{
+		Election: election.ElectionConfig{
 			Timeout:        electionTimeout,
 			ObserverPeriod: rejoinObserverPeriod,
 		},
-		Monitor: watchdog.MonitorConfig{
+		Monitor: monitor.MonitorConfig{
 			Nodes:            nodes,
 			Interval:         pingInterval,
 			Timeout:          pingTimeout,
 			NoProgressWindow: noProgressWindow,
 			MissedPings:      missedPings,
 		},
-		Executor: watchdog.ExecutorConfig{
+		Executor: executor.ExecutorConfig{
 			StartGrace:         startGrace,
 			RestartCooldown:    restartCooldown,
 			FailBackoff:        failBackoff,

@@ -1,34 +1,22 @@
 package watchdog
 
 import (
-	"fmt"
-	"time"
+	"tp-wikimedia/watchdog/election"
+	"tp-wikimedia/watchdog/executor"
+	"tp-wikimedia/watchdog/mesh"
+	"tp-wikimedia/watchdog/monitor"
 )
 
+// Config aggregates the per-component configurations of one watchdog node.
 type Config struct {
 	ID    int
 	Peers map[int]string // includes self; address host:port
 
-	Mesh     MeshConfig
-	Election ElectionConfig
-	Monitor  MonitorConfig
-	Executor ExecutorConfig
+	Mesh     mesh.MeshConfig
+	Election election.ElectionConfig
+	Monitor  monitor.MonitorConfig
+	Executor executor.ExecutorConfig
 
 	ControlPort  int
 	DockerSocket string
-}
-
-type ElectionConfig struct {
-	Timeout        time.Duration
-	ObserverPeriod time.Duration
-}
-
-func (c ElectionConfig) validate() error {
-	if c.Timeout <= 0 {
-		return fmt.Errorf("election: timeout must be positive")
-	}
-	if c.ObserverPeriod < 0 {
-		return fmt.Errorf("election: observer period must not be negative")
-	}
-	return nil
 }

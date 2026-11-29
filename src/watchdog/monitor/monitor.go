@@ -1,4 +1,4 @@
-package watchdog
+package monitor
 
 import (
 	"context"
@@ -9,8 +9,13 @@ import (
 	"sync"
 	"time"
 
+	"tp-wikimedia/watchdog/executor"
+	"tp-wikimedia/watchdog/internal/chanutil"
+	"tp-wikimedia/watchdog/progress"
 	"tp-wikimedia/watchdog/protocol"
 )
+
+const eventAttr = "event"
 
 // NodeTarget identifies one monitored processing node.
 type NodeTarget struct {
@@ -57,11 +62,11 @@ const (
 // the comparative rule.
 type NodeMonitor struct {
 	cfg    MonitorConfig
-	events chan<- ExecutorEvent
+	events chan<- executor.ExecutorEvent
 	logger *slog.Logger
 }
 
-func NewNodeMonitor(cfg MonitorConfig, events chan<- ExecutorEvent, logger *slog.Logger) *NodeMonitor {
+func NewNodeMonitor(cfg MonitorConfig, events chan<- executor.ExecutorEvent, logger *slog.Logger) *NodeMonitor {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -76,7 +81,7 @@ func (m *NodeMonitor) Run(ctx context.Context) error {
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
-	samples := make(chan ProgressSample, 4*len(m.cfg.Nodes)+16)
+	samples := make(chan progress.Sample, 4*len(m.cfg.Nodes)+16)
 
 	var wg sync.WaitGroup
 	for _, target := range m.cfg.Nodes {
@@ -98,7 +103,7 @@ type nodePinger struct {
 	ctx     context.Context
 	monitor *NodeMonitor
 	target  NodeTarget
-	samples chan<- ProgressSample
+	samples chan<- progress.Sample
 
 	state      nodeState
 	misses     int
@@ -110,7 +115,7 @@ type nodePinger struct {
 // ping through the node's connected socket and waits for its pong, owning
 // the node state machine and emitting logs and executor events. All state
 // lives in this goroutine.
-func (m *NodeMonitor) runPinger(ctx context.Context, target NodeTarget, samples chan<- ProgressSample) {
+func (m *NodeMonitor) runPinger(ctx context.Context, target NodeTarget, samples chan<- progress.Sample) {
 	p := &nodePinger{ctx: ctx, monitor: m, target: target, samples: samples}
 
 	var conn *net.UDPConn
@@ -213,8 +218,8 @@ func (p *nodePinger) pingOnce(conn *net.UDPConn) bool {
 	}
 }
 
-func (p *nodePinger) sendEvent(ev ExecutorEvent) {
-	sendOrDone(p.ctx, p.monitor.events, ev)
+func (p *nodePinger) sendEvent(ev executor.ExecutorEvent) {
+	chanutil.SendOrDone(p.ctx, p.monitor.events, ev)
 }
 
 func (p *nodePinger) handleMiss() {
@@ -226,7 +231,7 @@ func (p *nodePinger) handleMiss() {
 	if p.state == nodeSuspected && p.misses >= p.monitor.cfg.MissedPings {
 		p.state = nodeDown
 		p.monitor.logger.Warn("node down", eventAttr, "WD_NODE_DOWN", "node", p.target.ID, "role", p.target.Role, "misses", p.misses)
-		p.sendEvent(ExecutorEvent{Kind: RestartRequested, TargetID: p.target.ID, TargetKind: TargetNode, Reason: "down", Generation: p.generation})
+		p.sendEvent(executor.ExecutorEvent{Kind: executor.RestartRequested, TargetID: p.target.ID, TargetKind: executor.TargetNode, Reason: "down", Generation: p.generation})
 	}
 }
 
@@ -247,20 +252,24 @@ func (p *nodePinger) handlePong(pong protocol.NodePong) {
 	// target in a loop.
 	if recovered || (pong.Generation > p.generation && p.generation != 0) {
 		p.monitor.logger.Info("node recovered", eventAttr, "WD_NODE_UP", "node", p.target.ID, "role", p.target.Role, "generation", pong.Generation)
-		p.sendEvent(ExecutorEvent{Kind: RecoveryObserved, TargetID: p.target.ID, TargetKind: TargetNode, Generation: pong.Generation})
+		p.sendEvent(executor.ExecutorEvent{Kind: executor.RecoveryObserved, TargetID: p.target.ID, TargetKind: executor.TargetNode, Generation: pong.Generation})
 	}
 	p.generation = pong.Generation
-	sendOrDone(p.ctx, p.samples, ProgressSample{NodeID: p.target.ID, Role: p.target.Role, Count: pong.ProcessedCount, Generation: pong.Generation})
+	chanutil.SendOrDone(p.ctx, p.samples, progress.Sample{NodeID: p.target.ID, Role: p.target.Role, Count: pong.ProcessedCount, Generation: pong.Generation})
 }
 
 // runLoop consumes progress samples and periodically applies the stalled
 // rule with the monitor's monotonic clock. It returns ctx.Err().
-func (m *NodeMonitor) runLoop(ctx context.Context, samples <-chan ProgressSample) error {
+func (m *NodeMonitor) runLoop(ctx context.Context, samples <-chan progress.Sample) error {
 	stalledEnabled := m.cfg.NoProgressWindow > 0
-	var tracker *progressTracker
+	var tracker *progress.Tracker
 	var tick <-chan time.Time
 	if stalledEnabled {
-		tracker = newProgressTracker(m.cfg.Nodes, m.cfg.NoProgressWindow)
+		targets := make([]progress.Target, 0, len(m.cfg.Nodes))
+		for _, node := range m.cfg.Nodes {
+			targets = append(targets, progress.Target{ID: node.ID, Role: node.Role})
+		}
+		tracker = progress.NewTracker(targets, m.cfg.NoProgressWindow)
 		cadence := max(m.cfg.NoProgressWindow/2, time.Millisecond)
 		ticker := time.NewTicker(cadence)
 		defer ticker.Stop()
@@ -272,7 +281,7 @@ func (m *NodeMonitor) runLoop(ctx context.Context, samples <-chan ProgressSample
 			return ctx.Err()
 		case sample := <-samples:
 			if stalledEnabled {
-				tracker.observe(sample, time.Now())
+				tracker.Observe(sample, time.Now())
 				m.emitStalled(ctx, tracker)
 			}
 		case <-tick:
@@ -284,12 +293,20 @@ func (m *NodeMonitor) runLoop(ctx context.Context, samples <-chan ProgressSample
 // emitStalled reports every stalled detection once; the tracker suppresses
 // re-reports for a full window while pinging continues, and the executor
 // coalesces repeated requests.
-func (m *NodeMonitor) emitStalled(ctx context.Context, tracker *progressTracker) {
+func (m *NodeMonitor) emitStalled(ctx context.Context, tracker *progress.Tracker) {
 	now := time.Now()
-	for _, st := range tracker.stalled(now) {
-		tracker.reset(st.id, now)
-		m.logger.Warn("node stalled", eventAttr, "WD_NODE_STALLED", "node", st.id, "role", st.role, "generation", st.generation)
-		if !sendOrDone(ctx, m.events, ExecutorEvent{Kind: RestartRequested, TargetID: st.id, TargetKind: TargetNode, Reason: "stalled", Generation: st.generation}) {
+	for _, st := range tracker.Stalled(now) {
+		tracker.Reset(st.ID, now)
+		m.logger.Warn("node stalled", eventAttr, "WD_NODE_STALLED", "node", st.ID, "role", st.Role, "generation", st.Generation)
+
+		ev := executor.ExecutorEvent{
+			Kind:       executor.RestartRequested,
+			TargetID:   st.ID,
+			TargetKind: executor.TargetNode,
+			Reason:     "stalled",
+			Generation: st.Generation,
+		}
+		if !chanutil.SendOrDone(ctx, m.events, ev) {
 			return
 		}
 	}

@@ -1,4 +1,4 @@
-package watchdog
+package mesh
 
 import (
 	"context"
@@ -8,8 +8,11 @@ import (
 	"sync"
 	"time"
 
+	"tp-wikimedia/watchdog/internal/chanutil"
 	"tp-wikimedia/watchdog/protocol"
 )
+
+const eventAttr = "event"
 
 // MeshConfig tunes the persistent TCP peer mesh. Zero values get the
 // package defaults; negative values are rejected by validate.
@@ -477,10 +480,10 @@ func (m *PeerMesh) teardown(s *peerSession) {
 
 // emit delivers one event, giving up once the mesh is shutting down.
 func (m *PeerMesh) emit(ev ConnectivityEvent) {
-	sendOrDone(m.ctx, m.events, ev)
+	chanutil.SendOrDone(m.ctx, m.events, ev)
 }
 
 // deliverControl queues one inbound message, giving up on shutdown.
 func (m *PeerMesh) deliverControl(msg protocol.Control) bool {
-	return sendOrDone(m.ctx, m.controls, msg)
+	return chanutil.SendOrDone(m.ctx, m.controls, msg)
 }

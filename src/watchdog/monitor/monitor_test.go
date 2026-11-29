@@ -1,4 +1,4 @@
-package watchdog
+package monitor
 
 import (
 	"context"
@@ -10,89 +10,19 @@ import (
 	"testing"
 	"time"
 
+	"tp-wikimedia/watchdog/executor"
+	"tp-wikimedia/watchdog/internal/testutil"
 	"tp-wikimedia/watchdog/protocol"
 )
-
-// udpNode fakes one monitored node over loopback UDP and counts traffic.
-type udpNode struct {
-	mu      sync.Mutex
-	pings   int
-	replies int
-}
-
-func (n *udpNode) pingCount() int {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.pings
-}
-
-func (n *udpNode) replyCount() int {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.replies
-}
-
-// startUDPNode listens on an ephemeral port and invokes handler for every
-// decoded node ping. reply sends a pong stamped with the node identity.
-func startUDPNode(t *testing.T, nodeID string, handler func(n *udpNode, seq uint64, remote *net.UDPAddr, reply func(seq uint64, p protocol.NodePong))) (*udpNode, string) {
-	t.Helper()
-	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
-	if err != nil {
-		t.Fatalf("listen udp: %v", err)
-	}
-	t.Cleanup(func() { conn.Close() })
-	n := &udpNode{}
-	go func() {
-		buf := make([]byte, protocol.MaxDatagramSize)
-		for {
-			bn, remote, err := conn.ReadFromUDP(buf)
-			if err != nil {
-				return
-			}
-			ping, err := protocol.DecodeNodePing(buf[:bn])
-			if err != nil {
-				continue
-			}
-			n.mu.Lock()
-			n.pings++
-			n.mu.Unlock()
-			reply := func(seq uint64, p protocol.NodePong) {
-				p.Seq = seq
-				p.NodeID = nodeID
-				p.Timestamp = time.Now().UnixNano()
-				if _, err := conn.WriteToUDP(protocol.EncodeNodePong(p), remote); err == nil {
-					n.mu.Lock()
-					n.replies++
-					n.mu.Unlock()
-				}
-			}
-			handler(n, ping.Seq, remote, reply)
-		}
-	}()
-	return n, conn.LocalAddr().String()
-}
-
-// answeringNode replies to every ping with an increasing processed count.
-func answeringNode(generation uint64) func(*udpNode, uint64, *net.UDPAddr, func(uint64, protocol.NodePong)) {
-	var mu sync.Mutex
-	var count uint64
-	return func(_ *udpNode, seq uint64, _ *net.UDPAddr, reply func(uint64, protocol.NodePong)) {
-		mu.Lock()
-		count++
-		c := count
-		mu.Unlock()
-		reply(seq, protocol.NodePong{ProcessedCount: c, Generation: generation})
-	}
-}
 
 // eventCollector drains the executor event channel into a slice for
 // assertions. It stops when ctx is cancelled.
 type eventCollector struct {
 	mu     sync.Mutex
-	events []ExecutorEvent
+	events []executor.ExecutorEvent
 }
 
-func startEventCollector(ctx context.Context, ch <-chan ExecutorEvent) *eventCollector {
+func startEventCollector(ctx context.Context, ch <-chan executor.ExecutorEvent) *eventCollector {
 	c := &eventCollector{}
 	go func() {
 		for {
@@ -109,13 +39,13 @@ func startEventCollector(ctx context.Context, ch <-chan ExecutorEvent) *eventCol
 	return c
 }
 
-func (c *eventCollector) snapshot() []ExecutorEvent {
+func (c *eventCollector) snapshot() []executor.ExecutorEvent {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return append([]ExecutorEvent(nil), c.events...)
+	return append([]executor.ExecutorEvent(nil), c.events...)
 }
 
-func (c *eventCollector) waitFor(t *testing.T, timeout time.Duration, pred func(ExecutorEvent) bool) ExecutorEvent {
+func (c *eventCollector) waitFor(t *testing.T, timeout time.Duration, pred func(executor.ExecutorEvent) bool) executor.ExecutorEvent {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
@@ -127,11 +57,11 @@ func (c *eventCollector) waitFor(t *testing.T, timeout time.Duration, pred func(
 		time.Sleep(2 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for event, got %v", c.snapshot())
-	return ExecutorEvent{}
+	return executor.ExecutorEvent{}
 }
 
 // waitForCount polls until at least want events match pred.
-func (c *eventCollector) waitForCount(t *testing.T, timeout time.Duration, want int, pred func(ExecutorEvent) bool) {
+func (c *eventCollector) waitForCount(t *testing.T, timeout time.Duration, want int, pred func(executor.ExecutorEvent) bool) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
@@ -151,12 +81,12 @@ func (c *eventCollector) len() int {
 
 // assertNone fails if any event matching pred is appended after the mark
 // index during duration.
-func (c *eventCollector) assertNone(t *testing.T, duration time.Duration, mark int, pred func(ExecutorEvent) bool) {
+func (c *eventCollector) assertNone(t *testing.T, duration time.Duration, mark int, pred func(executor.ExecutorEvent) bool) {
 	t.Helper()
 	deadline := time.Now().Add(duration)
 	for time.Now().Before(deadline) {
 		c.mu.Lock()
-		fresh := append([]ExecutorEvent(nil), c.events[mark:]...)
+		fresh := append([]executor.ExecutorEvent(nil), c.events[mark:]...)
 		c.mu.Unlock()
 		for _, ev := range fresh {
 			if pred(ev) {
@@ -167,7 +97,7 @@ func (c *eventCollector) assertNone(t *testing.T, duration time.Duration, mark i
 	}
 }
 
-func (c *eventCollector) count(pred func(ExecutorEvent) bool) int {
+func (c *eventCollector) count(pred func(executor.ExecutorEvent) bool) int {
 	n := 0
 	for _, ev := range c.snapshot() {
 		if pred(ev) {
@@ -177,12 +107,12 @@ func (c *eventCollector) count(pred func(ExecutorEvent) bool) int {
 	return n
 }
 
-func restartFor(id string) func(ExecutorEvent) bool {
-	return func(ev ExecutorEvent) bool { return ev.Kind == RestartRequested && ev.TargetID == id }
+func restartFor(id string) func(executor.ExecutorEvent) bool {
+	return func(ev executor.ExecutorEvent) bool { return ev.Kind == executor.RestartRequested && ev.TargetID == id }
 }
 
-func recoveryFor(id string) func(ExecutorEvent) bool {
-	return func(ev ExecutorEvent) bool { return ev.Kind == RecoveryObserved && ev.TargetID == id }
+func recoveryFor(id string) func(executor.ExecutorEvent) bool {
+	return func(ev executor.ExecutorEvent) bool { return ev.Kind == executor.RecoveryObserved && ev.TargetID == id }
 }
 
 // startMonitor runs a NodeMonitor and returns its event collector, a cancel
@@ -191,7 +121,7 @@ func recoveryFor(id string) func(ExecutorEvent) bool {
 // result.
 func startMonitor(t *testing.T, cfg MonitorConfig) (*eventCollector, context.CancelFunc, func() error) {
 	t.Helper()
-	events := make(chan ExecutorEvent, 64)
+	events := make(chan executor.ExecutorEvent, 64)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	monitor := NewNodeMonitor(cfg, events, logger)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -220,21 +150,21 @@ func startMonitor(t *testing.T, cfg MonitorConfig) (*eventCollector, context.Can
 	return collector, cancel, wait
 }
 
-func waitForPings(t *testing.T, n *udpNode, want int, timeout time.Duration) {
+func waitForPings(t *testing.T, n *testutil.UDPNode, want int, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		if n.pingCount() >= want {
+		if n.PingCount() >= want {
 			return
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
-	t.Fatalf("timed out waiting for %d pings, got %d", want, n.pingCount())
+	t.Fatalf("timed out waiting for %d pings, got %d", want, n.PingCount())
 }
 
 func TestMonitorSilentNodeDoesNotDelayHealthyNode(t *testing.T) {
-	_, silentAddr := startUDPNode(t, "silent_1", func(*udpNode, uint64, *net.UDPAddr, func(uint64, protocol.NodePong)) {})
-	healthy, healthyAddr := startUDPNode(t, "healthy_1", answeringNode(1))
+	_, silentAddr := testutil.StartUDPNode(t, "silent_1", func(*testutil.UDPNode, uint64, *net.UDPAddr, func(uint64, protocol.NodePong)) {})
+	healthy, healthyAddr := testutil.StartUDPNode(t, "healthy_1", testutil.AnsweringNode(1))
 	cfg := MonitorConfig{
 		Nodes: []NodeTarget{
 			{ID: "silent_1", Role: "silent", Addr: silentAddr},
@@ -248,17 +178,17 @@ func TestMonitorSilentNodeDoesNotDelayHealthyNode(t *testing.T) {
 	collector, _, _ := startMonitor(t, cfg)
 
 	ev := collector.waitFor(t, 3*time.Second, restartFor("silent_1"))
-	if ev.Reason != "down" || ev.TargetKind != TargetNode {
+	if ev.Reason != "down" || ev.TargetKind != executor.TargetNode {
 		t.Fatalf("unexpected restart event: %+v", ev)
 	}
-	pings := healthy.pingCount()
+	pings := healthy.PingCount()
 	if pings < 2 {
 		t.Fatalf("healthy node starved: %d pings when the silent node went down", pings)
 	}
 	mark := collector.len()
 	collector.assertNone(t, 150*time.Millisecond, mark, restartFor("healthy_1"))
-	if healthy.pingCount() < pings+3 {
-		t.Fatalf("healthy node pinging stalled: %d pings before, %d after", pings, healthy.pingCount())
+	if healthy.PingCount() < pings+3 {
+		t.Fatalf("healthy node pinging stalled: %d pings before, %d after", pings, healthy.PingCount())
 	}
 }
 
@@ -266,7 +196,7 @@ func TestMonitorOutOfOrderPongs(t *testing.T) {
 	var mu sync.Mutex
 	var buffered []uint64
 	var count uint64
-	node, addr := startUDPNode(t, "worker_1", func(_ *udpNode, seq uint64, _ *net.UDPAddr, reply func(uint64, protocol.NodePong)) {
+	node, addr := testutil.StartUDPNode(t, "worker_1", func(_ *testutil.UDPNode, seq uint64, _ *net.UDPAddr, reply func(uint64, protocol.NodePong)) {
 		mu.Lock()
 		defer mu.Unlock()
 		buffered = append(buffered, seq)
@@ -291,14 +221,14 @@ func TestMonitorOutOfOrderPongs(t *testing.T) {
 	collector, _, _ := startMonitor(t, cfg)
 
 	waitForPings(t, node, 12, 3*time.Second)
-	if node.replyCount() < 9 {
-		t.Fatalf("expected at least 9 pongs, got %d", node.replyCount())
+	if node.ReplyCount() < 9 {
+		t.Fatalf("expected at least 9 pongs, got %d", node.ReplyCount())
 	}
 	collector.assertNone(t, 100*time.Millisecond, 0, restartFor("worker_1"))
 }
 
 func TestMonitorDropsUnknownAndDuplicateSeq(t *testing.T) {
-	node, addr := startUDPNode(t, "worker_1", func(_ *udpNode, seq uint64, _ *net.UDPAddr, reply func(uint64, protocol.NodePong)) {
+	node, addr := testutil.StartUDPNode(t, "worker_1", func(_ *testutil.UDPNode, seq uint64, _ *net.UDPAddr, reply func(uint64, protocol.NodePong)) {
 		reply(seq, protocol.NodePong{ProcessedCount: 1, Generation: 1})
 		reply(seq, protocol.NodePong{ProcessedCount: 100, Generation: 1})        // stale duplicate seq
 		reply(seq+500000, protocol.NodePong{ProcessedCount: 100, Generation: 1}) // unknown seq
@@ -318,7 +248,7 @@ func TestMonitorDropsUnknownAndDuplicateSeq(t *testing.T) {
 
 func TestMonitorWrongNodeIDPongCountsAsMiss(t *testing.T) {
 	// The node answers every ping but claims a different identity.
-	_, addr := startUDPNode(t, "impostor_1", answeringNode(1))
+	_, addr := testutil.StartUDPNode(t, "impostor_1", testutil.AnsweringNode(1))
 	cfg := MonitorConfig{
 		Nodes:            []NodeTarget{{ID: "worker_1", Role: "worker", Addr: addr}},
 		Interval:         20 * time.Millisecond,
@@ -351,7 +281,7 @@ func TestMonitorDNSFailureCountedAsMiss(t *testing.T) {
 }
 
 func TestMonitorDownEmittedOnce(t *testing.T) {
-	_, addr := startUDPNode(t, "silent_1", func(*udpNode, uint64, *net.UDPAddr, func(uint64, protocol.NodePong)) {})
+	_, addr := testutil.StartUDPNode(t, "silent_1", func(*testutil.UDPNode, uint64, *net.UDPAddr, func(uint64, protocol.NodePong)) {})
 	cfg := MonitorConfig{
 		Nodes:            []NodeTarget{{ID: "silent_1", Role: "silent", Addr: addr}},
 		Interval:         15 * time.Millisecond,
@@ -379,7 +309,7 @@ func TestMonitorRecoveryWithOldAndNewGeneration(t *testing.T) {
 		defer mu.Unlock()
 		respond, generation = r, g
 	}
-	_, addr := startUDPNode(t, "worker_1", func(_ *udpNode, seq uint64, _ *net.UDPAddr, reply func(uint64, protocol.NodePong)) {
+	_, addr := testutil.StartUDPNode(t, "worker_1", func(_ *testutil.UDPNode, seq uint64, _ *net.UDPAddr, reply func(uint64, protocol.NodePong)) {
 		mu.Lock()
 		defer mu.Unlock()
 		if !respond {
@@ -402,8 +332,8 @@ func TestMonitorRecoveryWithOldAndNewGeneration(t *testing.T) {
 
 	// The node answers again with its old generation.
 	set(true, 1)
-	collector.waitFor(t, 3*time.Second, func(e ExecutorEvent) bool {
-		return e.Kind == RecoveryObserved && e.TargetID == "worker_1" && e.Generation == 1
+	collector.waitFor(t, 3*time.Second, func(e executor.ExecutorEvent) bool {
+		return e.Kind == executor.RecoveryObserved && e.TargetID == "worker_1" && e.Generation == 1
 	})
 
 	set(false, 1)
@@ -411,8 +341,8 @@ func TestMonitorRecoveryWithOldAndNewGeneration(t *testing.T) {
 
 	// After the restart the process comes back with a new generation.
 	set(true, 2)
-	collector.waitFor(t, 3*time.Second, func(e ExecutorEvent) bool {
-		return e.Kind == RecoveryObserved && e.TargetID == "worker_1" && e.Generation == 2
+	collector.waitFor(t, 3*time.Second, func(e executor.ExecutorEvent) bool {
+		return e.Kind == executor.RecoveryObserved && e.TargetID == "worker_1" && e.Generation == 2
 	})
 	mark := collector.len()
 	collector.assertNone(t, 100*time.Millisecond, mark, restartFor("worker_1"))
@@ -424,7 +354,7 @@ func TestMonitorRecoveryWithOldAndNewGeneration(t *testing.T) {
 func TestMonitorFastRestartEmitsRecoveryWithoutDownTransition(t *testing.T) {
 	var mu sync.Mutex
 	generation := uint64(1)
-	node, addr := startUDPNode(t, "worker_1", func(_ *udpNode, seq uint64, _ *net.UDPAddr, reply func(uint64, protocol.NodePong)) {
+	node, addr := testutil.StartUDPNode(t, "worker_1", func(_ *testutil.UDPNode, seq uint64, _ *net.UDPAddr, reply func(uint64, protocol.NodePong)) {
 		mu.Lock()
 		g := generation
 		mu.Unlock()
@@ -449,8 +379,8 @@ func TestMonitorFastRestartEmitsRecoveryWithoutDownTransition(t *testing.T) {
 	mu.Lock()
 	generation = 2
 	mu.Unlock()
-	collector.waitFor(t, 3*time.Second, func(e ExecutorEvent) bool {
-		return e.Kind == RecoveryObserved && e.TargetID == "worker_1" && e.Generation == 2
+	collector.waitFor(t, 3*time.Second, func(e executor.ExecutorEvent) bool {
+		return e.Kind == executor.RecoveryObserved && e.TargetID == "worker_1" && e.Generation == 2
 	})
 	if n := collector.count(recoveryFor("worker_1")); n != 1 {
 		t.Fatalf("expected exactly one recovery event, got %d", n)
@@ -458,7 +388,7 @@ func TestMonitorFastRestartEmitsRecoveryWithoutDownTransition(t *testing.T) {
 }
 
 func TestMonitorCancelCleansPendingWaits(t *testing.T) {
-	_, addr := startUDPNode(t, "silent_1", func(*udpNode, uint64, *net.UDPAddr, func(uint64, protocol.NodePong)) {})
+	_, addr := testutil.StartUDPNode(t, "silent_1", func(*testutil.UDPNode, uint64, *net.UDPAddr, func(uint64, protocol.NodePong)) {})
 	cfg := MonitorConfig{
 		Nodes:            []NodeTarget{{ID: "silent_1", Role: "silent", Addr: addr}},
 		Interval:         20 * time.Millisecond,
