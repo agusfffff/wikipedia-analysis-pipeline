@@ -105,6 +105,8 @@ services:
       - ARTICLES_QUEUE=Articles
       - Q1_QUEUE=q1_results
       - Q2_QUEUE=Bio
+      - Q2_RESULTS_QUEUE=q2_results
+      - RESULTS_Q2_QUANTITY=1
       - Q3_QUEUE=Abstract
       - REPLICA_ID=1
     depends_on:
@@ -195,7 +197,6 @@ services:
       - RABBIT_PORT=5672
       - Q2_RESULTS_QUEUE=q2_results
       - RESULTS_EXCHANGE=results
-      - CONTROL_EXCHANGE=q2_control
       - PARSER_QUANTITY=1
       - RESULTS_QUANTITY=1
       - REPLICA_ID=1

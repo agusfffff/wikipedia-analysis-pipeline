@@ -52,29 +52,36 @@ func (c articleClass) String() string {
 }
 
 // sentCounts per destination
-// data of ParsedEOF
+// data of ParsedEOF: Q1 and Bio per replica of results_q1 and results_q2
 type sentCounts struct {
 	Q1       []uint32
-	Bio      uint32
+	Bio      []uint32
 	Abstract uint32
 }
 
 type Parser struct {
 	queues            [ClassCount]middleware.Middleware
+	q2Results         middleware.Middleware
 	log               *batchlog.Log
 	replicaID         int
 	resultsQ1Quantity int
+	resultsQ2Quantity int
 	counts            map[string]*sentCounts
 }
 
-func New(queues [ClassCount]middleware.Middleware, dir string, replicaID, parserQuantity, resultsQ1Quantity int) (*Parser, error) {
+func New(queues [ClassCount]middleware.Middleware, q2Results middleware.Middleware, dir string, replicaID, parserQuantity, resultsQ1Quantity, resultsQ2Quantity int) (*Parser, error) {
 	if resultsQ1Quantity <= 0 {
 		resultsQ1Quantity = 1
 	}
+	if resultsQ2Quantity <= 0 {
+		resultsQ2Quantity = 1
+	}
 	p := &Parser{
 		queues:            queues,
+		q2Results:         q2Results,
 		replicaID:         replicaID,
 		resultsQ1Quantity: resultsQ1Quantity,
+		resultsQ2Quantity: resultsQ2Quantity,
 		counts:            make(map[string]*sentCounts),
 	}
 
@@ -190,7 +197,7 @@ func (p *Parser) count(clientID string, k uint32, mask byte) {
 		m.Q1[shard.Replica(k, p.resultsQ1Quantity)-1]++
 	}
 	if mask&(1<<classBio) != 0 {
-		m.Bio++
+		m.Bio[shard.Replica(k, p.resultsQ2Quantity)-1]++
 	}
 	if mask&(1<<classAbstract) != 0 {
 		m.Abstract++
@@ -200,7 +207,7 @@ func (p *Parser) count(clientID string, k uint32, mask byte) {
 func (p *Parser) sentCountsOf(clientID string) *sentCounts {
 	m, ok := p.counts[clientID]
 	if !ok {
-		m = &sentCounts{Q1: make([]uint32, p.resultsQ1Quantity)}
+		m = &sentCounts{Q1: make([]uint32, p.resultsQ1Quantity), Bio: make([]uint32, p.resultsQ2Quantity)}
 		p.counts[clientID] = m
 	}
 	return m
@@ -252,28 +259,27 @@ func (p *Parser) closeIfComplete(clientID string, res batchlog.Result) error {
 	m := p.sentCountsOf(clientID)
 	slog.Info("client complete, publishing ParsedEOF", "client", clientID, "q1", m.Q1, "bio", m.Bio, "abstract", m.Abstract)
 
-	var q1Total uint32
-	for j, n := range m.Q1 {
-		q1Total += n
-		msg, err := inner.SerializeParsedEOF(clientID, p.replicaID, n, 0, 0)
-		if err != nil {
-			return fmt.Errorf("serializing q1 ParsedEOF: %w", err)
-		}
-		if err := p.queues[classQ1].SendWithKey(*msg, strconv.Itoa(j+1)); err != nil {
-			return fmt.Errorf("publishing q1 ParsedEOF: %w", err)
-		}
+	err := p.sendPerReplica(p.queues[classQ1], m.Q1, func(n uint32) (*middleware.Message, error) {
+		return inner.SerializeParsedEOF(clientID, p.replicaID, n, 0, 0)
+	})
+	if err != nil {
+		return fmt.Errorf("publishing q1 ParsedEOF: %w", err)
+	}
+	err = p.sendPerReplica(p.q2Results, m.Bio, func(n uint32) (*middleware.Message, error) {
+		return inner.SerializeParsedEOF(clientID, p.replicaID, 0, n, 0)
+	})
+	if err != nil {
+		return fmt.Errorf("publishing bio ParsedEOF: %w", err)
 	}
 
-	// TODO(pasos 2 y 3): Q2 and Q3/Q4/Q5 keep the old closure until their
-	// final nodes move to batchlog
-	old, err := inner.SerializeParsedEOF(clientID, p.replicaID, q1Total, m.Bio, m.Abstract)
+	// TODO(paso 3): Q3/Q4/Q5 keep the old closure until their final nodes
+	// move to batchlog
+	old, err := inner.SerializeParsedEOF(clientID, p.replicaID, sum(m.Q1), sum(m.Bio), m.Abstract)
 	if err != nil {
 		return fmt.Errorf("serializing ParsedEOF: %w", err)
 	}
-	for _, class := range []articleClass{classBio, classAbstract} {
-		if err := p.queues[class].SendWithKey(*old, "1"); err != nil {
-			return fmt.Errorf("publishing %s ParsedEOF: %w", class, err)
-		}
+	if err := p.queues[classAbstract].SendWithKey(*old, "1"); err != nil {
+		return fmt.Errorf("publishing abstract ParsedEOF: %w", err)
 	}
 
 	if err := p.log.Finish(clientID); err != nil {
@@ -281,6 +287,29 @@ func (p *Parser) closeIfComplete(clientID string, res batchlog.Result) error {
 	}
 	delete(p.counts, clientID)
 	return nil
+}
+
+// one ParsedEOF per replica j of a final node, with what it got (counts[j-1]),
+// routed by j
+func (p *Parser) sendPerReplica(queue middleware.Middleware, counts []uint32, eof func(n uint32) (*middleware.Message, error)) error {
+	for j, n := range counts {
+		msg, err := eof(n)
+		if err != nil {
+			return err
+		}
+		if err := queue.SendWithKey(*msg, strconv.Itoa(j+1)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func sum(counts []uint32) uint32 {
+	var total uint32
+	for _, n := range counts {
+		total += n
+	}
+	return total
 }
 
 // forwards the abort to every destination and finishes the client. forwarding

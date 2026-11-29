@@ -29,7 +29,7 @@ func runWithCrash(t *testing.T, msgs []middleware.Message, q1 middleware.Middlew
 	t.Helper()
 	dir := t.TempDir()
 	open := func() *Parser {
-		p, err := New([ClassCount]middleware.Middleware{q1, middlewaretest.New(), middlewaretest.New()}, dir, 1, 1, 2)
+		p, err := New([ClassCount]middleware.Middleware{q1, middlewaretest.New(), middlewaretest.New()}, middlewaretest.New(), dir, 1, 1, 2, 1)
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}

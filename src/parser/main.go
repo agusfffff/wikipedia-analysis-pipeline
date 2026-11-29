@@ -21,8 +21,10 @@ type Config struct {
 	Q1Queue           string
 	Q2Queue           string
 	Q3Queue           string
+	Q2ResultsQueue    string
 	ParserQuantity    int
 	ResultsQ1Quantity int
+	ResultsQ2Quantity int
 }
 
 func loadConfig() (Config, error) {
@@ -61,6 +63,11 @@ func loadConfig() (Config, error) {
 		return Config{}, errors.New("Q3_QUEUE environment variable is required")
 	}
 
+	q2ResultsQueue := os.Getenv("Q2_RESULTS_QUEUE")
+	if q2ResultsQueue == "" {
+		return Config{}, errors.New("Q2_RESULTS_QUEUE environment variable is required")
+	}
+
 	parserQty := 1
 	if v := os.Getenv("PARSER_QUANTITY"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
@@ -74,6 +81,13 @@ func loadConfig() (Config, error) {
 		}
 	}
 
+	resultsQ2Qty := 1
+	if v := os.Getenv("RESULTS_Q2_QUANTITY"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			resultsQ2Qty = n
+		}
+	}
+
 	return Config{
 		Id:                id,
 		MomHost:           momHost,
@@ -82,8 +96,10 @@ func loadConfig() (Config, error) {
 		Q1Queue:           q1Queue,
 		Q2Queue:           q2Queue,
 		Q3Queue:           q3Queue,
+		Q2ResultsQueue:    q2ResultsQueue,
 		ParserQuantity:    parserQty,
 		ResultsQ1Quantity: resultsQ1Qty,
+		ResultsQ2Quantity: resultsQ2Qty,
 	}, nil
 }
 
@@ -142,7 +158,16 @@ func run() int {
 		defer q.Close()
 	}
 
-	p, err := parser.New(queues, state.ResolveDir("parser", config.Id), config.Id, config.ParserQuantity, config.ResultsQ1Quantity)
+	// results_q2's input exchange, routed by replica: the parser sends there
+	// the ParsedEOF of each results_q2 replica
+	q2Results, err := middleware.CreateExchangeMiddleware(config.Q2ResultsQueue, nil, middleware.ConnSettings{Hostname: config.MomHost, Port: config.MomPort})
+	if err != nil {
+		slog.Error("While creating results_q2 middleware", "err", err)
+		return 1
+	}
+	defer q2Results.Close()
+
+	p, err := parser.New(queues, q2Results, state.ResolveDir("parser", config.Id), config.Id, config.ParserQuantity, config.ResultsQ1Quantity, config.ResultsQ2Quantity)
 	if err != nil {
 		slog.Error("While loading parser state", "err", err)
 		return 1

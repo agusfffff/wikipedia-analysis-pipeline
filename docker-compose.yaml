@@ -388,6 +388,8 @@ services:
       - ARTICLES_QUEUE=Articles
       - Q1_QUEUE=q1_results
       - Q2_QUEUE=Bio
+      - Q2_RESULTS_QUEUE=q2_results
+      - RESULTS_Q2_QUANTITY=3
       - Q3_QUEUE=Abstract
       - PARSER_QUANTITY=3
       - RESULTS_Q1_QUANTITY=3
@@ -414,6 +416,8 @@ services:
       - ARTICLES_QUEUE=Articles
       - Q1_QUEUE=q1_results
       - Q2_QUEUE=Bio
+      - Q2_RESULTS_QUEUE=q2_results
+      - RESULTS_Q2_QUANTITY=3
       - Q3_QUEUE=Abstract
       - PARSER_QUANTITY=3
       - RESULTS_Q1_QUANTITY=3
@@ -440,6 +444,8 @@ services:
       - ARTICLES_QUEUE=Articles
       - Q1_QUEUE=q1_results
       - Q2_QUEUE=Bio
+      - Q2_RESULTS_QUEUE=q2_results
+      - RESULTS_Q2_QUANTITY=3
       - Q3_QUEUE=Abstract
       - PARSER_QUANTITY=3
       - RESULTS_Q1_QUANTITY=3
@@ -699,7 +705,6 @@ services:
       - STATE_DIR=/var/lib/tp-state
       - Q2_RESULTS_QUEUE=q2_results
       - RESULTS_EXCHANGE=results
-      - CONTROL_EXCHANGE=q2_control
       - PARSER_QUANTITY=3
       - RESULTS_QUANTITY=3
       - REPLICA_ID=1
@@ -724,7 +729,6 @@ services:
       - STATE_DIR=/var/lib/tp-state
       - Q2_RESULTS_QUEUE=q2_results
       - RESULTS_EXCHANGE=results
-      - CONTROL_EXCHANGE=q2_control
       - PARSER_QUANTITY=3
       - RESULTS_QUANTITY=3
       - REPLICA_ID=2
@@ -749,7 +753,6 @@ services:
       - STATE_DIR=/var/lib/tp-state
       - Q2_RESULTS_QUEUE=q2_results
       - RESULTS_EXCHANGE=results
-      - CONTROL_EXCHANGE=q2_control
       - PARSER_QUANTITY=3
       - RESULTS_QUANTITY=3
       - REPLICA_ID=3

@@ -12,7 +12,7 @@ Cada variable define cuantas instancias de ese nodo se crean; todas las
 etapas stateful reciben ademas la cantidad de sus productores upstream para
 la coordinacion de EOF (stagesync):
   - results_q1 espera PARSER_QUANTITY closure reports
-  - results_q2 espera PARSER_QUANTITY closure reports (reenviados por el downloader)
+  - results_q2 espera PARSER_QUANTITY closure reports (el parser los manda directo)
   - los top20_reducer esperan SUM_Q4_QUANTITY
   - top20_joiner espera PARTITIONS_R parciales y reparte por TOP20_JOINER_QUANTITY
   - sum_q5 espera COUNT_WORDS_QUANTITY EOFs y reparte entre AVG_JOINER_QUANTITY joiners
@@ -217,8 +217,10 @@ def build_services(cfg):
             "Q1_QUEUE=q1_results",
             "Q2_QUEUE=Bio",
             "Q3_QUEUE=Abstract",
+            "Q2_RESULTS_QUEUE=q2_results",
             f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             f"RESULTS_Q1_QUANTITY={cfg['RESULTS_Q1_QUANTITY']}",
+            f"RESULTS_Q2_QUANTITY={cfg['RESULTS_Q2_QUANTITY']}",
             f"REPLICA_ID={i}",
         ])
 
@@ -259,7 +261,6 @@ def build_services(cfg):
         services[f"results_q2_{i}"] = node("results_q2", RABBIT_ENV + [
             "Q2_RESULTS_QUEUE=q2_results",
             "RESULTS_EXCHANGE=results",
-            "CONTROL_EXCHANGE=q2_control",
             f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             f"RESULTS_QUANTITY={cfg['RESULTS_Q2_QUANTITY']}",
             f"REPLICA_ID={i}",

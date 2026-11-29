@@ -98,21 +98,28 @@ func article(date, lang, sections, abstract string) model.Article {
 var (
 	onlyQ1       = article("2020-01-01", "en", `[]`, "")
 	onlyAbstract = article("2021-06-15", "en", `[]`, "abs")
+	onlyBio      = article("2020-01-01", "fr", `[{"name":"Biographie"}]`, "")
 	allClasses   = article("2020-01-01", "en", `[{"name":"Biography"}]`, "abs")
 )
 
+// q2results: results_q2's input, where the parser sends its ParsedEOF
 type queues struct {
-	q1, bio, abstract *middlewaretest.FakeMiddleware
+	q1, bio, abstract, q2results *middlewaretest.FakeMiddleware
 }
 
 func newQueues() queues {
-	return queues{middlewaretest.New(), middlewaretest.New(), middlewaretest.New()}
+	return queues{middlewaretest.New(), middlewaretest.New(), middlewaretest.New(), middlewaretest.New()}
 }
 
-// parser replica 1 of 1 whose log lives in dir
+// parser replica 1 of 1 whose log lives in dir, with 1 results_q2 replica
 func newParser(t *testing.T, dir string, q queues, resultsQ1 int) *Parser {
 	t.Helper()
-	p, err := New([ClassCount]middleware.Middleware{q.q1, q.bio, q.abstract}, dir, 1, 1, resultsQ1)
+	return newParserWithQ2(t, dir, q, resultsQ1, 1)
+}
+
+func newParserWithQ2(t *testing.T, dir string, q queues, resultsQ1, resultsQ2 int) *Parser {
+	t.Helper()
+	p, err := New([ClassCount]middleware.Middleware{q.q1, q.bio, q.abstract}, q.q2results, dir, 1, 1, resultsQ1, resultsQ2)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -149,7 +156,7 @@ func process(t *testing.T, p *Parser, msgs ...middleware.Message) {
 }
 
 type parsedEOF struct {
-	key                string
+	key               string
 	q1, bio, abstract uint32
 }
 
@@ -251,17 +258,57 @@ func TestBatchesWithoutQ1DoNotCount(t *testing.T) {
 	}
 }
 
-func TestSendsTheTotalsToBioAndAbstract(t *testing.T) {
+func TestSendsTheTotalsToAbstract(t *testing.T) {
 	q := newQueues()
 	p := newParser(t, t.TempDir(), q, 1)
 
 	process(t, p, batch(t, "c1", 1, allClasses), batch(t, "c1", 2, onlyAbstract), gatewayEOF(t, "c1", 2))
 
 	want := parsedEOF{"1", 1, 1, 2}
-	for name, fake := range map[string]*middlewaretest.FakeMiddleware{"bio": q.bio, "abstract": q.abstract} {
-		if eofs := parsedEOFs(t, fake); len(eofs) != 1 || eofs[0] != want {
-			t.Errorf("%s ParsedEOF = %+v, want %+v", name, eofs, want)
-		}
+	if eofs := parsedEOFs(t, q.abstract); len(eofs) != 1 || eofs[0] != want {
+		t.Errorf("abstract ParsedEOF = %+v, want %+v", eofs, want)
+	}
+}
+
+func TestClosesWithWhatEachResultsQ2ReplicaGot(t *testing.T) {
+	q := newQueues()
+	p := newParserWithQ2(t, t.TempDir(), q, 1, 2)
+
+	// k 1 and 3 go to replica 1, k 2 to replica 2
+	process(t, p,
+		batch(t, "c1", 1, onlyBio),
+		batch(t, "c1", 2, onlyBio),
+		batch(t, "c1", 3, onlyBio),
+		gatewayEOF(t, "c1", 3))
+
+	eofs := parsedEOFs(t, q.q2results)
+	if len(eofs) != 2 || eofs[0] != (parsedEOF{"1", 0, 2, 0}) || eofs[1] != (parsedEOF{"2", 0, 1, 0}) {
+		t.Errorf("Q2 ParsedEOF = %+v, want replica 1 with 2 and replica 2 with 1", eofs)
+	}
+}
+
+// results_q2 waits for every parser: a replica without bio still needs its
+// ParsedEOF, or it never closes
+func TestResultsQ2ReplicaWithoutBioStillGetsItsParsedEOF(t *testing.T) {
+	q := newQueues()
+	p := newParserWithQ2(t, t.TempDir(), q, 1, 2)
+
+	process(t, p, batch(t, "c1", 1, onlyQ1), gatewayEOF(t, "c1", 1))
+
+	eofs := parsedEOFs(t, q.q2results)
+	if len(eofs) != 2 || eofs[0] != (parsedEOF{"1", 0, 0, 0}) || eofs[1] != (parsedEOF{"2", 0, 0, 0}) {
+		t.Errorf("Q2 ParsedEOF = %+v, want bio = 0 for replicas 1 and 2", eofs)
+	}
+}
+
+func TestBioParsedEOFDoesNotGoThroughTheDownloader(t *testing.T) {
+	q := newQueues()
+	p := newParser(t, t.TempDir(), q, 1)
+
+	process(t, p, batch(t, "c1", 1, onlyBio), gatewayEOF(t, "c1", 1))
+
+	if eofs := parsedEOFs(t, q.bio); len(eofs) != 0 {
+		t.Errorf("ParsedEOF sent to the bio queue: %+v", eofs)
 	}
 }
 
@@ -321,6 +368,21 @@ func TestCountsSurviveARestart(t *testing.T) {
 
 	if eofs := parsedEOFs(t, q.q1); len(eofs) != 1 || eofs[0].q1 != 1 {
 		t.Errorf("Q1 ParsedEOF after restart = %+v, want q1 = 1", eofs)
+	}
+}
+
+func TestBioCountsSurviveARestart(t *testing.T) {
+	dir := t.TempDir()
+	first := newParser(t, dir, newQueues(), 1)
+	process(t, first, batch(t, "c1", 1, onlyBio))
+	_ = first.log.Close()
+
+	q := newQueues()
+	second := newParser(t, dir, q, 1)
+	process(t, second, gatewayEOF(t, "c1", 1))
+
+	if eofs := parsedEOFs(t, q.q2results); len(eofs) != 1 || eofs[0].bio != 1 {
+		t.Errorf("Q2 ParsedEOF after restart = %+v, want bio = 1", eofs)
 	}
 }
 
