@@ -1,11 +1,17 @@
 SCENARIO ?= 1
 
-.PHONY: all up down logs build switch gen clean ps chaos-kill
+.PHONY: all up up-infra up-clients down logs build switch gen clean ps chaos-kill watch-failures
 
 all: build
 
 up:
 	docker compose up -d --build
+
+up-infra:
+	@docker compose config --services | grep -v '^client_' | xargs docker compose up -d
+
+up-clients:
+	docker compose up -d client_1 client_2 client_3
 
 down:
 	docker compose down -v --remove-orphans
@@ -37,6 +43,9 @@ chaos-kill:
 		exit 1; \
 	fi
 	docker compose exec chaos_monkey /app/chaos_monkey kill $(TARGET)
+
+watch-failures:
+	@./scripts/watch_failures.sh $(SINCE)
 
 clean:
 	docker compose down -v --remove-orphans
