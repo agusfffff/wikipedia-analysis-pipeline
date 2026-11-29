@@ -79,8 +79,8 @@ func validType(t Type) bool {
 // EncodePing serializes a Ping as magic, type and big-endian fields.
 func EncodePing(p Ping) []byte {
 	w := binio.NewWriter()
-	w.WriteByte(MsgWatchdogByte)
-	w.WriteByte(byte(PingType))
+	w.WriteUint8(MsgWatchdogByte)
+	w.WriteUint8(byte(PingType))
 	w.WriteUint64(p.Seq)
 	w.WriteUint32(p.SenderID)
 	return w.Bytes()
@@ -99,8 +99,8 @@ func DecodePing(data []byte) (Ping, error) {
 // EncodePong serializes a Pong as magic, type and big-endian fields.
 func EncodePong(p Pong) []byte {
 	w := binio.NewWriter()
-	w.WriteByte(MsgWatchdogByte)
-	w.WriteByte(byte(PongType))
+	w.WriteUint8(MsgWatchdogByte)
+	w.WriteUint8(byte(PongType))
 	w.WriteUint64(p.Seq)
 	w.WriteUint32(p.SenderID)
 	w.WriteUint64(p.Generation)
@@ -126,8 +126,8 @@ func DecodePong(data []byte) (Pong, error) {
 // EncodeControl serializes a Control as magic, type and from_id.
 func EncodeControl(c Control) []byte {
 	w := binio.NewWriter()
-	w.WriteByte(MsgWatchdogByte)
-	w.WriteByte(byte(c.Type))
+	w.WriteUint8(MsgWatchdogByte)
+	w.WriteUint8(byte(c.Type))
 	w.WriteUint32(c.FromID)
 	return w.Bytes()
 }
@@ -148,8 +148,8 @@ func DecodeControl(data []byte) (Control, error) {
 // EncodeHello serializes a Hello as magic, type and big-endian fields.
 func EncodeHello(h Hello) []byte {
 	w := binio.NewWriter()
-	w.WriteByte(MsgWatchdogByte)
-	w.WriteByte(byte(HelloType))
+	w.WriteUint8(MsgWatchdogByte)
+	w.WriteUint8(byte(HelloType))
 	w.WriteUint32(h.FromID)
 	w.WriteUint64(h.Generation)
 	return w.Bytes()
@@ -168,8 +168,8 @@ func DecodeHello(data []byte) (Hello, error) {
 // EncodeNodePing serializes a NodePing as magic, PingType and big-endian fields.
 func EncodeNodePing(p NodePing) []byte {
 	w := binio.NewWriter()
-	w.WriteByte(MsgWatchdogByte)
-	w.WriteByte(byte(PingType))
+	w.WriteUint8(MsgWatchdogByte)
+	w.WriteUint8(byte(PingType))
 	w.WriteUint64(p.Seq)
 	return w.Bytes()
 }
@@ -187,8 +187,8 @@ func DecodeNodePing(data []byte) (NodePing, error) {
 // EncodeNodePong serializes a NodePong as magic, PongType and big-endian fields.
 func EncodeNodePong(p NodePong) []byte {
 	w := binio.NewWriter()
-	w.WriteByte(MsgWatchdogByte)
-	w.WriteByte(byte(PongType))
+	w.WriteUint8(MsgWatchdogByte)
+	w.WriteUint8(byte(PongType))
 	w.WriteUint64(p.Seq)
 	w.WriteString(p.NodeID)
 	w.WriteUint64(p.ProcessedCount)
@@ -256,7 +256,7 @@ func newHeaderReader(data []byte, wantType Type) (Type, *binio.Reader, error) {
 	if err := r.ExpectByte(MsgWatchdogByte); err != nil {
 		return 0, nil, fmt.Errorf("bad datagram magic: %w", err)
 	}
-	gotType := Type(r.ReadByte())
+	gotType := Type(r.ReadUint8())
 	if err := r.Err(); err != nil {
 		return 0, nil, err
 	}

@@ -12,14 +12,14 @@ func TestRemaining(t *testing.T) {
 		t.Fatalf("fresh reader Remaining = %d, want 4", got)
 	}
 
-	r.ReadByte()
-	r.ReadByte()
+	r.ReadUint8()
+	r.ReadUint8()
 	if got := r.Remaining(); got != 2 {
 		t.Fatalf("partially consumed Remaining = %d, want 2", got)
 	}
 
-	r.ReadByte()
-	r.ReadByte()
+	r.ReadUint8()
+	r.ReadUint8()
 	if got := r.Remaining(); got != 0 {
 		t.Fatalf("fully consumed Remaining = %d, want 0", got)
 	}

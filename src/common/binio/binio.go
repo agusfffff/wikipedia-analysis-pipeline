@@ -21,7 +21,7 @@ func (w *Writer) Bytes() []byte {
 	return w.buf
 }
 
-func (w *Writer) WriteByte(b byte) {
+func (w *Writer) WriteUint8(b byte) {
 	w.buf = append(w.buf, b)
 }
 
@@ -123,7 +123,7 @@ func (r *Reader) Remaining() int {
 }
 
 func (r *Reader) ExpectByte(expected byte) error {
-	b := r.ReadByte()
+	b := r.ReadUint8()
 	if r.err != nil {
 		return r.err
 	}
@@ -134,7 +134,7 @@ func (r *Reader) ExpectByte(expected byte) error {
 	return nil
 }
 
-func (r *Reader) ReadByte() byte {
+func (r *Reader) ReadUint8() byte {
 	if r.err != nil {
 		return 0
 	}
@@ -148,7 +148,7 @@ func (r *Reader) ReadByte() byte {
 }
 
 func (r *Reader) ReadBool() bool {
-	return r.ReadByte() != 0
+	return r.ReadUint8() != 0
 }
 
 func (r *Reader) ReadUint32() uint32 {
