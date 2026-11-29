@@ -2,10 +2,9 @@ package watchdog
 
 import (
 	"context"
+	"errors"
 	"log/slog"
-	"net"
 	"sort"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -26,10 +25,18 @@ const (
 	reasonCoordinatorDown = "coordinator_down"
 )
 
-const (
-	maxControlTimeout = 2 * time.Second
-	channelCapacity   = 16
-)
+const channelCapacity = 16
+
+// errControlsClosed signals that the control stream feeding the election
+// dried up (the mesh shut down) while the context was still alive.
+var errControlsClosed = errors.New("control stream closed")
+
+// ControlSender delivers one control message to a peer, reporting whether it
+// was accepted. PeerMesh implements it: sends fail while the peer is
+// disconnected and never block the caller.
+type ControlSender interface {
+	Send(context.Context, int, protocol.Control) bool
+}
 
 // timerPhase identifies what a timer expiry means to the owner loop.
 type timerPhase int
@@ -41,51 +48,42 @@ const (
 	phaseWaitCoordinator
 )
 
-// Election runs the bully protocol over TCP. A single owner goroutine (the
-// Run loop) holds every mutable piece of election state; Leader is an atomic
-// snapshot for external readers. The listener accepts one connection per
-// message, and outbound dials run in their own goroutines so the owner loop
-// never blocks on the network.
+// Election runs the bully protocol over the persistent TCP peer mesh. A
+// single owner goroutine (the Run loop) holds every mutable piece of election
+// state and the phase is the only representation of it; Leader is an atomic
+// snapshot for external readers. Inbound controls arrive on the channel
+// passed to Run (the mesh's Controls) and outbound sends go through the
+// ControlSender, so this type never touches the network directly.
 type Election struct {
-	id              int
-	peers           map[int]string
-	listener        net.Listener
-	electionTimeout time.Duration
-	observerPeriod  time.Duration
-	controlTimeout  time.Duration
-	logger          *slog.Logger
+	id     int
+	peers  map[int]string
+	sender ControlSender
+	cfg    ElectionConfig
+	logger *slog.Logger
 
 	leader atomic.Int64
 
-	inbox         chan protocol.Control
-	notifyDown    chan int
-	notifyUp      chan int
+	events        chan ConnectivityEvent
 	leaderChanges chan LeaderChange
 
-	wg sync.WaitGroup
+	ctx  context.Context
+	done chan struct{}
 }
 
-func NewElection(id int, listener net.Listener, peers map[int]string,
-	electionTimeout, observerPeriod time.Duration, logger *slog.Logger) *Election {
+func NewElection(id int, peers map[int]string, sender ControlSender,
+	cfg ElectionConfig, logger *slog.Logger) *Election {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	controlTimeout := electionTimeout
-	if controlTimeout <= 0 || controlTimeout > maxControlTimeout {
-		controlTimeout = maxControlTimeout
-	}
 	return &Election{
-		id:              id,
-		peers:           peers,
-		listener:        listener,
-		electionTimeout: electionTimeout,
-		observerPeriod:  observerPeriod,
-		controlTimeout:  controlTimeout,
-		logger:          logger.With("wd_id", id),
-		inbox:           make(chan protocol.Control, channelCapacity),
-		notifyDown:      make(chan int, channelCapacity),
-		notifyUp:        make(chan int, channelCapacity),
-		leaderChanges:   make(chan LeaderChange, channelCapacity),
+		id:            id,
+		peers:         peers,
+		sender:        sender,
+		cfg:           cfg,
+		logger:        logger.With("wd_id", id),
+		events:        make(chan ConnectivityEvent, channelCapacity),
+		leaderChanges: make(chan LeaderChange, channelCapacity),
+		done:          make(chan struct{}),
 	}
 }
 
@@ -100,29 +98,28 @@ func (e *Election) LeaderChanges() <-chan LeaderChange {
 	return e.leaderChanges
 }
 
-// NotifyCoordinatorDown reports that a heartbeat deemed the given peer down.
-// Avisos se coalescen en un canal acotado: si está lleno, el aviso nuevo se
-// descarta porque ya hay uno pendiente.
-func (e *Election) NotifyCoordinatorDown(peerID int) {
+// NotifyPeerEvent reports a peer connectivity transition (ConnectivityDown or
+// ConnectivityUp) to the owner loop. The send is cancellable through ctx,
+// reports false once the election has stopped and never drops the event on a
+// full queue: it blocks until delivered or cancelled.
+func (e *Election) NotifyPeerEvent(ctx context.Context, event ConnectivityEvent) bool {
 	select {
-	case e.notifyDown <- peerID:
+	case <-e.done:
+		return false
 	default:
+	}
+	select {
+	case e.events <- event:
+		return true
+	case <-e.done:
+		return false
+	case <-ctx.Done():
+		return false
 	}
 }
 
-// NotifyPeerUp reports that a heartbeat deemed the given peer recovered. El
-// líder vigente reenvía COORDINATOR a ese peer para que conozca al
-// coordinador sin iniciar una elección.
-func (e *Election) NotifyPeerUp(peerID int) {
-	select {
-	case e.notifyUp <- peerID:
-	default:
-	}
-}
-
-func (e *Election) Run(ctx context.Context) error {
-	e.wg.Add(1)
-	go e.acceptLoop(ctx)
+func (e *Election) Run(ctx context.Context, controls <-chan protocol.Control) error {
+	e.ctx = ctx
 
 	state := electionState{e: e, timer: time.NewTimer(time.Hour), down: make(map[int]bool)}
 	if !state.timer.Stop() {
@@ -130,27 +127,30 @@ func (e *Election) Run(ctx context.Context) error {
 	}
 	state.enterObserver()
 
-	err := state.run(ctx)
+	err := state.run(ctx, controls)
 
-	e.listener.Close()
 	state.stopTimer()
-	e.wg.Wait()
 	close(e.leaderChanges)
+	close(e.done)
 	return err
 }
 
 // run is the owner loop: the only place that mutates election state.
-func (s *electionState) run(ctx context.Context) error {
+func (s *electionState) run(ctx context.Context, controls <-chan protocol.Control) error {
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case msg := <-s.e.inbox:
+		case msg, ok := <-controls:
+			if !ok {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return errControlsClosed
+			}
 			s.handleControl(msg)
-		case peerID := <-s.e.notifyDown:
-			s.handleCoordinatorDown(peerID)
-		case peerID := <-s.e.notifyUp:
-			s.handlePeerUp(peerID)
+		case ev := <-s.e.events:
+			s.handlePeerEvent(ev)
 		case <-s.timer.C:
 			s.handleTimerExpiry()
 		}
@@ -162,15 +162,12 @@ type electionState struct {
 	timer *time.Timer
 	phase timerPhase
 
-	observer       bool
-	electionActive bool
-	okReceived     bool
-	lastReason     string
+	lastReason string
 
-	// down marca los peers reportados caídos por heartbeats. Un mensaje de
-	// control de un peer marcado se rechaza: como PeerDown se emite una sola
-	// vez por caída, aceptarlo de nuevo dejaría al cluster atado a un líder
-	// muerto. El marcador se limpia con NotifyPeerUp.
+	// down marca los peers reportados caídos por el mesh. Un mensaje de
+	// control de un peer marcado se rechaza: como ConnectivityDown se emite
+	// una sola vez por caída, aceptarlo de nuevo dejaría al cluster atado a
+	// un líder muerto. El marcador se limpia con ConnectivityUp.
 	down map[int]bool
 
 	// lastLeader recuerda el último coordinador no nulo, para que el cambio
@@ -178,17 +175,33 @@ type electionState struct {
 	lastLeader int
 }
 
+func (s *electionState) observing() bool {
+	return s.phase == phaseObserver
+}
+
+func (s *electionState) electionActive() bool {
+	return s.phase == phaseWaitOK || s.phase == phaseWaitCoordinator
+}
+
+func (s *electionState) handlePeerEvent(ev ConnectivityEvent) {
+	switch ev.Kind {
+	case ConnectivityDown:
+		s.handleCoordinatorDown(ev.PeerID)
+	case ConnectivityUp:
+		s.handlePeerUp(ev.PeerID)
+	}
+}
+
 // enterObserver arranca el período de observación anti-flap: no se lanza
 // elección hasta que venza el período o llegue un COORDINATOR.
 func (s *electionState) enterObserver() {
-	s.observer = true
-	if s.e.observerPeriod <= 0 {
+	if s.e.cfg.ObserverPeriod <= 0 {
 		s.startElection(reasonStartup)
 		return
 	}
 	s.e.logger.Info("rejoin observer period started",
-		eventAttr, "WD_REJOIN_OBSERVER", "period", s.e.observerPeriod)
-	s.scheduleTimer(s.e.observerPeriod, phaseObserver)
+		eventAttr, "WD_REJOIN_OBSERVER", "period", s.e.cfg.ObserverPeriod)
+	s.scheduleTimer(s.e.cfg.ObserverPeriod, phaseObserver)
 }
 
 func (s *electionState) scheduleTimer(d time.Duration, phase timerPhase) {
@@ -225,13 +238,10 @@ func (s *electionState) handleTimerExpiry() {
 
 // startElection launches an election unless one is already active.
 func (s *electionState) startElection(reason string) {
-	if s.electionActive {
+	if s.electionActive() {
 		return
 	}
 	s.lastReason = reason
-	s.observer = false
-	s.electionActive = true
-	s.okReceived = false
 	s.e.logger.Info("election started",
 		eventAttr, "WD_ELECTION_STARTED", "reason", reason, "initiator", s.e.id)
 
@@ -244,20 +254,18 @@ func (s *electionState) startElection(reason string) {
 	for _, peerID := range higher {
 		s.e.sendControl(peerID, msg)
 	}
-	s.scheduleTimer(s.e.electionTimeout, phaseWaitOK)
+	s.scheduleTimer(s.e.cfg.Timeout, phaseWaitOK)
 }
 
 // restartElection re-runs the last election after waiting in vain for a
 // COORDINATOR from a higher peer that answered OK.
 func (s *electionState) restartElection() {
-	s.electionActive = false
+	s.stopTimer()
 	s.startElection(s.lastReason)
 }
 
 // becomeLeader proclaims self coordinator and announces it to every peer.
 func (s *electionState) becomeLeader() {
-	s.electionActive = false
-	s.okReceived = false
 	s.stopTimer()
 
 	msg := protocol.Control{Type: protocol.CoordinatorType, FromID: uint32(s.e.id)}
@@ -297,7 +305,7 @@ func (s *electionState) handleElection(fromID int) {
 	s.e.logger.Info("ok sent to lower candidate",
 		eventAttr, "WD_ELECTION_OK_SENT", "to_id", fromID)
 
-	if s.observer || s.electionActive {
+	if s.observing() || s.electionActive() {
 		return
 	}
 	s.startElection(reasonElectionRecv)
@@ -307,13 +315,12 @@ func (s *electionState) handleElection(fromID int) {
 // OK timer stops and a COORDINATOR timer starts. OKs duplicados, de un peer
 // marcado caído o fuera de elección no reinician timers.
 func (s *electionState) handleOK(fromID int) {
-	if s.down[fromID] || fromID <= s.e.id || !s.electionActive || s.okReceived {
+	if s.down[fromID] || fromID <= s.e.id || s.phase != phaseWaitOK {
 		return
 	}
-	s.okReceived = true
 	s.e.logger.Info("ok received from higher peer",
 		eventAttr, "WD_ELECTION_OK_RECV", "from_id", fromID)
-	s.scheduleTimer(s.e.electionTimeout, phaseWaitCoordinator)
+	s.scheduleTimer(s.e.cfg.Timeout, phaseWaitCoordinator)
 }
 
 // handleCoordinator applies an announcement from fromID. Un COORDINATOR de
@@ -327,23 +334,18 @@ func (s *electionState) handleCoordinator(fromID int) {
 	}
 	leader := s.e.Leader()
 	switch {
-	case s.observer || leader == 0 || fromID > leader:
+	case s.observing() || leader == 0 || fromID > leader:
 		s.acceptLeader(fromID)
 	case fromID == leader:
-		s.electionActive = false
-		s.okReceived = false
 		s.stopTimer()
 	default:
-		if !s.electionActive {
+		if !s.electionActive() {
 			s.startElection(reasonCoordinatorDown)
 		}
 	}
 }
 
 func (s *electionState) acceptLeader(fromID int) {
-	s.observer = false
-	s.electionActive = false
-	s.okReceived = false
 	s.stopTimer()
 	s.e.logger.Info("coordinator announced",
 		eventAttr, "WD_COORDINATOR_ANNOUNCED", "leader_id", fromID)
@@ -351,16 +353,16 @@ func (s *electionState) acceptLeader(fromID int) {
 }
 
 // handleCoordinatorDown marca al peer como caído y, si era el líder,
-// limpia el líder y re-elege (salvo en observador o con elección activa).
-// Se marca siempre: NotifyCoordinatorDown se llama por cada PeerDown, no
-// solo por el líder.
+// limpia al líder y re-elege (salvo en observador o con elección activa).
+// Se marca siempre: ConnectivityDown se emite por cada caída, no solo por
+// la del líder.
 func (s *electionState) handleCoordinatorDown(peerID int) {
 	s.down[peerID] = true
 	if peerID != s.e.Leader() {
 		return
 	}
 	s.setLeader(0)
-	if s.observer || s.electionActive {
+	if s.observing() || s.electionActive() {
 		return
 	}
 	s.startElection(reasonCoordinatorDown)
@@ -382,8 +384,9 @@ func (s *electionState) handlePeerUp(peerID int) {
 
 // setLeader publishes a new coordinator. Clearing the leader (0) never
 // emits a change, but remembers the outgoing coordinator so the next
-// change reports it as OldLeader; a new coordinator emits one without
-// blocking the loop.
+// change reports it as OldLeader; a new coordinator is delivered blocking
+// with a cancellable send, so a change is never lost behind a slow
+// consumer.
 func (s *electionState) setLeader(newLeader int) {
 	oldLeader := s.e.Leader()
 	if oldLeader == newLeader {
@@ -401,11 +404,13 @@ func (s *electionState) setLeader(newLeader int) {
 	if oldLeader == 0 {
 		change.OldLeader = s.lastLeader
 	}
+	ctx := s.e.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	select {
 	case s.e.leaderChanges <- change:
-	default:
-		s.e.logger.Warn("leader change dropped, consumer slow",
-			"old_leader", oldLeader, "new_leader", newLeader)
+	case <-ctx.Done():
 	}
 }
 
@@ -414,69 +419,17 @@ func (s *electionState) knownPeer(peerID int) bool {
 	return ok
 }
 
-// acceptLoop accepts one connection per control message until the listener
-// is closed on shutdown.
-func (e *Election) acceptLoop(ctx context.Context) {
-	defer e.wg.Done()
-	for {
-		conn, err := e.listener.Accept()
-		if err != nil {
-			return
-		}
-		e.wg.Add(1)
-		go e.handleConn(ctx, conn)
-	}
-}
-
-// handleConn reads a single frame from a fresh connection and enqueues the
-// decoded control message. Frames truncados o inválidos se descartan.
-func (e *Election) handleConn(ctx context.Context, conn net.Conn) {
-	defer e.wg.Done()
-	defer conn.Close()
-
-	if err := conn.SetReadDeadline(time.Now().Add(e.controlTimeout)); err != nil {
-		return
-	}
-	payload, err := protocol.ReadFrame(conn)
-	if err != nil {
-		e.logger.Debug("dropping unreadable control frame", "err", err)
-		return
-	}
-	msg, err := protocol.DecodeControl(payload)
-	if err != nil {
-		e.logger.Debug("dropping undecodable control message", "err", err)
-		return
-	}
-	select {
-	case e.inbox <- msg:
-	case <-ctx.Done():
-	}
-}
-
-// sendControl delivers one control message to a peer in its own goroutine,
-// con dial y write deadlines, para no bloquear el owner loop.
+// sendControl hands one control message to the sender under the election
+// context; delivery failures (disconnected peer) are the mesh's log to keep.
 func (e *Election) sendControl(toID int, msg protocol.Control) {
-	addr, ok := e.peers[toID]
-	if !ok {
+	if e.sender == nil {
 		return
 	}
-	payload := protocol.EncodeControl(msg)
-	e.wg.Add(1)
-	go func() {
-		defer e.wg.Done()
-		conn, err := net.DialTimeout("tcp4", addr, e.controlTimeout)
-		if err != nil {
-			e.logger.Debug("control dial failed", "peer_id", toID, "err", err)
-			return
-		}
-		defer conn.Close()
-		if err := conn.SetWriteDeadline(time.Now().Add(e.controlTimeout)); err != nil {
-			return
-		}
-		if err := protocol.WriteFrame(conn, payload); err != nil {
-			e.logger.Debug("control write failed", "peer_id", toID, "err", err)
-		}
-	}()
+	ctx := e.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	e.sender.Send(ctx, toID, msg)
 }
 
 // otherPeers returns every known peer except self, sorted for stable sends.

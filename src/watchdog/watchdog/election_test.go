@@ -35,44 +35,8 @@ func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelDebug}))
 }
 
-type electionNode struct {
-	e      *Election
-	cancel context.CancelFunc
-	runErr chan error
-}
-
-type electionCluster struct {
-	nodes map[int]*electionNode
-	addrs map[int]string
-}
-
-// startElectionCluster crea los listeners 127.0.0.1:0 antes de construir el
-// cluster, así las direcciones se conocen sin reservar puertos con carreras.
-func startElectionCluster(t *testing.T, ids []int, logger *slog.Logger) *electionCluster {
-	t.Helper()
-	listeners := make(map[int]*net.TCPListener, len(ids))
-	peers := make(map[int]string, len(ids))
-	for _, id := range ids {
-		ln := listenTCP(t)
-		listeners[id] = ln
-		peers[id] = ln.Addr().String()
-	}
-	cluster := &electionCluster{nodes: make(map[int]*electionNode, len(ids)), addrs: peers}
-	for _, id := range ids {
-		cluster.nodes[id] = startElectionNode(t, id, listeners[id], peers, logger)
-	}
-	return cluster
-}
-
-func startElectionNode(t *testing.T, id int, ln *net.TCPListener, peers map[int]string,
-	logger *slog.Logger) *electionNode {
-	t.Helper()
-	e := NewElection(id, ln, peers, elTestTimeout, elTestObserver, logger)
-	ctx, cancel := context.WithCancel(context.Background())
-	runErr := make(chan error, 1)
-	go func() { runErr <- e.Run(ctx) }()
-	t.Cleanup(func() { cancel() })
-	return &electionNode{e: e, cancel: cancel, runErr: runErr}
+func elTestConfig() ElectionConfig {
+	return ElectionConfig{Timeout: elTestTimeout, ObserverPeriod: elTestObserver}
 }
 
 func waitLeader(t *testing.T, e *Election, want int) {
@@ -139,42 +103,65 @@ func expectNoLeaderChangeTo(t *testing.T, changes <-chan LeaderChange, newLeader
 	}
 }
 
-// waitLeaderCleared espera hasta que el líder queda vacío (0).
-func waitLeaderCleared(t *testing.T, e *Election) {
-	t.Helper()
-	deadline := time.Now().Add(elTestDeadline)
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-	for e.Leader() != 0 {
-		if time.Now().After(deadline) {
-			t.Fatalf("leader = %d, want 0", e.Leader())
-		}
-		select {
-		case <-ticker.C:
-		case <-time.After(time.Until(deadline)):
-		}
+// --- State-machine harness: fake ControlSender + test-owned control channel.
+
+// fakeNetwork conecta elecciones en memoria: cada Send entrega el mensaje en
+// el canal de controles del destinatario, imitando el mesh TCP sin sockets.
+type fakeNetwork struct {
+	controls map[int]chan protocol.Control
+}
+
+func newFakeNetwork(ids ...int) *fakeNetwork {
+	n := &fakeNetwork{controls: make(map[int]chan protocol.Control, len(ids))}
+	for _, id := range ids {
+		n.controls[id] = make(chan protocol.Control, 64)
+	}
+	return n
+}
+
+func (n *fakeNetwork) sender(fromID int) *networkSender {
+	return &networkSender{net: n, fromID: fromID}
+}
+
+// deliver inyecta un control como si viniera del peer fromID, p. ej. un
+// mensaje atrasado de un peer cuyo proceso ya no corre.
+func (n *fakeNetwork) deliver(fromID int, msg protocol.Control) {
+	n.controls[fromID] <- msg
+}
+
+type networkSender struct {
+	net    *fakeNetwork
+	fromID int
+}
+
+func (s *networkSender) Send(ctx context.Context, toID int, msg protocol.Control) bool {
+	select {
+	case s.net.controls[toID] <- msg:
+		return true
+	case <-ctx.Done():
+		return false
 	}
 }
 
-// sendRawControl entrega un control arbitrario a un listener, imitando un
-// mensaje de un peer cuyo proceso ya no corre (p. ej. un COORDINATOR
-// duplicado en vuelo cuando el emisor murió).
-func sendRawControl(t *testing.T, addr string, msg protocol.Control) {
-	t.Helper()
-	conn, err := net.DialTimeout("tcp4", addr, time.Second)
-	if err != nil {
-		t.Fatalf("dial %s: %v", addr, err)
-	}
-	defer conn.Close()
-	if err := conn.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
-		t.Fatalf("SetWriteDeadline: %v", err)
-	}
-	if err := protocol.WriteFrame(conn, protocol.EncodeControl(msg)); err != nil {
-		t.Fatalf("WriteFrame: %v", err)
-	}
+type fakeElectionNode struct {
+	e        *Election
+	controls chan protocol.Control
+	cancel   context.CancelFunc
+	runErr   chan error
 }
 
-func waitRunStopped(t *testing.T, n *electionNode) {
+func startFakeElection(t *testing.T, id int, peers map[int]string, net *fakeNetwork,
+	logger *slog.Logger) *fakeElectionNode {
+	t.Helper()
+	e := NewElection(id, peers, net.sender(id), elTestConfig(), logger)
+	ctx, cancel := context.WithCancel(context.Background())
+	runErr := make(chan error, 1)
+	go func() { runErr <- e.Run(ctx, net.controls[id]) }()
+	t.Cleanup(func() { cancel() })
+	return &fakeElectionNode{e: e, controls: net.controls[id], cancel: cancel, runErr: runErr}
+}
+
+func waitFakeStopped(t *testing.T, n *fakeElectionNode) {
 	t.Helper()
 	select {
 	case err := <-n.runErr:
@@ -186,41 +173,79 @@ func waitRunStopped(t *testing.T, n *electionNode) {
 	}
 }
 
-// drainListener descarta las conexiones que quedaron en el backlog del
-// listener de un peer que todavía no arrancó.
-func drainListener(t *testing.T, ln *net.TCPListener) {
-	t.Helper()
-	for {
-		if err := ln.SetDeadline(time.Now().Add(50 * time.Millisecond)); err != nil {
-			t.Fatalf("SetDeadline: %v", err)
-		}
-		conn, err := ln.Accept()
-		if err != nil {
-			break
-		}
-		conn.Close()
-	}
-	if err := ln.SetDeadline(time.Time{}); err != nil {
-		t.Fatalf("clear SetDeadline: %v", err)
-	}
+// --- Integration harness: real PeerMesh carrying the election traffic.
+
+type meshElectionNode struct {
+	e       *Election
+	cancel  context.CancelFunc
+	meshErr chan error
+	elErr   chan error
 }
 
-func writeTruncatedFrame(t *testing.T, addr string) {
+type meshElectionCluster struct {
+	nodes map[int]*meshElectionNode
+	addrs map[int]string
+}
+
+// startMeshElectionCluster crea listeners 127.0.0.1:0 antes de construir el
+// cluster, así las direcciones se conocen sin reservar puertos con carreras.
+// Cada nodo reenvía sus eventos de conectividad a su elección, igual que el
+// watchdog en producción.
+func startMeshElectionCluster(t *testing.T, ids []int, logger *slog.Logger) *meshElectionCluster {
 	t.Helper()
-	conn, err := net.DialTimeout("tcp4", addr, time.Second)
-	if err != nil {
-		t.Fatalf("dial %s: %v", addr, err)
+	listeners := make(map[int]net.Listener, len(ids))
+	peers := make(map[int]string, len(ids))
+	for _, id := range ids {
+		ln := listenTCP(t)
+		listeners[id] = ln
+		peers[id] = ln.Addr().String()
 	}
-	defer conn.Close()
-	// Encabezado que promete 10 bytes de payload pero entrega solo 3.
-	frame := []byte{0x00, 0x00, 0x00, 0x0A, protocol.Magic, byte(protocol.ElectionType), 0x00}
-	if _, err := conn.Write(frame); err != nil {
-		t.Fatalf("write truncated frame: %v", err)
+	cluster := &meshElectionCluster{nodes: make(map[int]*meshElectionNode, len(ids)), addrs: peers}
+	for _, id := range ids {
+		mesh := NewPeerMesh(id, 1, peers, listeners[id], meshTestConfig(), logger)
+		e := NewElection(id, peers, mesh, elTestConfig(), logger)
+		ctx, cancel := context.WithCancel(context.Background())
+		meshErr := make(chan error, 1)
+		elErr := make(chan error, 1)
+		go func() { meshErr <- mesh.Run(ctx) }()
+		go func() { elErr <- e.Run(ctx, mesh.Controls()) }()
+		go func() {
+			for ev := range mesh.Events() {
+				e.NotifyPeerEvent(ctx, ev)
+			}
+		}()
+		cluster.nodes[id] = &meshElectionNode{e: e, cancel: cancel,
+			meshErr: meshErr, elErr: elErr}
+		t.Cleanup(func() { cancel() })
+	}
+	return cluster
+}
+
+// stop detiene el mesh y la elección de un nodo y espera que ambos vuelvan,
+// imitando la caída del proceso.
+func (n *meshElectionNode) stop(t *testing.T) {
+	t.Helper()
+	n.cancel()
+	select {
+	case err := <-n.meshErr:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("mesh Run() = %v, want context.Canceled", err)
+		}
+	case <-time.After(elTestDeadline):
+		t.Fatal("mesh Run did not return after cancel")
+	}
+	select {
+	case err := <-n.elErr:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("election Run() = %v, want context.Canceled", err)
+		}
+	case <-time.After(elTestDeadline):
+		t.Fatal("election Run did not return after cancel")
 	}
 }
 
 func TestThreeNodesElectHighestID(t *testing.T) {
-	cluster := startElectionCluster(t, []int{1, 2, 3}, discardLogger())
+	cluster := startMeshElectionCluster(t, []int{1, 2, 3}, discardLogger())
 	for id, node := range cluster.nodes {
 		waitLeader(t, node.e, 3)
 		change := nextLeaderChange(t, node.e.LeaderChanges())
@@ -231,17 +256,14 @@ func TestThreeNodesElectHighestID(t *testing.T) {
 }
 
 func TestCoordinatorDownTriggersReelection(t *testing.T) {
-	cluster := startElectionCluster(t, []int{1, 2, 3}, discardLogger())
+	cluster := startMeshElectionCluster(t, []int{1, 2, 3}, discardLogger())
 	for _, node := range cluster.nodes {
 		waitLeader(t, node.e, 3)
 	}
 
-	// El líder 3 cae: sus notificaciones ya no deben tener efecto.
-	cluster.nodes[3].cancel()
-	waitRunStopped(t, cluster.nodes[3])
-
-	cluster.nodes[1].e.NotifyCoordinatorDown(3)
-	cluster.nodes[2].e.NotifyCoordinatorDown(3)
+	// El líder 3 cae: el mesh de 1 y 2 reporta la desconexión y la
+	// re-elección corre sobre los supervivientes.
+	cluster.nodes[3].stop(t)
 
 	waitLeader(t, cluster.nodes[1].e, 2)
 	waitLeader(t, cluster.nodes[2].e, 2)
@@ -261,56 +283,71 @@ func TestCoordinatorDownTriggersReelection(t *testing.T) {
 }
 
 func TestCoordinatorFromDownPeerIsRejected(t *testing.T) {
-	cluster := startElectionCluster(t, []int{1, 2, 3}, discardLogger())
-	for _, node := range cluster.nodes {
-		waitLeader(t, node.e, 3)
-		change := nextLeaderChange(t, node.e.LeaderChanges())
+	net := newFakeNetwork(1, 2, 3)
+	peers := map[int]string{1: "n1", 2: "n2", 3: "n3"}
+	n1 := startFakeElection(t, 1, peers, net, discardLogger())
+	n2 := startFakeElection(t, 2, peers, net, discardLogger())
+
+	// 3 coordina mientras 1 y 2 observan y lo aceptan sin disputar.
+	coordinator := protocol.Control{Type: protocol.CoordinatorType, FromID: 3}
+	net.deliver(1, coordinator)
+	net.deliver(2, coordinator)
+	for _, n := range []*fakeElectionNode{n1, n2} {
+		waitLeader(t, n.e, 3)
+		change := nextLeaderChange(t, n.e.LeaderChanges())
 		if change.OldLeader != 0 || change.NewLeader != 3 {
 			t.Fatalf("first change = %+v, want {0 3}", change)
 		}
 	}
 
-	// 3 muere; su último COORDINATOR queda duplicado/en vuelo.
-	cluster.nodes[3].cancel()
-	waitRunStopped(t, cluster.nodes[3])
-	stale := protocol.Control{Type: protocol.CoordinatorType, FromID: 3}
+	// 3 cae: sus notificaciones ya no deben tener efecto.
+	event := ConnectivityEvent{Kind: ConnectivityDown, PeerID: 3, Generation: 1}
+	if !n1.e.NotifyPeerEvent(context.Background(), event) {
+		t.Fatal("peer event not delivered")
+	}
+	if !n2.e.NotifyPeerEvent(context.Background(), event) {
+		t.Fatal("peer event not delivered")
+	}
 
-	cluster.nodes[1].e.NotifyCoordinatorDown(3)
-	cluster.nodes[2].e.NotifyCoordinatorDown(3)
+	waitLeader(t, n1.e, 2)
+	waitLeader(t, n2.e, 2)
 
-	// Se inyecta el COORDINATOR atrasado una vez que cada nodo ya limpió
-	// al líder (leader == 0) y tiene la re-elección en curso: no debe
-	// restaurar al líder caído ni cancelar la elección.
-	waitLeaderCleared(t, cluster.nodes[1].e)
-	waitLeaderCleared(t, cluster.nodes[2].e)
-	sendRawControl(t, cluster.addrs[1], stale)
-	sendRawControl(t, cluster.addrs[2], stale)
+	// Se inyecta el COORDINATOR atrasado una vez re-electo el nuevo líder:
+	// el marcador caído lo rechaza; no restaura al líder muerto ni dispara
+	// una elección hacia él.
+	waitLeader(t, n1.e, 2)
+	waitLeader(t, n2.e, 2)
+	net.deliver(1, coordinator)
+	net.deliver(2, coordinator)
 
-	waitLeader(t, cluster.nodes[1].e, 2)
-	waitLeader(t, cluster.nodes[2].e, 2)
 	// Un COORDINATOR atrasado aceptado produciría un cambio hacia 3;
 	// durante la ventana solo pueden aparecer cambios legítimos previos.
-	expectNoLeaderChangeTo(t, cluster.nodes[1].e.LeaderChanges(), 3, 2*elTestTimeout)
-	if got := cluster.nodes[1].e.Leader(); got != 2 {
+	expectNoLeaderChangeTo(t, n1.e.LeaderChanges(), 3, 2*elTestTimeout)
+	if got := n1.e.Leader(); got != 2 {
 		t.Fatalf("leader = %d after stale coordinator, want 2", got)
 	}
 
-	// Tras el PeerUp, el marcador se limpia y 3 (recuperado) puede
+	// Tras el ConnectivityUp, el marcador se limpia y 3 (recuperado) puede
 	// anunciar COORDINATOR válidamente otra vez.
+	up := ConnectivityEvent{Kind: ConnectivityUp, PeerID: 3, Generation: 2, PrevGeneration: 1}
+	if !n1.e.NotifyPeerEvent(context.Background(), up) {
+		t.Fatal("peer event not delivered")
+	}
+	if !n2.e.NotifyPeerEvent(context.Background(), up) {
+		t.Fatal("peer event not delivered")
+	}
 	deadline := time.Now().Add(elTestDeadline)
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		cluster.nodes[1].e.NotifyPeerUp(3)
-		cluster.nodes[2].e.NotifyPeerUp(3)
-		sendRawControl(t, cluster.addrs[1], stale)
-		sendRawControl(t, cluster.addrs[2], stale)
-		if cluster.nodes[1].e.Leader() == 3 && cluster.nodes[2].e.Leader() == 3 {
+		net.deliver(1, coordinator)
+		net.deliver(2, coordinator)
+		if n1.e.Leader() == 3 && n2.e.Leader() == 3 {
 			break
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("coordinator from recovered peer not accepted: leaders = %d, %d",
-				cluster.nodes[1].e.Leader(), cluster.nodes[2].e.Leader())
+				n1.e.Leader(), n2.e.Leader())
 		}
 		<-ticker.C
 	}
@@ -318,27 +355,22 @@ func TestCoordinatorFromDownPeerIsRejected(t *testing.T) {
 
 func TestStaleOKFromDownPeerIsFenced(t *testing.T) {
 	handler := &captureHandler{}
-	ln2 := listenTCP(t)
-	ln3 := listenTCP(t)
-	peers := map[int]string{
-		2: ln2.Addr().String(),
-		3: ln3.Addr().String(),
+	net := newFakeNetwork(2, 3)
+	peers := map[int]string{2: "n2", 3: "n3"}
+	n2 := startFakeElection(t, 2, peers, net, slog.New(handler))
+
+	// 3 cae antes de que venza el observador de 2.
+	event := ConnectivityEvent{Kind: ConnectivityDown, PeerID: 3, Generation: 1}
+	if !n2.e.NotifyPeerEvent(context.Background(), event) {
+		t.Fatal("peer event not delivered")
 	}
-	node2 := startElectionNode(t, 2, ln2, peers, slog.New(handler))
-	node3 := startElectionNode(t, 3, ln3, peers, slog.New(handler))
-	waitLeader(t, node2.e, 3)
-	waitLeader(t, node3.e, 3)
 
-	// 3 cae; el nodo 2 queda en elección esperando OK de IDs mayores (solo
-	// está 3). Un OK atrasado de 3 no debe aceptarse: el nodo 2 vence su
-	// espera y se autoproclama, sin pasar a esperar un COORDINATOR de 3.
-	node3.cancel()
-	waitRunStopped(t, node3)
-	node2.e.NotifyCoordinatorDown(3)
-	waitLeaderCleared(t, node2.e)
-
-	sendRawControl(t, peers[2], protocol.Control{Type: protocol.OKType, FromID: 3})
-	waitLeader(t, node2.e, 2)
+	// El nodo 2 queda en elección esperando OK de IDs mayores (solo está 3).
+	// Un OK atrasado de 3 no debe aceptarse: el nodo 2 vence su espera y se
+	// autoproclama, sin pasar a esperar un COORDINATOR de 3.
+	waitLogEvent(t, handler, "WD_ELECTION_STARTED")
+	net.deliver(3, protocol.Control{Type: protocol.OKType, FromID: 3})
+	waitLeader(t, n2.e, 2)
 	if handler.contains("WD_ELECTION_OK_RECV") {
 		t.Fatalf("stale OK from down peer was accepted; output:\n%s", handler.String())
 	}
@@ -346,45 +378,110 @@ func TestStaleOKFromDownPeerIsFenced(t *testing.T) {
 
 func TestStaleElectionFromDownPeerIsFenced(t *testing.T) {
 	handler := &captureHandler{}
-	cluster := startElectionCluster(t, []int{1, 2, 3}, slog.New(handler))
-	for _, node := range cluster.nodes {
-		waitLeader(t, node.e, 3)
-	}
+	net := newFakeNetwork(1, 2, 3)
+	peers := map[int]string{1: "n1", 2: "n2", 3: "n3"}
+	n1 := startFakeElection(t, 1, peers, net, slog.New(handler))
+	n2 := startFakeElection(t, 2, peers, net, slog.New(handler))
+	n3 := startFakeElection(t, 3, peers, net, slog.New(handler))
+	waitLeader(t, n1.e, 3)
+	waitLeader(t, n2.e, 3)
+	waitLeader(t, n3.e, 3)
 
 	// 1 cae y 2/3 lo marcan caído: 1 no es líder, así que no hay elección.
-	cluster.nodes[1].cancel()
-	waitRunStopped(t, cluster.nodes[1])
-	cluster.nodes[2].e.NotifyCoordinatorDown(1)
-	cluster.nodes[3].e.NotifyCoordinatorDown(1)
+	n1.cancel()
+	waitFakeStopped(t, n1)
+	event := ConnectivityEvent{Kind: ConnectivityDown, PeerID: 1, Generation: 1}
+	for _, n := range []*fakeElectionNode{n2, n3} {
+		if !n.e.NotifyPeerEvent(context.Background(), event) {
+			t.Fatal("peer event not delivered")
+		}
+	}
 
 	// ELECTION atrasado de 1: no debe responder OK ni iniciar elección.
 	handler.reset()
 	stale := protocol.Control{Type: protocol.ElectionType, FromID: 1}
-	sendRawControl(t, cluster.addrs[2], stale)
-	sendRawControl(t, cluster.addrs[3], stale)
+	net.deliver(2, stale)
+	net.deliver(3, stale)
 	select {
 	case <-time.After(2 * elTestTimeout):
 	}
 	if handler.contains("WD_ELECTION_OK_SENT") {
 		t.Fatalf("stale ELECTION from down peer got an OK; output:\n%s", handler.String())
 	}
-	for _, node := range cluster.nodes {
-		if got := node.e.Leader(); got != 3 {
+	for _, n := range []*fakeElectionNode{n2, n3} {
+		if got := n.e.Leader(); got != 3 {
 			t.Fatalf("leader = %d after stale ELECTION, want 3", got)
 		}
 	}
 
-	// Recuperación: NotifyPeerUp limpia el marcador y 1 (revivido) vuelve
+	// Recuperación: ConnectivityUp limpia el marcador y 1 (revivido) vuelve
 	// a recibir OK de un peer mayor.
-	cluster.nodes[2].e.NotifyPeerUp(1)
-	cluster.nodes[3].e.NotifyPeerUp(1)
+	up := ConnectivityEvent{Kind: ConnectivityUp, PeerID: 1, Generation: 2, PrevGeneration: 1}
+	for _, n := range []*fakeElectionNode{n2, n3} {
+		if !n.e.NotifyPeerEvent(context.Background(), up) {
+			t.Fatal("peer event not delivered")
+		}
+	}
 	handler.reset()
-	sendRawControl(t, cluster.addrs[3], stale)
+	net.deliver(3, stale)
 	waitLogEvent(t, handler, "WD_ELECTION_OK_SENT")
 }
 
+// TestElectionPeerUpClearsFencing asserts that a recovered peer can
+// announce/coordinate again once the connectivity-up event cleared the
+// fencing marker set by its connectivity-down.
+func TestElectionPeerUpClearsFencing(t *testing.T) {
+	net := newFakeNetwork(1, 2, 3)
+	peers := map[int]string{1: "n1", 2: "n2", 3: "n3"}
+	n1 := startFakeElection(t, 1, peers, net, discardLogger())
+	n2 := startFakeElection(t, 2, peers, net, discardLogger())
+
+	// 3 coordina primero; luego cae y los supervivientes re-eligen a 2.
+	coordinator := protocol.Control{Type: protocol.CoordinatorType, FromID: 3}
+	net.deliver(1, coordinator)
+	net.deliver(2, coordinator)
+	for _, n := range []*fakeElectionNode{n1, n2} {
+		waitLeader(t, n.e, 3)
+		change := nextLeaderChange(t, n.e.LeaderChanges())
+		if change.OldLeader != 0 || change.NewLeader != 3 {
+			t.Fatalf("first change = %+v, want {0 3}", change)
+		}
+	}
+
+	down := ConnectivityEvent{Kind: ConnectivityDown, PeerID: 3, Generation: 1}
+	if !n1.e.NotifyPeerEvent(context.Background(), down) {
+		t.Fatal("peer event not delivered")
+	}
+	if !n2.e.NotifyPeerEvent(context.Background(), down) {
+		t.Fatal("peer event not delivered")
+	}
+	waitLeader(t, n1.e, 2)
+	waitLeader(t, n2.e, 2)
+
+	// Mientras el marcador está activo, 3 no puede volver a coordinar.
+	net.deliver(1, coordinator)
+	net.deliver(2, coordinator)
+	expectNoLeaderChangeTo(t, n1.e.LeaderChanges(), 3, 2*elTestTimeout)
+	if got := n1.e.Leader(); got != 2 {
+		t.Fatalf("leader = %d while fenced, want 2", got)
+	}
+
+	// ConnectivityUp limpia el marcador: 3 recuperado coordina otra vez.
+	up := ConnectivityEvent{Kind: ConnectivityUp, PeerID: 3, Generation: 2, PrevGeneration: 1}
+	if !n1.e.NotifyPeerEvent(context.Background(), up) {
+		t.Fatal("peer event not delivered")
+	}
+	if !n2.e.NotifyPeerEvent(context.Background(), up) {
+		t.Fatal("peer event not delivered")
+	}
+	net.deliver(1, coordinator)
+	net.deliver(2, coordinator)
+	waitLeader(t, n1.e, 3)
+	waitLeader(t, n2.e, 3)
+}
+
 func TestSimultaneousElectionsConverge(t *testing.T) {
-	cluster := startElectionCluster(t, []int{1, 2, 3}, discardLogger())
+	cluster := startMeshElectionCluster(t, []int{1, 2, 3}, discardLogger())
 	for id, node := range cluster.nodes {
 		waitLeader(t, node.e, 3)
 		change := nextLeaderChange(t, node.e.LeaderChanges())
@@ -406,52 +503,49 @@ func TestSimultaneousElectionsConverge(t *testing.T) {
 
 func TestRejoinDoesNotStealLeadership(t *testing.T) {
 	// 1 y 2 arrancan con 3 caído y convergen al mayor vivo (2).
-	ln1 := listenTCP(t)
-	ln2 := listenTCP(t)
-	ln3 := listenTCP(t)
-	peers := map[int]string{
-		1: ln1.Addr().String(),
-		2: ln2.Addr().String(),
-		3: ln3.Addr().String(),
-	}
-	node1 := startElectionNode(t, 1, ln1, peers, discardLogger())
-	node2 := startElectionNode(t, 2, ln2, peers, discardLogger())
-	waitLeader(t, node1.e, 2)
-	waitLeader(t, node2.e, 2)
+	net := newFakeNetwork(1, 2, 3)
+	peers := map[int]string{1: "n1", 2: "n2", 3: "n3"}
+	n1 := startFakeElection(t, 1, peers, net, discardLogger())
+	n2 := startFakeElection(t, 2, peers, net, discardLogger())
+	waitLeader(t, n1.e, 2)
+	waitLeader(t, n2.e, 2)
 
-	// 3 reincorpora con ID mayor: entra en observador sin líder.
-	drainListener(t, ln3)
-	node3 := startElectionNode(t, 3, ln3, peers, discardLogger())
-	if got := node3.e.Leader(); got != 0 {
+	// 3 reincorpora con ID mayor: entra en observador sin líder y acepta al
+	// coordinador vigente sin disputar.
+	n3 := startFakeElection(t, 3, peers, net, discardLogger())
+	if got := n3.e.Leader(); got != 0 {
 		t.Fatalf("rejoined leader = %d, want 0 while observing", got)
 	}
 
-	// El líder vigente le reenvía COORDINATOR y lo acepta sin disputar.
-	node2.e.NotifyPeerUp(3)
-	change := nextLeaderChange(t, node3.e.LeaderChanges())
+	// El líder vigente reenvía COORDINATOR y 3 lo acepta durante su período
+	// de observación.
+	up := ConnectivityEvent{Kind: ConnectivityUp, PeerID: 3, Generation: 2, PrevGeneration: 1}
+	if !n2.e.NotifyPeerEvent(context.Background(), up) {
+		t.Fatal("peer event not delivered")
+	}
+	change := nextLeaderChange(t, n3.e.LeaderChanges())
 	if change.OldLeader != 0 || change.NewLeader != 2 {
 		t.Fatalf("rejoined change = %+v, want {0 2}", change)
 	}
-	if got := node3.e.Leader(); got != 2 {
+	if got := n3.e.Leader(); got != 2 {
 		t.Fatalf("rejoined leader = %d, want 2", got)
 	}
 
 	// Anti-flap: el ID mayor reincorporado no roba el liderazgo.
-	expectNoLeaderChange(t, node3.e.LeaderChanges(), elTestObserver+elTestTimeout)
-	if got := node3.e.Leader(); got != 2 {
+	expectNoLeaderChange(t, n3.e.LeaderChanges(), elTestObserver+elTestTimeout)
+	if got := n3.e.Leader(); got != 2 {
 		t.Fatalf("leadership stolen: leader = %d, want 2", got)
 	}
-	waitLeader(t, node1.e, 2)
-	waitLeader(t, node2.e, 2)
+	waitLeader(t, n1.e, 2)
+	waitLeader(t, n2.e, 2)
 }
 
 func TestObserverExpiresWithoutCoordinator(t *testing.T) {
-	ln := listenTCP(t)
-	e := NewElection(3, ln, map[int]string{3: ln.Addr().String()},
-		elTestTimeout, elTestObserver, discardLogger())
+	net := newFakeNetwork(3)
+	e := NewElection(3, map[int]string{3: "n3"}, net.sender(3), elTestConfig(), discardLogger())
 	ctx, cancel := context.WithCancel(context.Background())
 	runErr := make(chan error, 1)
-	go func() { runErr <- e.Run(ctx) }()
+	go func() { runErr <- e.Run(ctx, net.controls[3]) }()
 	defer cancel()
 
 	// A mitad del período de observación no hay líder ni cambios.
@@ -533,20 +627,12 @@ func waitLogEvent(t *testing.T, h *captureHandler, event string) {
 
 func TestElectionLogsVocabulary(t *testing.T) {
 	handler := &captureHandler{}
-	// El OK_RECV es determinista solo cuando quien responde OK ya está en
-	// elección: al caer el líder 3, el nodo 2 espera su propio OK cuando
-	// llega el ELECTION de 1, así su OK precede a cualquier COORDINATOR
-	// (en un arranque simultáneo, el primer COORDINATOR compite en carrera
-	// con el OK y puede resolver la elección sin que se loguee OK_RECV).
-	cluster := startElectionCluster(t, []int{1, 2, 3}, slog.New(handler))
+	cluster := startMeshElectionCluster(t, []int{1, 2, 3}, slog.New(handler))
 	for _, node := range cluster.nodes {
 		waitLeader(t, node.e, 3)
 	}
 
-	cluster.nodes[3].cancel()
-	waitRunStopped(t, cluster.nodes[3])
-	cluster.nodes[1].e.NotifyCoordinatorDown(3)
-	cluster.nodes[2].e.NotifyCoordinatorDown(3)
+	cluster.nodes[3].stop(t)
 
 	waitLogEvent(t, handler, "WD_REJOIN_OBSERVER")
 	waitLogEvent(t, handler, "WD_ELECTION_STARTED")
@@ -557,24 +643,13 @@ func TestElectionLogsVocabulary(t *testing.T) {
 	waitLeader(t, cluster.nodes[2].e, 2)
 }
 
-func TestTruncatedTCPMessageIsIgnored(t *testing.T) {
-	cluster := startElectionCluster(t, []int{1, 2, 3}, discardLogger())
-
-	// Medio frame no impide la elección posterior.
-	writeTruncatedFrame(t, cluster.addrs[3])
-	writeTruncatedFrame(t, cluster.addrs[1])
-
-	for _, node := range cluster.nodes {
-		waitLeader(t, node.e, 3)
-	}
-}
-
 func TestElectionStopsOnCancel(t *testing.T) {
-	cluster := startElectionCluster(t, []int{1, 2}, discardLogger())
-	node := cluster.nodes[1]
+	net := newFakeNetwork(1, 2)
+	peers := map[int]string{1: "n1", 2: "n2"}
+	node := startFakeElection(t, 1, peers, net, discardLogger())
 
 	node.cancel()
-	waitRunStopped(t, node)
+	waitFakeStopped(t, node)
 
 	select {
 	case _, ok := <-node.e.LeaderChanges():
@@ -585,9 +660,11 @@ func TestElectionStopsOnCancel(t *testing.T) {
 		t.Fatal("leader changes never closed")
 	}
 
-	conn, err := net.DialTimeout("tcp4", cluster.addrs[1], 200*time.Millisecond)
-	if err == nil {
-		conn.Close()
-		t.Fatal("listener still accepting after Run returned")
+	// Tras el cierre, un evento de peer ya no se entrega.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	event := ConnectivityEvent{Kind: ConnectivityDown, PeerID: 2, Generation: 1}
+	if node.e.NotifyPeerEvent(ctx, event) {
+		t.Fatal("peer event delivered after Run returned")
 	}
 }

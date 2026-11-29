@@ -11,6 +11,11 @@ import (
 	"tp-wikimedia/watchdog/watchdog"
 )
 
+const (
+	MaxPortNumber = 65535
+	MinPortNumber = 2000
+)
+
 func getEnvOrDefault(key, fallback string) string {
 	if val := os.Getenv(key); val != "" {
 		return val
@@ -27,19 +32,10 @@ func parsePositiveDuration(key, fallback string) (time.Duration, error) {
 	return value, nil
 }
 
-func parsePositiveInt(key, fallback string) (int, error) {
-	raw := getEnvOrDefault(key, fallback)
-	value, err := strconv.Atoi(raw)
-	if err != nil || value <= 0 {
-		return 0, fmt.Errorf("%s must be a positive integer, got %q", key, raw)
-	}
-	return value, nil
-}
-
 func parsePort(key, fallback string) (int, error) {
 	raw := getEnvOrDefault(key, fallback)
 	value, err := strconv.Atoi(raw)
-	if err != nil || value < 1 || value > 65535 {
+	if err != nil || value < MinPortNumber || value > MaxPortNumber {
 		return 0, fmt.Errorf("%s must be a port between 1 and 65535, got %q", key, raw)
 	}
 	return value, nil
@@ -88,18 +84,6 @@ func loadConfig() (watchdog.Config, error) {
 		return watchdog.Config{}, fmt.Errorf("WD_ID %d is out of range for %d peers", id, len(peers))
 	}
 
-	heartbeatInterval, err := parsePositiveDuration("WD_HEARTBEAT_INTERVAL", "2s")
-	if err != nil {
-		return watchdog.Config{}, err
-	}
-	heartbeatTimeout, err := parsePositiveDuration("WD_HEARTBEAT_TIMEOUT", "1s")
-	if err != nil {
-		return watchdog.Config{}, err
-	}
-	missedPings, err := parsePositiveInt("WD_MISSED_PINGS", "3")
-	if err != nil {
-		return watchdog.Config{}, err
-	}
 	electionTimeout, err := parsePositiveDuration("WD_ELECTION_TIMEOUT", "5s")
 	if err != nil {
 		return watchdog.Config{}, err
@@ -112,20 +96,14 @@ func loadConfig() (watchdog.Config, error) {
 	if err != nil {
 		return watchdog.Config{}, err
 	}
-	heartbeatPort, err := parsePort("WD_HEARTBEAT_PORT", "9101")
-	if err != nil {
-		return watchdog.Config{}, err
-	}
 
 	return watchdog.Config{
-		ID:                   id,
-		Peers:                peers,
-		HeartbeatInterval:    heartbeatInterval,
-		HeartbeatTimeout:     heartbeatTimeout,
-		MissedPings:          missedPings,
-		ElectionTimeout:      electionTimeout,
-		RejoinObserverPeriod: rejoinObserverPeriod,
-		ControlPort:          controlPort,
-		HeartbeatPort:        heartbeatPort,
+		ID:    id,
+		Peers: peers,
+		Election: watchdog.ElectionConfig{
+			Timeout:        electionTimeout,
+			ObserverPeriod: rejoinObserverPeriod,
+		},
+		ControlPort: controlPort,
 	}, nil
 }

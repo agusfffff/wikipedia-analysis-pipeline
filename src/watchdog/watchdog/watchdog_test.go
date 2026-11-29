@@ -40,33 +40,22 @@ func redirectReady(t *testing.T) {
 	ready.Path = t.TempDir() + "/ready"
 }
 
-// openDualSocket reserves a port for both TCP control and UDP heartbeat,
-// since peers are reached at the same host:port over both protocols.
-func openDualSocket(t *testing.T) (net.Listener, *net.UDPConn, string) {
-	t.Helper()
-	return openDualSocketOnPort(t, 0)
-}
-
-func openDualSocketOnPort(t *testing.T, wantPort int) (net.Listener, *net.UDPConn, string) {
+// openSocket reserves a TCP control socket, retrying the bind so a restarted
+// watchdog can reuse its previous port once the old listener is closed.
+func openSocket(t *testing.T, wantPort int) (net.Listener, string) {
 	t.Helper()
 	for attempt := 0; attempt < 50; attempt++ {
 		tcp, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", wantPort))
 		if err != nil {
+			if wantPort != 0 {
+				continue
+			}
 			t.Fatalf("listen tcp: %v", err)
 		}
-		port := tcp.Addr().(*net.TCPAddr).Port
-		udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: port})
-		if err != nil {
-			tcp.Close()
-			if wantPort != 0 {
-				t.Fatalf("listen udp on port %d: %v", port, err)
-			}
-			continue
-		}
-		return tcp, udp, fmt.Sprintf("127.0.0.1:%d", port)
+		return tcp, tcp.Addr().String()
 	}
-	t.Fatal("could not reserve a dual-protocol port")
-	return nil, nil, ""
+	t.Fatalf("could not bind port %d", wantPort)
+	return nil, ""
 }
 
 type watchdogHandle struct {
@@ -88,19 +77,32 @@ func (h *watchdogHandle) stop() error {
 	return err
 }
 
-// startCluster reserves one dual socket per id, builds the shared peer map
-// and launches one watchdog per id through the internal run helper.
+func wdTestConfig(id int, peers map[int]string, controlPort int) Config {
+	return Config{
+		ID:    id,
+		Peers: peers,
+		Mesh: MeshConfig{
+			ReconnectInterval: 20 * time.Millisecond,
+			KeepAlive:         50 * time.Millisecond,
+			HandshakeTimeout:  500 * time.Millisecond,
+		},
+		Election: ElectionConfig{
+			Timeout:        800 * time.Millisecond,
+			ObserverPeriod: 150 * time.Millisecond,
+		},
+		ControlPort: controlPort,
+	}
+}
+
+// startCluster reserves one control socket per id, builds the shared peer
+// map and launches one watchdog per id through the internal run helper.
 func startCluster(t *testing.T, ids []int, generation uint64, logger *slog.Logger) map[int]*watchdogHandle {
 	t.Helper()
-	type socket struct {
-		tcp net.Listener
-		udp *net.UDPConn
-	}
-	sockets := make(map[int]socket, len(ids))
+	sockets := make(map[int]net.Listener, len(ids))
 	addrs := make(map[int]string, len(ids))
 	for _, id := range ids {
-		tcp, udp, addr := openDualSocket(t)
-		sockets[id] = socket{tcp: tcp, udp: udp}
+		tcp, addr := openSocket(t, 0)
+		sockets[id] = tcp
 		addrs[id] = addr
 	}
 
@@ -110,23 +112,13 @@ func startCluster(t *testing.T, ids []int, generation uint64, logger *slog.Logge
 		for peerID, addr := range addrs {
 			peers[peerID] = addr
 		}
-		cfg := Config{
-			ID:                   id,
-			Peers:                peers,
-			HeartbeatInterval:    60 * time.Millisecond,
-			HeartbeatTimeout:     60 * time.Millisecond,
-			MissedPings:          2,
-			ElectionTimeout:      800 * time.Millisecond,
-			RejoinObserverPeriod: 150 * time.Millisecond,
-			ControlPort:          sockets[id].tcp.Addr().(*net.TCPAddr).Port,
-			HeartbeatPort:        sockets[id].udp.LocalAddr().(*net.UDPAddr).Port,
-		}
+		cfg := wdTestConfig(id, peers, sockets[id].Addr().(*net.TCPAddr).Port)
 		wd := New(cfg, generation, logger)
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)
-		go func(tcp net.Listener, udp *net.UDPConn) {
-			done <- wd.run(ctx, tcp, udp)
-		}(sockets[id].tcp, sockets[id].udp)
+		go func(tcp net.Listener) {
+			done <- wd.run(ctx, tcp)
+		}(sockets[id])
 		handles[id] = &watchdogHandle{wd: wd, addr: addrs[id], cancel: cancel, done: done}
 		t.Cleanup(func() {
 			_ = handles[id].stop()
@@ -168,10 +160,10 @@ func TestConsumeEventsClassifiesFatalErrors(t *testing.T) {
 	t.Run("component error while parent alive is fatal", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		boom := errors.New("listener exploded")
+		boom := errors.New("mesh exploded")
 		errs := make(chan error, 2)
 		errs <- boom
-		events := make(chan PeerEvent)
+		events := make(chan ConnectivityEvent)
 		changes := make(chan LeaderChange)
 		close(events)
 		close(changes)
@@ -191,7 +183,7 @@ func TestConsumeEventsClassifiesFatalErrors(t *testing.T) {
 		cancel()
 		errs := make(chan error, 2)
 		errs <- context.Canceled
-		events := make(chan PeerEvent)
+		events := make(chan ConnectivityEvent)
 		changes := make(chan LeaderChange)
 		close(events)
 		close(changes)
@@ -238,36 +230,27 @@ func TestWatchdogRejoinObservesCurrentLeader(t *testing.T) {
 	waitForLeader(t, handles[1].wd, 2)
 	waitForLeader(t, handles[2].wd, 2)
 
-	// Restart 3 with a fresh generation on its old address. Peers 1 and 2
-	// must report it up and the standing leader 2 re-announces itself, so
-	// the rejoined node accepts leader 2 instead of electing itself.
+	// Restart 3 with a fresh generation on its old address. The mesh
+	// reconnects, peers 1 and 2 report it up and the standing leader 2
+	// re-announces itself, so the rejoined node accepts leader 2 instead of
+	// electing itself.
 	port, err := strconv.Atoi(strings.Split(handles[3].addr, ":")[1])
 	if err != nil {
 		t.Fatalf("parse port from %q: %v", handles[3].addr, err)
 	}
-	tcp, udp, _ := openDualSocketOnPort(t, port)
+	tcp, _ := openSocket(t, port)
 
 	peers := make(map[int]string)
 	for id, handle := range handles {
 		peers[id] = handle.addr
 	}
-	cfg := Config{
-		ID:                   3,
-		Peers:                peers,
-		HeartbeatInterval:    60 * time.Millisecond,
-		HeartbeatTimeout:     60 * time.Millisecond,
-		MissedPings:          2,
-		ElectionTimeout:      800 * time.Millisecond,
-		RejoinObserverPeriod: 150 * time.Millisecond,
-		ControlPort:          port,
-		HeartbeatPort:        port,
-	}
+	cfg := wdTestConfig(3, peers, port)
 	wd := New(cfg, 2, logger)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- wd.run(ctx, tcp, udp)
+		done <- wd.run(ctx, tcp)
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -299,21 +282,13 @@ func TestWatchdogReadyOnlyAfterListeners(t *testing.T) {
 	redirectReady(t)
 	logger := slog.New(slog.NewTextHandler(&syncBuffer{}, nil))
 
-	occupied, _, _ := openDualSocket(t)
+	// Run must fail while the wildcard control port is taken; occupy it the
+	// same way Run binds it, not through a loopback-only listener.
+	occupied, _ := net.Listen("tcp4", ":0")
 	defer occupied.Close()
 	occupiedPort := occupied.Addr().(*net.TCPAddr).Port
 
-	cfg := Config{
-		ID:                   1,
-		Peers:                map[int]string{1: fmt.Sprintf("127.0.0.1:%d", occupiedPort)},
-		HeartbeatInterval:    60 * time.Millisecond,
-		HeartbeatTimeout:     60 * time.Millisecond,
-		MissedPings:          2,
-		ElectionTimeout:      800 * time.Millisecond,
-		RejoinObserverPeriod: 150 * time.Millisecond,
-		ControlPort:          occupiedPort,
-		HeartbeatPort:        occupiedPort,
-	}
+	cfg := wdTestConfig(1, map[int]string{1: fmt.Sprintf("127.0.0.1:%d", occupiedPort)}, occupiedPort)
 	wd := New(cfg, 1, logger)
 	if err := wd.Run(context.Background()); err == nil {
 		t.Fatal("Run succeeded with an occupied control port")
@@ -322,16 +297,14 @@ func TestWatchdogReadyOnlyAfterListeners(t *testing.T) {
 		t.Fatalf("ready file exists after failed Run: %v", err)
 	}
 
-	tcp, udp, freeAddr := openDualSocket(t)
+	tcp, freeAddr := openSocket(t, 0)
 	tcp.Close()
-	udp.Close()
 	freePort, err := strconv.Atoi(strings.Split(freeAddr, ":")[1])
 	if err != nil {
 		t.Fatalf("parse port from %q: %v", freeAddr, err)
 	}
 	cfg.Peers = map[int]string{1: freeAddr}
 	cfg.ControlPort = freePort
-	cfg.HeartbeatPort = freePort
 	wd = New(cfg, 1, logger)
 
 	ctx, cancel := context.WithCancel(context.Background())

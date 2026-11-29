@@ -35,26 +35,14 @@ func TestLoadConfigDefaults(t *testing.T) {
 		}
 	}
 
-	if cfg.HeartbeatInterval != 2*time.Second {
-		t.Errorf("HeartbeatInterval = %v, want 2s", cfg.HeartbeatInterval)
+	if cfg.Election.Timeout != 5*time.Second {
+		t.Errorf("Election.Timeout = %v, want 5s", cfg.Election.Timeout)
 	}
-	if cfg.HeartbeatTimeout != 1*time.Second {
-		t.Errorf("HeartbeatTimeout = %v, want 1s", cfg.HeartbeatTimeout)
-	}
-	if cfg.MissedPings != 3 {
-		t.Errorf("MissedPings = %d, want 3", cfg.MissedPings)
-	}
-	if cfg.ElectionTimeout != 5*time.Second {
-		t.Errorf("ElectionTimeout = %v, want 5s", cfg.ElectionTimeout)
-	}
-	if cfg.RejoinObserverPeriod != 10*time.Second {
-		t.Errorf("RejoinObserverPeriod = %v, want 10s", cfg.RejoinObserverPeriod)
+	if cfg.Election.ObserverPeriod != 10*time.Second {
+		t.Errorf("Election.ObserverPeriod = %v, want 10s", cfg.Election.ObserverPeriod)
 	}
 	if cfg.ControlPort != 9101 {
 		t.Errorf("ControlPort = %d, want 9101", cfg.ControlPort)
-	}
-	if cfg.HeartbeatPort != 9101 {
-		t.Errorf("HeartbeatPort = %d, want 9101", cfg.HeartbeatPort)
 	}
 }
 
@@ -82,16 +70,10 @@ func TestLoadConfigRejectsInvalidValues(t *testing.T) {
 		key   string
 		value string
 	}{
-		{"zero heartbeat interval", "WD_HEARTBEAT_INTERVAL", "0s"},
-		{"negative heartbeat interval", "WD_HEARTBEAT_INTERVAL", "-1s"},
-		{"unparsable heartbeat timeout", "WD_HEARTBEAT_TIMEOUT", "abc"},
 		{"zero election timeout", "WD_ELECTION_TIMEOUT", "0s"},
 		{"negative rejoin period", "WD_REJOIN_OBSERVER_PERIOD", "-5s"},
 		{"zero control port", "WD_CONTROL_PORT", "0"},
 		{"unparsable control port", "WD_CONTROL_PORT", "abc"},
-		{"out of range heartbeat port", "WD_HEARTBEAT_PORT", "70000"},
-		{"zero missed pings", "WD_MISSED_PINGS", "0"},
-		{"negative missed pings", "WD_MISSED_PINGS", "-2"},
 		{"zero ID", "WD_ID", "0"},
 		{"ID out of CSV range", "WD_ID", "4"},
 		{"unparsable ID", "WD_ID", "abc"},
