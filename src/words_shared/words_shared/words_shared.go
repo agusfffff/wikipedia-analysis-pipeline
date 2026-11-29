@@ -55,10 +55,12 @@ func NewWordsShared(config WordsSharedConfig, inputExchange, resultsExchange mid
 	if partitionsR <= 0 {
 		partitionsR = 2
 	}
+
 	parserQuantity := config.ParserQuantity
 	if parserQuantity <= 0 {
 		parserQuantity = 1
 	}
+
 	dir := config.StateDir
 	if dir == "" {
 		dir = state.ResolveDir("words_shared", config.PartitionID)
@@ -118,7 +120,7 @@ func (ws *WordsShared) process(msg middleware.Message) error {
 	}
 }
 
-// batch k from split_words: its effect is the words whose languages changed
+// batch k from split_words: effect is the words whose languages changed
 func (ws *WordsShared) handleBatch(msg middleware.Message) error {
 	clientID, _, k, pairs, isEOF, _, err := inner.DeserializeSplitWordsBatchWithSeq(&msg)
 	if err != nil {
@@ -178,8 +180,8 @@ func (ws *WordsShared) handleAbort(msg middleware.Message) error {
 }
 
 // effect of a batch: the words whose languages it changed, each with its
-// languages after the change (how many words, then word and languages). the
-// a words is in a log at most twice (2 languages)
+// languages after the change (how many words, then word and languages)
+// a words is at most twice (2 languages)
 func (ws *WordsShared) changes(clientID string, pairs []inner.WordLanguagesPair) []byte {
 	words := ws.languages[clientID]
 	changed := make(map[string]byte)
@@ -262,7 +264,7 @@ func (ws *WordsShared) closeIfComplete(clientID string, res batchlog.Result) err
 	return ws.flush(clientID)
 }
 
-// publishes, for every saved batch, the words it completed, then
+// publishes for every saved batch the words it completed, then
 // the end of query, then drops the client
 // SendPending skips batches confirmed
 func (ws *WordsShared) flush(clientID string) error {
@@ -272,9 +274,11 @@ func (ws *WordsShared) flush(clientID string) error {
 	if err != nil {
 		return fmt.Errorf("publishing Q3 results of client %s: %w", clientID, err)
 	}
+
 	if err := ws.sendQueryEnd(clientID); err != nil {
 		return err
 	}
+
 	if err := ws.log.Finish(clientID); err != nil {
 		return err
 	}
@@ -282,9 +286,7 @@ func (ws *WordsShared) flush(clientID string) error {
 	return nil
 }
 
-// the words batch k completed, with seq = k. a batch that completed none is
-// not published, only marked as sent. a corrupt effect is logged and what
-// could be read is published: failing would retry it forever
+// sends the words batch k completed and marks the not completed
 func (ws *WordsShared) sendResult(clientID string, k uint32, effect []byte) error {
 	var payload bytes.Buffer
 	err := forEachWord(effect, func(word string, langs byte) {
@@ -293,11 +295,13 @@ func (ws *WordsShared) sendResult(clientID string, k uint32, effect []byte) erro
 		}
 	})
 	if err != nil {
-		slog.Error("corrupt words_shared effect, publishing what could be read", "client", clientID, "k", k, "err", err)
+		slog.Error("corrupt words_shared effect", "client", clientID, "k", k, "err", err)
 	}
+
 	if payload.Len() == 0 {
 		return nil
 	}
+
 	msg, err := inner.SerializeQueryResultWithSeq(clientID, model.Query3, ws.partitionID, k, false, payload.String())
 	if err != nil {
 		return fmt.Errorf("serializing Q3 result message: %w", err)
@@ -310,6 +314,7 @@ func (ws *WordsShared) sendQueryEnd(clientID string) error {
 	if err != nil {
 		return fmt.Errorf("serializing end of Query3 for client %s: %w", clientID, err)
 	}
+
 	if err := ws.resultsExchange.SendWithKey(*endMsg, clientID); err != nil {
 		return fmt.Errorf("publishing end of Query3 for client %s: %w", clientID, err)
 	}
