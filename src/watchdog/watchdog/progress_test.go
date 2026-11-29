@@ -150,6 +150,23 @@ func TestProgressRestartedReplicaIsNotAdvanceEvidence(t *testing.T) {
 	}
 }
 
+func TestProgressFirstSampleAfterRestartIsNotAdvanceEvidence(t *testing.T) {
+	tracker, base := testTracker()
+	// parser_1 did real work early, then the whole role went quiet.
+	tracker.observe(ProgressSample{NodeID: "parser_1", Role: "parser", Count: 5, Generation: 1}, base)
+	// parser_2 is killed before its first pong is ever observed; its first
+	// sample only arrives after the restart, still at count 0. Seeding
+	// role-advance evidence from that sample flags the healthy quiet
+	// parser_1 — the live boot-storm cascade.
+	tracker.observe(ProgressSample{NodeID: "parser_2", Role: "parser", Count: 0, Generation: 2}, base.Add(20*time.Second))
+
+	for _, now := range []time.Duration{49 * time.Second, 55 * time.Second, 80 * time.Second} {
+		if ids := stalledIDs(tracker, base.Add(now)); len(ids) != 0 {
+			t.Fatalf("first sample after restart with no work must not stall replicas, got %v at +%s", ids, now)
+		}
+	}
+}
+
 func TestProgressQuietRoleRestartCascadeNeverStalls(t *testing.T) {
 	tracker, base := testTracker()
 	tracker.observe(ProgressSample{NodeID: "parser_1", Role: "parser", Count: 5, Generation: 1}, base)

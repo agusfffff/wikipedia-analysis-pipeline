@@ -70,8 +70,15 @@ func (t *progressTracker) observe(s ProgressSample, now time.Time) {
 		np.count = s.Count
 		np.lastAdvance = now
 		np.haveSample = true
-		if np.lastWork.IsZero() {
+		// Only real work is role-advance evidence. A (re)started replica
+		// reporting count 0 has done nothing yet in this generation; seeding
+		// lastWork from that baseline made an unsampled restarted replica
+		// look like recent progress and cascaded stalled restarts across
+		// healthy quiet replicas.
+		if s.Count > 0 {
 			np.lastWork = now
+		} else {
+			np.lastWork = time.Time{}
 		}
 		return
 	}
