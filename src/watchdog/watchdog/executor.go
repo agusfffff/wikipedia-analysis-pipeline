@@ -141,17 +141,19 @@ func (e *ActionExecutor) Run(ctx context.Context) error {
 		}
 		switch ev.Kind {
 		case RestartRequested:
-			switch {
-			case ev.Generation < st.generation:
+			if ev.Generation < st.generation {
 				e.logger.Debug("executor dropping stale restart request", "target", ev.TargetID, "generation", ev.Generation)
+				return
+			}
+			st.generation = ev.Generation
+			switch {
 			case st.restarting:
 				e.logger.Debug("executor coalescing restart request during grace", "target", ev.TargetID)
 			case time.Now().Before(st.cooldownUntil):
 				e.logger.Debug("executor coalescing restart request during cooldown", "target", ev.TargetID)
+			case st.attempts >= e.cfg.MaxRestartAttempts:
+				e.logger.Debug("executor coalescing restart request during backoff", "target", ev.TargetID)
 			default:
-				if ev.Generation > st.generation {
-					st.generation = ev.Generation
-				}
 				restart(ev.TargetID, st)
 			}
 		case RecoveryObserved:

@@ -114,6 +114,64 @@ func TestExecutorRestartsAndConfirmsNewGeneration(t *testing.T) {
 	}
 }
 
+func TestExecutorCoalescedRequestAdvancesGeneration(t *testing.T) {
+	cfg := ExecutorConfig{StartGrace: time.Hour, MaxRestartAttempts: 3}
+	ctrl := &fakeContainerController{}
+	events, _, _ := startExecutor(t, cfg, ctrl)
+
+	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 1}
+	waitForCalls(t, ctrl, 2, 2*time.Second)
+
+	// Coalesced during grace, but Gen5 still becomes the last known
+	// generation: a later RecoveryObserved Gen2 is stale and must not
+	// confirm or cancel the in-flight cycle.
+	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 5}
+	events <- ExecutorEvent{Kind: RecoveryObserved, TargetID: "parser_1", TargetKind: TargetNode, Generation: 2}
+	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 6}
+	assertNoExtraCalls(t, ctrl, 2, 100*time.Millisecond)
+
+	// A generation newer than the last known one confirms the restart.
+	events <- ExecutorEvent{Kind: RecoveryObserved, TargetID: "parser_1", TargetKind: TargetNode, Generation: 7}
+	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 8}
+	calls := waitForCalls(t, ctrl, 4, 2*time.Second)
+	if calls[2].kind != "kill" || calls[3].kind != "start" {
+		t.Fatalf("expected kill+start after confirmed recovery, got %v", calls[2:])
+	}
+}
+
+func TestExecutorCoalescesRequestsDuringBackoff(t *testing.T) {
+	cfg := ExecutorConfig{
+		StartGrace:         20 * time.Millisecond,
+		FailBackoff:        time.Hour,
+		MaxRestartAttempts: 1,
+	}
+	ctrl := &fakeContainerController{}
+	events, _, _ := startExecutor(t, cfg, ctrl)
+
+	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 1}
+	waitForCalls(t, ctrl, 2, 2*time.Second)
+
+	// The grace expiry exhausts the single attempt and schedules backoff.
+	// Until BackoffExpired arrives, external requests are coalesced and no
+	// Docker call happens even though the cooldown has long expired.
+	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 2}
+	assertNoExtraCalls(t, ctrl, 2, 150*time.Millisecond)
+
+	// Even a stale BackoffExpired does not restore eligibility.
+	events <- ExecutorEvent{Kind: BackoffExpired, TargetID: "parser_1", TargetKind: TargetNode, CycleID: 99}
+	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 3}
+	assertNoExtraCalls(t, ctrl, 2, 100*time.Millisecond)
+
+	// The live BackoffExpired (cycle 2: grace cycle 1, backoff cycle 2)
+	// recovers eligibility.
+	events <- ExecutorEvent{Kind: BackoffExpired, TargetID: "parser_1", TargetKind: TargetNode, CycleID: 2}
+	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 4}
+	calls := waitForCalls(t, ctrl, 4, 2*time.Second)
+	if calls[2].kind != "kill" || calls[3].kind != "start" {
+		t.Fatalf("expected kill+start after backoff expiry, got %v", calls[2:])
+	}
+}
+
 func TestExecutorSkipsStaleRequestAfterRecovery(t *testing.T) {
 	cfg := ExecutorConfig{StartGrace: time.Hour, MaxRestartAttempts: 3}
 	ctrl := &fakeContainerController{}
