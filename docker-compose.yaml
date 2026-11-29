@@ -392,6 +392,8 @@ services:
       - RESULTS_Q2_QUANTITY=3
       - SPLIT_WORDS_EXCHANGE=split_words
       - PARTITIONS_R=2
+      - TOP20_PREFIX=top20
+      - TOP20_AMOUNT=2
       - Q3_QUEUE=Abstract
       - PARSER_QUANTITY=3
       - RESULTS_Q1_QUANTITY=3
@@ -422,6 +424,8 @@ services:
       - RESULTS_Q2_QUANTITY=3
       - SPLIT_WORDS_EXCHANGE=split_words
       - PARTITIONS_R=2
+      - TOP20_PREFIX=top20
+      - TOP20_AMOUNT=2
       - Q3_QUEUE=Abstract
       - PARSER_QUANTITY=3
       - RESULTS_Q1_QUANTITY=3
@@ -452,6 +456,8 @@ services:
       - RESULTS_Q2_QUANTITY=3
       - SPLIT_WORDS_EXCHANGE=split_words
       - PARTITIONS_R=2
+      - TOP20_PREFIX=top20
+      - TOP20_AMOUNT=2
       - Q3_QUEUE=Abstract
       - PARSER_QUANTITY=3
       - RESULTS_Q1_QUANTITY=3
@@ -986,7 +992,7 @@ services:
       - STATE_DIR=/var/lib/tp-state
       - REPLICA_ID=1
       - TOP20_PREFIX=top20
-      - SUM_AMOUNT=3
+      - PARSER_QUANTITY=3
       - JOIN_PREFIX=top20_join
       - JOIN_AMOUNT=3
       - LOG_LEVEL=info
@@ -1011,7 +1017,7 @@ services:
       - STATE_DIR=/var/lib/tp-state
       - REPLICA_ID=2
       - TOP20_PREFIX=top20
-      - SUM_AMOUNT=3
+      - PARSER_QUANTITY=3
       - JOIN_PREFIX=top20_join
       - JOIN_AMOUNT=3
       - LOG_LEVEL=info

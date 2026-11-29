@@ -13,7 +13,7 @@ etapas stateful reciben ademas la cantidad de sus productores upstream para
 la coordinacion de EOF (stagesync):
   - results_q1 espera PARSER_QUANTITY closure reports
   - results_q2 espera PARSER_QUANTITY closure reports (el parser los manda directo)
-  - los top20_reducer esperan SUM_Q4_QUANTITY
+  - los top20_reducer esperan PARSER_QUANTITY ParsedEOF (el parser los manda directo)
   - top20_joiner espera PARTITIONS_R parciales y reparte por TOP20_JOINER_QUANTITY
   - sum_q5 espera COUNT_WORDS_QUANTITY EOFs y reparte entre AVG_JOINER_QUANTITY joiners
   - avg_joiner espera SUM_Q5_QUANTITY parciales
@@ -223,6 +223,8 @@ def build_services(cfg):
             f"RESULTS_Q2_QUANTITY={cfg['RESULTS_Q2_QUANTITY']}",
             "SPLIT_WORDS_EXCHANGE=split_words",
             f"PARTITIONS_R={cfg['PARTITIONS_R']}",
+            "TOP20_PREFIX=top20",
+            f"TOP20_AMOUNT={cfg['PARTITIONS_R']}",
             f"REPLICA_ID={i}",
         ])
 
@@ -301,7 +303,7 @@ def build_services(cfg):
         services[f"top20_reducer_{j}"] = node("top20_reducer", RABBIT_ENV + [
             f"REPLICA_ID={j + 1}",
             "TOP20_PREFIX=top20",
-            f"SUM_AMOUNT={cfg['SUM_Q4_QUANTITY']}",
+            f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             "JOIN_PREFIX=top20_join",
             f"JOIN_AMOUNT={cfg['TOP20_JOINER_QUANTITY']}",
             "LOG_LEVEL=info",

@@ -109,6 +109,8 @@ services:
       - RESULTS_Q2_QUANTITY=1
       - SPLIT_WORDS_EXCHANGE=split_words
       - PARTITIONS_R=2
+      - TOP20_PREFIX=top20
+      - TOP20_AMOUNT=2
       - Q3_QUEUE=Abstract
       - REPLICA_ID=1
     depends_on:
@@ -319,7 +321,7 @@ services:
       - RABBIT_PORT=5672
       - REPLICA_ID=1
       - TOP20_PREFIX=top20
-      - SUM_AMOUNT=1
+      - PARSER_QUANTITY=1
       - JOIN_PREFIX=top20_join
       - JOIN_AMOUNT=1
       - LOG_LEVEL=info
@@ -343,7 +345,7 @@ services:
       - RABBIT_PORT=5672
       - REPLICA_ID=2
       - TOP20_PREFIX=top20
-      - SUM_AMOUNT=1
+      - PARSER_QUANTITY=1
       - JOIN_PREFIX=top20_join
       - JOIN_AMOUNT=1
       - LOG_LEVEL=info

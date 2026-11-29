@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"fmt"
 	"testing"
 
 	"tp-wikimedia/common/messageprotocol/inner"
@@ -102,14 +103,14 @@ var (
 	allClasses   = article("2020-01-01", "en", `[{"name":"Biography"}]`, "abs")
 )
 
-// q2results and wordsShared: inputs of results_q2 and words_shared, where the
-// parser sends its ParsedEOF
+// q2results, wordsShared and top20: inputs of results_q2, words_shared and
+// top20_reducer, where the parser sends its ParsedEOF
 type queues struct {
-	q1, bio, abstract, q2results, wordsShared *middlewaretest.FakeMiddleware
+	q1, bio, abstract, q2results, wordsShared, top20 *middlewaretest.FakeMiddleware
 }
 
 func newQueues() queues {
-	return queues{middlewaretest.New(), middlewaretest.New(), middlewaretest.New(), middlewaretest.New(), middlewaretest.New()}
+	return queues{middlewaretest.New(), middlewaretest.New(), middlewaretest.New(), middlewaretest.New(), middlewaretest.New(), middlewaretest.New()}
 }
 
 // parser replica 1 of 1 whose log lives in dir, with 1 results_q2 replica
@@ -123,10 +124,20 @@ func newParserWithQ2(t *testing.T, dir string, q queues, resultsQ1, resultsQ2 in
 	return newParserWithAll(t, dir, q, resultsQ1, resultsQ2, 1)
 }
 
-func newParserWithAll(t *testing.T, dir string, q queues, resultsQ1, resultsQ2, q3Partitions int) *Parser {
+// partitions: how many Q3 (q3_0, q3_1...) and Q4 (top20_1, top20_2...) partitions
+func newParserWithAll(t *testing.T, dir string, q queues, resultsQ1, resultsQ2, partitions int) *Parser {
 	t.Helper()
-	finals := Finals{Q2Results: q.q2results, WordsShared: q.wordsShared}
-	p, err := New([ClassCount]middleware.Middleware{q.q1, q.bio, q.abstract}, finals, dir, 1, 1, resultsQ1, resultsQ2, q3Partitions)
+	var q3Keys, top20Keys []string
+	for j := 0; j < partitions; j++ {
+		q3Keys = append(q3Keys, fmt.Sprintf("q3_%d", j))
+		top20Keys = append(top20Keys, fmt.Sprintf("top20_%d", j+1))
+	}
+	finals := Finals{
+		ResultsQ2:     q.q2results,
+		WordsSharedQ3: Partitions{EOFExchange: q.wordsShared, Keys: q3Keys},
+		Top20Q4:       Partitions{EOFExchange: q.top20, Keys: top20Keys},
+	}
+	p, err := New([ClassCount]middleware.Middleware{q.q1, q.bio, q.abstract}, finals, dir, 1, 1, resultsQ1, resultsQ2)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -330,6 +341,30 @@ func TestQ3PartitionGetsItsParsedEOFWithoutAbstract(t *testing.T) {
 	eofs := parsedEOFs(t, q.wordsShared)
 	if len(eofs) != 2 || eofs[0] != (parsedEOF{"q3_0", 0, 0, 0}) || eofs[1] != (parsedEOF{"q3_1", 0, 0, 0}) {
 		t.Errorf("Q3 ParsedEOF = %+v, want abstract = 0 for q3_0 and q3_1", eofs)
+	}
+}
+
+func TestSendsTheAbstractTotalToEveryTop20Partition(t *testing.T) {
+	q := newQueues()
+	p := newParserWithAll(t, t.TempDir(), q, 1, 1, 2)
+
+	process(t, p, batch(t, "c1", 1, allClasses), batch(t, "c1", 2, onlyAbstract), batch(t, "c1", 3, onlyQ1), gatewayEOF(t, "c1", 3))
+
+	eofs := parsedEOFs(t, q.top20)
+	if len(eofs) != 2 || eofs[0] != (parsedEOF{"top20_1", 0, 0, 2}) || eofs[1] != (parsedEOF{"top20_2", 0, 0, 2}) {
+		t.Errorf("Q4 ParsedEOF = %+v, want abstract = 2 for top20_1 and top20_2", eofs)
+	}
+}
+
+func TestTop20PartitionGetsItsParsedEOFWithoutAbstract(t *testing.T) {
+	q := newQueues()
+	p := newParserWithAll(t, t.TempDir(), q, 1, 1, 2)
+
+	process(t, p, batch(t, "c1", 1, onlyQ1), gatewayEOF(t, "c1", 1))
+
+	eofs := parsedEOFs(t, q.top20)
+	if len(eofs) != 2 || eofs[0] != (parsedEOF{"top20_1", 0, 0, 0}) || eofs[1] != (parsedEOF{"top20_2", 0, 0, 0}) {
+		t.Errorf("Q4 ParsedEOF = %+v, want abstract = 0 for top20_1 and top20_2", eofs)
 	}
 }
 
