@@ -12,6 +12,7 @@ func setValidBaseEnv(t *testing.T) {
 	t.Helper()
 	t.Setenv("WD_ID", "2")
 	t.Setenv("WD_PEERS", "w1:9001, w2:9101, w3:9102")
+	t.Setenv("WD_NODES", "parser_1:9201, filter_q5_2:9202, avg_joiner_3:9203")
 }
 
 func TestLoadConfigDefaults(t *testing.T) {
@@ -51,6 +52,7 @@ func TestLoadConfigAcceptsFullPortRange(t *testing.T) {
 		t.Run("peer port "+port, func(t *testing.T) {
 			t.Setenv("WD_ID", "1")
 			t.Setenv("WD_PEERS", "w1:"+port+", w2:9101")
+			t.Setenv("WD_NODES", "n_1:9201")
 
 			if _, err := loadConfig(); err != nil {
 				t.Fatalf("loadConfig rejected peer port %s: %v", port, err)
@@ -156,6 +158,7 @@ func TestLoadConfigRejectsInvalidValues(t *testing.T) {
 func TestLoadConfigParsesPeersByPosition(t *testing.T) {
 	t.Setenv("WD_ID", "1")
 	t.Setenv("WD_PEERS", "a:1, b:2")
+	t.Setenv("WD_NODES", "n_1:9")
 
 	cfg, err := loadConfig()
 	if err != nil {
@@ -173,5 +176,212 @@ func TestLoadConfigParsesPeersByPosition(t *testing.T) {
 		if cfg.Peers[id] != addr {
 			t.Errorf("Peers[%d] = %q, want %q", id, cfg.Peers[id], addr)
 		}
+	}
+}
+
+func TestLoadConfigComponentDefaults(t *testing.T) {
+	setValidBaseEnv(t)
+
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig returned error: %v", err)
+	}
+
+	if cfg.Mesh.ReconnectInterval != time.Second {
+		t.Errorf("Mesh.ReconnectInterval = %v, want 1s", cfg.Mesh.ReconnectInterval)
+	}
+	if cfg.Mesh.KeepAlive != 5*time.Second {
+		t.Errorf("Mesh.KeepAlive = %v, want 5s", cfg.Mesh.KeepAlive)
+	}
+	if cfg.Monitor.Interval != 2*time.Second {
+		t.Errorf("Monitor.Interval = %v, want 2s", cfg.Monitor.Interval)
+	}
+	if cfg.Monitor.Timeout != time.Second {
+		t.Errorf("Monitor.Timeout = %v, want 1s", cfg.Monitor.Timeout)
+	}
+	if cfg.Monitor.MissedPings != 3 {
+		t.Errorf("Monitor.MissedPings = %d, want 3", cfg.Monitor.MissedPings)
+	}
+	if cfg.Monitor.NoProgressWindow != 30*time.Second {
+		t.Errorf("Monitor.NoProgressWindow = %v, want 30s", cfg.Monitor.NoProgressWindow)
+	}
+	if cfg.Executor.StartGrace != 20*time.Second {
+		t.Errorf("Executor.StartGrace = %v, want 20s", cfg.Executor.StartGrace)
+	}
+	if cfg.Executor.RestartCooldown != time.Minute {
+		t.Errorf("Executor.RestartCooldown = %v, want 1m", cfg.Executor.RestartCooldown)
+	}
+	if cfg.Executor.FailBackoff != 10*time.Minute {
+		t.Errorf("Executor.FailBackoff = %v, want 10m", cfg.Executor.FailBackoff)
+	}
+	if cfg.Executor.MaxRestartAttempts != 5 {
+		t.Errorf("Executor.MaxRestartAttempts = %d, want 5", cfg.Executor.MaxRestartAttempts)
+	}
+	if cfg.DockerSocket != "/var/run/docker.sock" {
+		t.Errorf("DockerSocket = %q, want /var/run/docker.sock", cfg.DockerSocket)
+	}
+}
+
+func TestLoadConfigParsesNodes(t *testing.T) {
+	t.Setenv("WD_ID", "1")
+	t.Setenv("WD_PEERS", "w1:9001, w2:9101")
+	t.Setenv("WD_NODES", "parser_1:9201, images_downloader_2:9202,client_3:9203, avg_joiner:9204")
+
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig returned error: %v", err)
+	}
+
+	want := []watchdog.NodeTarget{
+		{ID: "parser_1", Role: "parser", Addr: "parser_1:9201"},
+		{ID: "images_downloader_2", Role: "images_downloader", Addr: "images_downloader_2:9202"},
+		{ID: "client_3", Role: "client", Addr: "client_3:9203"},
+		{ID: "avg_joiner", Role: "avg_joiner", Addr: "avg_joiner:9204"},
+	}
+	if len(cfg.Monitor.Nodes) != len(want) {
+		t.Fatalf("Monitor.Nodes = %v, want %v", cfg.Monitor.Nodes, want)
+	}
+	for i, target := range want {
+		if cfg.Monitor.Nodes[i] != target {
+			t.Errorf("Monitor.Nodes[%d] = %+v, want %+v", i, cfg.Monitor.Nodes[i], target)
+		}
+	}
+}
+
+func TestLoadConfigRequiresNodes(t *testing.T) {
+	t.Setenv("WD_ID", "1")
+	t.Setenv("WD_PEERS", "w1:9001, w2:9101")
+
+	_, err := loadConfig()
+	if err == nil || !strings.Contains(err.Error(), "WD_NODES") {
+		t.Errorf("loadConfig error = %v, want error mentioning WD_NODES", err)
+	}
+}
+
+func TestLoadConfigRejectsInvalidNodes(t *testing.T) {
+	cases := []struct {
+		name  string
+		value string
+		want  string
+	}{
+		{"duplicate node id", "parser_1:9201, parser_1:9202", "duplicates"},
+		{"empty entry", "parser_1:9201,, filter_2:9202", "empty"},
+		{"zero node port", "parser_1:0", "invalid port"},
+		{"node port above max", "parser_1:65536", "invalid port"},
+		{"node without port", "parser_1", "host:port"},
+		{"unparsable node port", "parser_1:notaport", "invalid port"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("WD_ID", "1")
+			t.Setenv("WD_PEERS", "w1:9001, w2:9101")
+			t.Setenv("WD_NODES", tc.value)
+
+			_, err := loadConfig()
+			if err == nil {
+				t.Fatalf("loadConfig with WD_NODES=%q returned no error", tc.value)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("loadConfig error = %v, want error mentioning %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadConfigAcceptsFullNodePortRange(t *testing.T) {
+	for _, port := range []string{"1", "65535"} {
+		t.Run("node port "+port, func(t *testing.T) {
+			t.Setenv("WD_ID", "1")
+			t.Setenv("WD_PEERS", "w1:9001, w2:9101")
+			t.Setenv("WD_NODES", "parser_1:"+port)
+
+			if _, err := loadConfig(); err != nil {
+				t.Fatalf("loadConfig rejected node port %s: %v", port, err)
+			}
+		})
+	}
+}
+
+func TestLoadConfigRejectsInvalidPositiveValues(t *testing.T) {
+	cases := []struct {
+		name  string
+		key   string
+		value string
+	}{
+		{"zero mesh reconnect interval", "WD_MESH_RECONNECT_INTERVAL", "0s"},
+		{"negative mesh keepalive", "WD_MESH_KEEPALIVE", "-1s"},
+		{"zero ping interval", "WD_NODE_PING_INTERVAL", "0s"},
+		{"negative ping timeout", "WD_NODE_PING_TIMEOUT", "-500ms"},
+		{"zero missed pings", "WD_NODE_MISSED_PINGS", "0"},
+		{"negative missed pings", "WD_NODE_MISSED_PINGS", "-2"},
+		{"unparsable missed pings", "WD_NODE_MISSED_PINGS", "abc"},
+		{"zero no-progress window", "WD_NODE_NO_PROGRESS_WINDOW", "0s"},
+		{"zero start grace", "WD_EXECUTOR_START_GRACE", "0s"},
+		{"negative restart cooldown", "WD_EXECUTOR_RESTART_COOLDOWN", "-1s"},
+		{"zero fail backoff", "WD_EXECUTOR_FAIL_BACKOFF", "0s"},
+		{"zero max restart attempts", "WD_EXECUTOR_MAX_RESTART_ATTEMPTS", "0"},
+		{"negative max restart attempts", "WD_EXECUTOR_MAX_RESTART_ATTEMPTS", "-1"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setValidBaseEnv(t)
+			t.Setenv(tc.key, tc.value)
+
+			_, err := loadConfig()
+			if err == nil {
+				t.Fatalf("loadConfig with %s=%q returned no error", tc.key, tc.value)
+			}
+			if !strings.Contains(err.Error(), tc.key) {
+				t.Errorf("loadConfig error = %v, want error mentioning %s", err, tc.key)
+			}
+		})
+	}
+}
+
+func TestLoadConfigParsesOverrides(t *testing.T) {
+	setValidBaseEnv(t)
+	t.Setenv("WD_MESH_RECONNECT_INTERVAL", "250ms")
+	t.Setenv("WD_MESH_KEEPALIVE", "3s")
+	t.Setenv("WD_NODE_PING_INTERVAL", "500ms")
+	t.Setenv("WD_NODE_PING_TIMEOUT", "250ms")
+	t.Setenv("WD_NODE_MISSED_PINGS", "7")
+	t.Setenv("WD_NODE_NO_PROGRESS_WINDOW", "45s")
+	t.Setenv("WD_EXECUTOR_START_GRACE", "5s")
+	t.Setenv("WD_EXECUTOR_RESTART_COOLDOWN", "30s")
+	t.Setenv("WD_EXECUTOR_FAIL_BACKOFF", "2m")
+	t.Setenv("WD_EXECUTOR_MAX_RESTART_ATTEMPTS", "9")
+	t.Setenv("WD_DOCKER_SOCKET", "/tmp/docker.sock")
+
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig returned error: %v", err)
+	}
+
+	if cfg.Mesh.ReconnectInterval != 250*time.Millisecond ||
+		cfg.Mesh.KeepAlive != 3*time.Second ||
+		cfg.Monitor.Interval != 500*time.Millisecond ||
+		cfg.Monitor.Timeout != 250*time.Millisecond ||
+		cfg.Monitor.MissedPings != 7 ||
+		cfg.Monitor.NoProgressWindow != 45*time.Second ||
+		cfg.Executor.StartGrace != 5*time.Second ||
+		cfg.Executor.RestartCooldown != 30*time.Second ||
+		cfg.Executor.FailBackoff != 2*time.Minute ||
+		cfg.Executor.MaxRestartAttempts != 9 ||
+		cfg.DockerSocket != "/tmp/docker.sock" {
+		t.Errorf("unexpected config: %+v", cfg)
+	}
+}
+
+func TestLoadConfigIgnoresRemovedHeartbeatEnv(t *testing.T) {
+	setValidBaseEnv(t)
+	t.Setenv("WD_HEARTBEAT_INTERVAL", "garbage")
+	t.Setenv("WD_HEARTBEAT_TIMEOUT", "not-a-duration")
+	t.Setenv("WD_HEARTBEAT_PORT", "0")
+	t.Setenv("WD_MISSED_PINGS", "-1")
+
+	if _, err := loadConfig(); err != nil {
+		t.Fatalf("loadConfig failed with removed heartbeat variables set: %v", err)
 	}
 }

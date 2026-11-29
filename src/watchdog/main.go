@@ -8,6 +8,7 @@ import (
 	"syscall"
 	"time"
 
+	"tp-wikimedia/common/docker"
 	"tp-wikimedia/common/logging"
 	"tp-wikimedia/watchdog/watchdog"
 )
@@ -29,7 +30,8 @@ func run() int {
 	defer stop()
 
 	generation := uint64(time.Now().UnixNano())
-	wd := watchdog.New(cfg, generation, logger)
+	containers := docker.NewClient(cfg.DockerSocket)
+	wd := watchdog.New(cfg, generation, logger, containers)
 
 	if err := wd.Run(ctx); err != nil {
 		logger.Error("While running watchdog", "err", err)

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -91,6 +92,18 @@ func wdTestConfig(id int, peers map[int]string, controlPort int) Config {
 			Timeout:        800 * time.Millisecond,
 			ObserverPeriod: 150 * time.Millisecond,
 		},
+		Monitor: MonitorConfig{
+			Interval:         15 * time.Millisecond,
+			Timeout:          10 * time.Millisecond,
+			NoProgressWindow: time.Hour,
+			MissedPings:      2,
+		},
+		Executor: ExecutorConfig{
+			StartGrace:         time.Hour,
+			RestartCooldown:    10 * time.Millisecond,
+			FailBackoff:        time.Hour,
+			MaxRestartAttempts: 5,
+		},
 		ControlPort: controlPort,
 	}
 }
@@ -98,6 +111,14 @@ func wdTestConfig(id int, peers map[int]string, controlPort int) Config {
 // startCluster reserves one control socket per id, builds the shared peer
 // map and launches one watchdog per id through the internal run helper.
 func startCluster(t *testing.T, ids []int, generation uint64, logger *slog.Logger) map[int]*watchdogHandle {
+	return startClusterWithNodes(t, ids, generation, logger, nil, nil)
+}
+
+// startClusterWithNodes additionally wires every watchdog with the same
+// monitored node list and a per-id container controller (nil entries get
+// none).
+func startClusterWithNodes(t *testing.T, ids []int, generation uint64, logger *slog.Logger,
+	nodes []NodeTarget, controllers map[int]ContainerController) map[int]*watchdogHandle {
 	t.Helper()
 	sockets := make(map[int]net.Listener, len(ids))
 	addrs := make(map[int]string, len(ids))
@@ -114,7 +135,12 @@ func startCluster(t *testing.T, ids []int, generation uint64, logger *slog.Logge
 			peers[peerID] = addr
 		}
 		cfg := wdTestConfig(id, peers, sockets[id].Addr().(*net.TCPAddr).Port)
-		wd := New(cfg, generation, logger)
+		cfg.Monitor.Nodes = nodes
+		containers := controllers[id]
+		if containers == nil {
+			containers = &fakeContainerController{}
+		}
+		wd := New(cfg, generation, logger, containers)
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)
 		go func(tcp net.Listener) {
@@ -156,8 +182,7 @@ func waitFor(t *testing.T, desc string, cond func() bool) {
 
 func TestConsumeEventsClassifiesFatalErrors(t *testing.T) {
 	redirectReady(t)
-	wd := New(Config{ID: 1}, 1, slog.New(slog.NewTextHandler(&syncBuffer{}, nil)))
-
+	wd := New(Config{ID: 1}, 1, slog.New(slog.NewTextHandler(&syncBuffer{}, nil)), nil)
 	t.Run("component error while parent alive is fatal", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -240,7 +265,7 @@ func TestWatchdogDrainsLeaderChangesAndPeerEventsConcurrently(t *testing.T) {
 	}
 	close(events)
 
-	wd := New(Config{ID: 1}, 1, discardLogger())
+	wd := New(Config{ID: 1}, 1, discardLogger(), nil)
 	tracker := newPeerTracker(peers)
 	done := make(chan error, 1)
 	go func() {
@@ -314,7 +339,7 @@ func TestWatchdogRejoinObservesCurrentLeader(t *testing.T) {
 		peers[id] = handle.addr
 	}
 	cfg := wdTestConfig(3, peers, port)
-	wd := New(cfg, 2, logger)
+	wd := New(cfg, 2, logger, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
@@ -358,7 +383,7 @@ func TestWatchdogReadyOnlyAfterListeners(t *testing.T) {
 	occupiedPort := occupied.Addr().(*net.TCPAddr).Port
 
 	cfg := wdTestConfig(1, map[int]string{1: fmt.Sprintf("127.0.0.1:%d", occupiedPort)}, occupiedPort)
-	wd := New(cfg, 1, logger)
+	wd := New(cfg, 1, logger, nil)
 	if err := wd.Run(context.Background()); err == nil {
 		t.Fatal("Run succeeded with an occupied control port")
 	}
@@ -374,7 +399,7 @@ func TestWatchdogReadyOnlyAfterListeners(t *testing.T) {
 	}
 	cfg.Peers = map[int]string{1: freeAddr}
 	cfg.ControlPort = freePort
-	wd = New(cfg, 1, logger)
+	wd = New(cfg, 1, logger, nil)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -395,4 +420,316 @@ func TestWatchdogReadyOnlyAfterListeners(t *testing.T) {
 		_, err := os.Stat(ready.Path)
 		return os.IsNotExist(err)
 	})
+}
+
+// pingSourceTracker records how many pings each UDP remote sent to one fake
+// node, so tests can assert that exactly one monitor socket (the leader's)
+// pings at any time and that a failed leader's source goes silent.
+type pingSourceTracker struct {
+	mu      sync.Mutex
+	pings   int
+	remotes map[string]int
+}
+
+func (s *pingSourceTracker) record(remote *net.UDPAddr) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pings++
+	if s.remotes == nil {
+		s.remotes = make(map[string]int)
+	}
+	s.remotes[remote.String()]++
+}
+
+func (s *pingSourceTracker) reset() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pings = 0
+	s.remotes = make(map[string]int)
+}
+
+func (s *pingSourceTracker) pingCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pings
+}
+
+func (s *pingSourceTracker) countFrom(remote string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.remotes[remote]
+}
+
+func (s *pingSourceTracker) countExcept(remote string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	total := 0
+	for src, n := range s.remotes {
+		if src != remote {
+			total += n
+		}
+	}
+	return total
+}
+
+func (s *pingSourceTracker) snapshotRemotes() map[string]int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]int, len(s.remotes))
+	for src, n := range s.remotes {
+		out[src] = n
+	}
+	return out
+}
+
+func (s *pingSourceTracker) dominantRemote() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	best, bestN := "", -1
+	for src, n := range s.remotes {
+		if n > bestN {
+			best, bestN = src, n
+		}
+	}
+	return best
+}
+
+func remotesExcept(remotes map[string]int, exclude string) []string {
+	var out []string
+	for src := range remotes {
+		if src != exclude {
+			out = append(out, src)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// peerContainerName is the container a watchdog restart targets for a peer
+// address: the host part of the configured host:port.
+func peerContainerName(t *testing.T, addr string) string {
+	t.Helper()
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatalf("SplitHostPort(%q): %v", addr, err)
+	}
+	return host
+}
+
+func waitForCall(t *testing.T, f *fakeContainerController, timeout time.Duration, pred func(containerCall) bool) containerCall {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		for _, call := range f.snapshot() {
+			if pred(call) {
+				return call
+			}
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for matching call, got %v", f.snapshot())
+	return containerCall{}
+}
+
+func killCallFor(id string) func(containerCall) bool {
+	return func(c containerCall) bool { return c.kind == "kill" && c.id == id }
+}
+
+func orchestrationControllers() map[int]ContainerController {
+	return map[int]ContainerController{
+		1: &fakeContainerController{},
+		2: &fakeContainerController{},
+		3: &fakeContainerController{},
+	}
+}
+
+func TestOnlyLeaderMonitorsAndFailoverHandsOff(t *testing.T) {
+	redirectReady(t)
+	logger := slog.New(slog.NewTextHandler(&syncBuffer{}, nil))
+
+	trackerA := &pingSourceTracker{}
+	_, addrA := startUDPNode(t, "worker_1", func(_ *udpNode, seq uint64, remote *net.UDPAddr, reply func(uint64, protocol.NodePong)) {
+		trackerA.record(remote)
+		reply(seq, protocol.NodePong{ProcessedCount: 1, Generation: 1})
+	})
+	trackerB := &pingSourceTracker{}
+	_, addrB := startUDPNode(t, "worker_2", func(_ *udpNode, seq uint64, remote *net.UDPAddr, reply func(uint64, protocol.NodePong)) {
+		trackerB.record(remote)
+		reply(seq, protocol.NodePong{ProcessedCount: 1, Generation: 1})
+	})
+	nodes := []NodeTarget{
+		{ID: "worker_1", Role: "worker", Addr: addrA},
+		{ID: "worker_2", Role: "worker", Addr: addrB},
+	}
+
+	handles := startClusterWithNodes(t, []int{1, 2, 3}, 1, logger, nodes, orchestrationControllers())
+
+	waitForLeader(t, handles[3].wd, 3)
+	trackerA.reset()
+	trackerB.reset()
+	waitFor(t, "leader pings every node", func() bool {
+		return trackerA.pingCount() >= 3 && trackerB.pingCount() >= 3
+	})
+
+	// Exactly one UDP source (the leader's monitor socket) pings both nodes.
+	remotesA := trackerA.snapshotRemotes()
+	remotesB := trackerB.snapshotRemotes()
+	if len(remotesA) != 1 || len(remotesB) != 1 {
+		t.Fatalf("nodes pinged from %v and %v, want a single source each", remotesA, remotesB)
+	}
+	oldRemote := trackerA.dominantRemote()
+	if other := trackerB.dominantRemote(); other != oldRemote {
+		t.Fatalf("nodes pinged from different sources %q and %q", oldRemote, other)
+	}
+
+	// Stop the leader: its pings stop and the successor pings every node.
+	if err := handles[3].stop(); err != nil {
+		t.Fatalf("watchdog 3 did not stop cleanly: %v", err)
+	}
+
+	waitForLeader(t, handles[1].wd, 2)
+	waitForLeader(t, handles[2].wd, 2)
+	trackerA.reset()
+	trackerB.reset()
+	waitFor(t, "successor pings every node", func() bool {
+		return trackerA.pingCount() >= 3 && trackerB.pingCount() >= 3
+	})
+
+	newA := remotesExcept(trackerA.snapshotRemotes(), oldRemote)
+	newB := remotesExcept(trackerB.snapshotRemotes(), oldRemote)
+	if len(newA) != 1 || len(newB) != 1 || newA[0] != newB[0] {
+		t.Fatalf("successor sources = %v and %v, want one shared new source", newA, newB)
+	}
+	if before := trackerA.countFrom(oldRemote); before != 0 {
+		t.Fatalf("old leader source still pinging after handoff: %d pings", before)
+	}
+}
+
+func TestLeaderRestartsAlreadyDownPeerOnAssumption(t *testing.T) {
+	redirectReady(t)
+	logger := slog.New(slog.NewTextHandler(&syncBuffer{}, nil))
+
+	_, addr := startUDPNode(t, "worker_1", answeringNode(1))
+	nodes := []NodeTarget{{ID: "worker_1", Role: "worker", Addr: addr}}
+	controllers := orchestrationControllers()
+	ctrl2 := controllers[2].(*fakeContainerController)
+	ctrl3 := controllers[3].(*fakeContainerController)
+
+	handles := startClusterWithNodes(t, []int{1, 2, 3}, 1, logger, nodes, controllers)
+	waitForLeader(t, handles[3].wd, 3)
+
+	// Peer 1 goes down while 3 leads: the standing leader restarts it.
+	if err := handles[1].stop(); err != nil {
+		t.Fatalf("watchdog 1 did not stop cleanly: %v", err)
+	}
+	wantContainer := peerContainerName(t, handles[1].addr)
+	waitForCall(t, ctrl3, 5*time.Second, killCallFor(wantContainer))
+
+	// While a follower, 2 generates no actions at all.
+	assertNoExtraCalls(t, ctrl2, 0, 300*time.Millisecond)
+
+	// Fail over to 2: it must restart the already-down peer right on
+	// assumption, without waiting for a new connectivity event.
+	if err := handles[3].stop(); err != nil {
+		t.Fatalf("watchdog 3 did not stop cleanly: %v", err)
+	}
+	waitForLeader(t, handles[2].wd, 2)
+	waitForCall(t, ctrl2, 5*time.Second, killCallFor(wantContainer))
+	waitForCall(t, ctrl2, 5*time.Second, func(c containerCall) bool {
+		return c.kind == "start" && c.id == wantContainer
+	})
+}
+
+func TestFollowerDoesNotRestartNodesOrPeers(t *testing.T) {
+	redirectReady(t)
+	logger := slog.New(slog.NewTextHandler(&syncBuffer{}, nil))
+
+	_, silentAddr := startUDPNode(t, "silent_1", func(*udpNode, uint64, *net.UDPAddr, func(uint64, protocol.NodePong)) {})
+	nodes := []NodeTarget{{ID: "silent_1", Role: "silent", Addr: silentAddr}}
+	controllers := orchestrationControllers()
+	ctrl1 := controllers[1].(*fakeContainerController)
+	ctrl2 := controllers[2].(*fakeContainerController)
+	ctrl3 := controllers[3].(*fakeContainerController)
+
+	handles := startClusterWithNodes(t, []int{1, 2, 3}, 1, logger, nodes, controllers)
+	waitForLeader(t, handles[3].wd, 3)
+
+	// The monitored node goes down: only the leader's executor restarts it.
+	waitForCall(t, ctrl3, 5*time.Second, killCallFor("silent_1"))
+
+	// A peer goes down: again only the leader restarts it.
+	if err := handles[1].stop(); err != nil {
+		t.Fatalf("watchdog 1 did not stop cleanly: %v", err)
+	}
+	waitForCall(t, ctrl3, 5*time.Second, killCallFor(peerContainerName(t, handles[1].addr)))
+
+	// Followers never ping nodes nor restart anything.
+	assertNoExtraCalls(t, ctrl1, 0, 300*time.Millisecond)
+	assertNoExtraCalls(t, ctrl2, 0, 300*time.Millisecond)
+}
+
+func TestOldMonitorPongCannotReachNewTerm(t *testing.T) {
+	redirectReady(t)
+	logger := slog.New(slog.NewTextHandler(&syncBuffer{}, nil))
+
+	var mu sync.Mutex
+	respond := true
+	generation := uint64(1)
+	setResponse := func(r bool, g uint64) {
+		mu.Lock()
+		defer mu.Unlock()
+		respond, generation = r, g
+	}
+	tracker := &pingSourceTracker{}
+	_, addr := startUDPNode(t, "worker_1", func(_ *udpNode, seq uint64, remote *net.UDPAddr, reply func(uint64, protocol.NodePong)) {
+		tracker.record(remote)
+		mu.Lock()
+		ok, gen := respond, generation
+		mu.Unlock()
+		if ok {
+			reply(seq, protocol.NodePong{ProcessedCount: 1, Generation: gen})
+		}
+	})
+	nodes := []NodeTarget{{ID: "worker_1", Role: "worker", Addr: addr}}
+	controllers := orchestrationControllers()
+	ctrl1 := controllers[1].(*fakeContainerController)
+	ctrl2 := controllers[2].(*fakeContainerController)
+
+	handles := startClusterWithNodes(t, []int{1, 2, 3}, 1, logger, nodes, controllers)
+	waitForLeader(t, handles[3].wd, 3)
+	tracker.reset()
+	waitFor(t, "leader pings", func() bool { return tracker.pingCount() >= 3 })
+	oldRemote := tracker.dominantRemote()
+
+	// Leave pings unanswered in the old term, then kill its leader.
+	setResponse(false, 1)
+	waitFor(t, "unanswered old-term pings", func() bool { return tracker.pingCount() >= 5 })
+	if err := handles[3].stop(); err != nil {
+		t.Fatalf("watchdog 3 did not stop cleanly: %v", err)
+	}
+	oldCount := tracker.countFrom(oldRemote)
+
+	// The node recovers with a fresh generation under the new leader; pongs
+	// answering the dead term's pings must not leak into the new term.
+	setResponse(true, 2)
+	waitForLeader(t, handles[2].wd, 2)
+	waitFor(t, "new leader pings", func() bool { return tracker.countExcept(oldRemote) >= 3 })
+
+	if after := tracker.countFrom(oldRemote); after != oldCount {
+		t.Fatalf("old term source kept pinging after handoff: %d -> %d", oldCount, after)
+	}
+
+	// The follower never acted, and the new term never saw a stale restart or
+	// recovery for the node: only the down peer container is restarted.
+	assertNoExtraCalls(t, ctrl1, 0, 300*time.Millisecond)
+	for _, call := range ctrl2.snapshot() {
+		if call.id == "worker_1" {
+			t.Fatalf("stale monitor event reached the new term: %v", call)
+		}
+	}
+	mark := len(ctrl2.snapshot())
+	time.Sleep(300 * time.Millisecond)
+	if calls := ctrl2.snapshot(); len(calls) != mark {
+		t.Fatalf("new term processed stale events, extra calls: %v", calls[mark:])
+	}
 }

@@ -8,8 +8,11 @@ type Config struct {
 
 	Mesh     MeshConfig
 	Election ElectionConfig
+	Monitor  MonitorConfig
+	Executor ExecutorConfig
 
-	ControlPort int
+	ControlPort  int
+	DockerSocket string
 }
 
 type ElectionConfig struct {
