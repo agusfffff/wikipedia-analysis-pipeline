@@ -17,6 +17,10 @@ import (
 
 const eventAttr = "event"
 
+// dialUDP is the socket constructor used by pinger dials; tests override it
+// to count or intercept dials.
+var dialUDP = net.DialUDP
+
 // NodeTarget identifies one monitored processing node.
 type NodeTarget struct {
 	ID   string
@@ -141,6 +145,12 @@ func (m *NodeMonitor) runPinger(ctx context.Context, target NodeTarget, samples 
 			return
 		case <-ticker.C:
 		}
+		if p.state == nodeDown {
+			// The node is down: drop the connected socket so this tick's
+			// dial re-resolves DNS, in case a restarted container received
+			// a different IP address. No-op when the socket is already nil.
+			p.closeConn()
+		}
 		if p.conn == nil {
 			if !p.dial() {
 				p.handleMiss()
@@ -168,12 +178,12 @@ func (p *nodePinger) closeConn() {
 // on cancellation, so an in-flight read never outlives the pinger. It
 // reports false on failure; the caller counts the miss and retries next tick.
 func (p *nodePinger) dial() bool {
-	addr, err := net.ResolveUDPAddr("udp", p.target.Addr)
+	addr, err := net.ResolveUDPAddr("udp4", p.target.Addr)
 	if err != nil {
 		p.monitor.logger.Warn("node address unresolved", "node", p.target.ID, "addr", p.target.Addr, "err", err)
 		return false
 	}
-	conn, err := net.DialUDP("udp4", nil, addr)
+	conn, err := dialUDP("udp4", nil, addr)
 	if err != nil {
 		p.monitor.logger.Warn("node socket dial failed", "node", p.target.ID, "addr", p.target.Addr, "err", err)
 		return false

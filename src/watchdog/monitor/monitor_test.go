@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -450,6 +451,47 @@ func TestMonitorFastRestartEmitsRecoveryWithoutDownTransition(t *testing.T) {
 	if n := collector.count(recoveryFor("worker_1")); n != 1 {
 		t.Fatalf("expected exactly one recovery event, got %d", n)
 	}
+}
+
+func TestMonitorReResolvesAddressWhileDown(t *testing.T) {
+	var dialCalls atomic.Int64
+	origDial := dialUDP
+	dialUDP = func(network string, laddr, raddr *net.UDPAddr) (*net.UDPConn, error) {
+		dialCalls.Add(1)
+		return origDial(network, laddr, raddr)
+	}
+	t.Cleanup(func() { dialUDP = origDial })
+
+	// Reserve a loopback port and release it: dials succeed but no UDP
+	// server ever answers, so the node goes down and stays down.
+	probe, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	silentAddr := probe.LocalAddr().String()
+	probe.Close()
+
+	cfg := MonitorConfig{
+		Nodes:            []NodeTarget{{ID: "silent_1", Role: "silent", Addr: silentAddr}},
+		Interval:         5 * time.Millisecond,
+		Timeout:          10 * time.Millisecond,
+		NoProgressWindow: time.Hour,
+		MissedPings:      2,
+	}
+	collector, _, _ := startMonitor(t, cfg)
+
+	collector.waitFor(t, 5*time.Second, restartFor("silent_1"))
+
+	// While down, every tick must close and re-dial the socket, re-resolving
+	// DNS each time: the dial counter must keep growing past the initial dial.
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if dialCalls.Load() >= 3 {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatalf("expected at least 3 dials while down, got %d", dialCalls.Load())
 }
 
 func TestMonitorCancelCleansPendingWaits(t *testing.T) {
