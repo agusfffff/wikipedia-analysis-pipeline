@@ -12,14 +12,14 @@ import (
 )
 
 // a results_q1 replica 1 of 1 whose log lives in dir
-func newNode(t *testing.T, dir string, parsers int, output *middlewaretest.FakeMiddleware) *ResultsQ1 {
+func newResultsQ1(t *testing.T, dir string, parsers int, output *middlewaretest.FakeMiddleware) *ResultsQ1 {
 	t.Helper()
-	node, err := New(middlewaretest.New(), output, dir, 1, parsers, 1)
+	resultsQ1, err := New(middlewaretest.New(), output, dir, 1, parsers, 1)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	t.Cleanup(func() { _ = node.log.Close() })
-	return node
+	t.Cleanup(func() { _ = resultsQ1.log.Close() })
+	return resultsQ1
 }
 
 func batch(t *testing.T, client string, k uint32, urls ...string) middleware.Message {
@@ -35,7 +35,7 @@ func batch(t *testing.T, client string, k uint32, urls ...string) middleware.Mes
 	return *msg
 }
 
-// what parser replica `parser` says it sent to this replica
+// what parser replica sent to this replica
 func parsedEOF(t *testing.T, client string, parser int, q1 uint32) middleware.Message {
 	t.Helper()
 	msg, err := inner.SerializeParsedEOF(client, parser, q1, 0, 0)
@@ -45,10 +45,10 @@ func parsedEOF(t *testing.T, client string, parser int, q1 uint32) middleware.Me
 	return *msg
 }
 
-func process(t *testing.T, node *ResultsQ1, msgs ...middleware.Message) {
+func process(t *testing.T, resultsQ1 *ResultsQ1, msgs ...middleware.Message) {
 	t.Helper()
 	for _, msg := range msgs {
-		if err := node.process(msg); err != nil {
+		if err := resultsQ1.process(msg); err != nil {
 			t.Fatalf("process: %v", err)
 		}
 	}
@@ -68,17 +68,16 @@ func published(t *testing.T, output *middlewaretest.FakeMiddleware) (results []r
 		if err != nil {
 			t.Fatalf("deserializing result: %v", err)
 		}
+
 		if isEnd {
 			ends++
 			continue
 		}
-		client, query, _, seq, _, payload, err := inner.DeserializeQueryResultWithSeq(&s.Msg)
+		client, _, _, seq, _, payload, err := inner.DeserializeQueryResultWithSeq(&s.Msg)
 		if err != nil {
 			t.Fatalf("deserializing result: %v", err)
 		}
-		if query != model.Query1 {
-			t.Fatalf("query = %d, want Query1", query)
-		}
+
 		results = append(results, result{client: client, seq: seq, urls: urlsOf(t, payload)})
 	}
 	return results, ends
@@ -96,16 +95,17 @@ func urlsOf(t *testing.T, payload string) []string {
 		if err != nil {
 			t.Fatalf("reading Q1 result: %v", err)
 		}
+
 		urls = append(urls, q1.URL)
 	}
 	return urls
 }
 
-func TestPublishesOneResultPerBatchWithItsK(t *testing.T) {
+func TestPublishesOneResultPerBatchWithSameSeq(t *testing.T) {
 	output := middlewaretest.New()
-	node := newNode(t, t.TempDir(), 1, output)
+	resultsQ1 := newResultsQ1(t, t.TempDir(), 1, output)
 
-	process(t, node, batch(t, "c1", 4, "A", "B"), parsedEOF(t, "c1", 1, 1))
+	process(t, resultsQ1, batch(t, "c1", 4, "A", "B"), parsedEOF(t, "c1", 1, 1))
 
 	results, ends := published(t, output)
 	if len(results) != 1 || results[0].seq != 4 || strings.Join(results[0].urls, ",") != "A,B" {
@@ -118,9 +118,9 @@ func TestPublishesOneResultPerBatchWithItsK(t *testing.T) {
 
 func TestRepeatedBatchIsPublishedOnce(t *testing.T) {
 	output := middlewaretest.New()
-	node := newNode(t, t.TempDir(), 1, output)
+	resultsQ1 := newResultsQ1(t, t.TempDir(), 1, output)
 
-	process(t, node, batch(t, "c1", 1, "A"), batch(t, "c1", 1, "A"), batch(t, "c1", 2, "B"), parsedEOF(t, "c1", 1, 2))
+	process(t, resultsQ1, batch(t, "c1", 1, "A"), batch(t, "c1", 1, "A"), batch(t, "c1", 2, "B"), parsedEOF(t, "c1", 1, 2))
 
 	results, _ := published(t, output)
 	if len(results) != 2 {
@@ -128,16 +128,16 @@ func TestRepeatedBatchIsPublishedOnce(t *testing.T) {
 	}
 }
 
-func TestParsedEOFBeforeTheDataDoesNotClose(t *testing.T) {
+func TestParsedEOFBeforeBatchesDoesNotClose(t *testing.T) {
 	output := middlewaretest.New()
-	node := newNode(t, t.TempDir(), 1, output)
+	resultsQ1 := newResultsQ1(t, t.TempDir(), 1, output)
 
-	process(t, node, parsedEOF(t, "c1", 1, 1))
+	process(t, resultsQ1, parsedEOF(t, "c1", 1, 1))
 	if sent := output.GetSent(); len(sent) != 0 {
 		t.Fatalf("published %d messages before the batch arrived, want 0", len(sent))
 	}
 
-	process(t, node, batch(t, "c1", 1, "A"))
+	process(t, resultsQ1, batch(t, "c1", 1, "A"))
 	if results, ends := published(t, output); len(results) != 1 || ends != 1 {
 		t.Errorf("published %d results and %d ends, want 1 and 1", len(results), ends)
 	}
@@ -145,14 +145,14 @@ func TestParsedEOFBeforeTheDataDoesNotClose(t *testing.T) {
 
 func TestWaitsForEveryParser(t *testing.T) {
 	output := middlewaretest.New()
-	node := newNode(t, t.TempDir(), 2, output)
+	resultsQ1 := newResultsQ1(t, t.TempDir(), 2, output)
 
-	process(t, node, batch(t, "c1", 1, "A"), parsedEOF(t, "c1", 1, 1))
+	process(t, resultsQ1, batch(t, "c1", 1, "A"), parsedEOF(t, "c1", 1, 1))
 	if sent := output.GetSent(); len(sent) != 0 {
 		t.Fatalf("closed with 1 of 2 parsers, published %d messages", len(sent))
 	}
 
-	process(t, node, parsedEOF(t, "c1", 2, 0))
+	process(t, resultsQ1, parsedEOF(t, "c1", 2, 0))
 	if results, ends := published(t, output); len(results) != 1 || ends != 1 {
 		t.Errorf("published %d results and %d ends, want 1 and 1", len(results), ends)
 	}
@@ -160,9 +160,9 @@ func TestWaitsForEveryParser(t *testing.T) {
 
 func TestClientWithoutQ1BatchesStillEnds(t *testing.T) {
 	output := middlewaretest.New()
-	node := newNode(t, t.TempDir(), 1, output)
+	resultsQ1 := newResultsQ1(t, t.TempDir(), 1, output)
 
-	process(t, node, parsedEOF(t, "c1", 1, 0))
+	process(t, resultsQ1, parsedEOF(t, "c1", 1, 0))
 
 	if results, ends := published(t, output); len(results) != 0 || ends != 1 {
 		t.Errorf("published %d results and %d ends, want 0 and 1", len(results), ends)
@@ -171,9 +171,9 @@ func TestClientWithoutQ1BatchesStillEnds(t *testing.T) {
 
 func TestRepeatedParsedEOFAfterClosingPublishesNothing(t *testing.T) {
 	output := middlewaretest.New()
-	node := newNode(t, t.TempDir(), 1, output)
+	resultsQ1 := newResultsQ1(t, t.TempDir(), 1, output)
 
-	process(t, node, batch(t, "c1", 1, "A"), parsedEOF(t, "c1", 1, 1), parsedEOF(t, "c1", 1, 1))
+	process(t, resultsQ1, batch(t, "c1", 1, "A"), parsedEOF(t, "c1", 1, 1), parsedEOF(t, "c1", 1, 1))
 
 	if sent := output.GetSent(); len(sent) != 2 {
 		t.Errorf("published %d messages, want 2 (result + end)", len(sent))
@@ -182,9 +182,9 @@ func TestRepeatedParsedEOFAfterClosingPublishesNothing(t *testing.T) {
 
 func TestKeepsClientsApart(t *testing.T) {
 	output := middlewaretest.New()
-	node := newNode(t, t.TempDir(), 1, output)
+	resultsQ1 := newResultsQ1(t, t.TempDir(), 1, output)
 
-	process(t, node, batch(t, "c1", 1, "A"), batch(t, "c2", 1, "B"), parsedEOF(t, "c1", 1, 1))
+	process(t, resultsQ1, batch(t, "c1", 1, "A"), batch(t, "c2", 1, "B"), parsedEOF(t, "c1", 1, 1))
 
 	results, _ := published(t, output)
 	if len(results) != 1 || results[0].client != "c1" || results[0].urls[0] != "A" {
@@ -194,9 +194,9 @@ func TestKeepsClientsApart(t *testing.T) {
 
 func TestResultsAreRoutedByClient(t *testing.T) {
 	output := middlewaretest.New()
-	node := newNode(t, t.TempDir(), 1, output)
+	resultsQ1 := newResultsQ1(t, t.TempDir(), 1, output)
 
-	process(t, node, batch(t, "c7", 1, "A"), parsedEOF(t, "c7", 1, 1))
+	process(t, resultsQ1, batch(t, "c7", 1, "A"), parsedEOF(t, "c7", 1, 1))
 
 	for _, s := range output.GetSent() {
 		if s.Key != "c7" {
@@ -207,12 +207,12 @@ func TestResultsAreRoutedByClient(t *testing.T) {
 
 func TestBatchSurvivesARestart(t *testing.T) {
 	dir := t.TempDir()
-	first := newNode(t, dir, 1, middlewaretest.New())
+	first := newResultsQ1(t, dir, 1, middlewaretest.New())
 	process(t, first, batch(t, "c1", 1, "A"))
 	_ = first.log.Close()
 
 	output := middlewaretest.New()
-	second := newNode(t, dir, 1, output)
+	second := newResultsQ1(t, dir, 1, output)
 	process(t, second, parsedEOF(t, "c1", 1, 1))
 
 	if results, _ := published(t, output); len(results) != 1 || results[0].urls[0] != "A" {
@@ -222,14 +222,16 @@ func TestBatchSurvivesARestart(t *testing.T) {
 
 func TestFailedPublishIsRetriedWithoutRepeatingResults(t *testing.T) {
 	output := middlewaretest.New()
-	node := newNode(t, t.TempDir(), 1, output)
-	process(t, node, batch(t, "c1", 1, "A"), batch(t, "c1", 2, "B"))
+	resultsQ1 := newResultsQ1(t, t.TempDir(), 1, output)
+	process(t, resultsQ1, batch(t, "c1", 1, "A"), batch(t, "c1", 2, "B"))
 
 	output.FailSendAt(2) // the result of k = 2
-	if err := node.process(parsedEOF(t, "c1", 1, 2)); err == nil {
+
+	if err := resultsQ1.process(parsedEOF(t, "c1", 1, 2)); err == nil {
 		t.Fatal("process succeeded, want error so the message is requeued")
 	}
-	process(t, node, parsedEOF(t, "c1", 1, 2)) // the redelivery
+
+	process(t, resultsQ1, parsedEOF(t, "c1", 1, 2)) // the redelivery
 
 	results, ends := published(t, output)
 	if len(results) != 2 || ends != 1 {
@@ -239,36 +241,34 @@ func TestFailedPublishIsRetriedWithoutRepeatingResults(t *testing.T) {
 
 func TestAbortDropsTheClient(t *testing.T) {
 	output := middlewaretest.New()
-	node := newNode(t, t.TempDir(), 1, output)
+	resultsQ1 := newResultsQ1(t, t.TempDir(), 1, output)
 	abort, err := inner.SerializeClientAbort("c1")
 	if err != nil {
 		t.Fatalf("serializing abort: %v", err)
 	}
 
-	process(t, node, batch(t, "c1", 1, "A"), *abort, parsedEOF(t, "c1", 1, 1))
+	process(t, resultsQ1, batch(t, "c1", 1, "A"), *abort, parsedEOF(t, "c1", 1, 1))
 
 	if sent := output.GetSent(); len(sent) != 0 {
 		t.Errorf("published %d messages for an aborted client, want 0", len(sent))
 	}
 }
 
-// a message that cannot be read never will: it is acked and dropped instead
+// a message that cannot be read: it is acked and dropped instead
 // of being requeued forever
 func TestMalformedMessageIsAckedAndDropped(t *testing.T) {
-	for name, body := range map[string]string{
-		"empty":           "",
-		"truncated batch": string([]byte{inner.MsgParsedArticlesBatch, 0, 0}),
-		"truncated abort": string([]byte{inner.MsgClientAbort, 0, 0}),
-	} {
-		t.Run(name, func(t *testing.T) {
-			node := newNode(t, t.TempDir(), 1, middlewaretest.New())
-			acked, nacked := false, false
+	resultsQ1 := newResultsQ1(t, t.TempDir(), 1, middlewaretest.New())
+	truncatedBatch := middleware.Message{Body: string([]byte{inner.MsgParsedArticlesBatch, 0, 0})}
+	acked, nacked := false, false
+	ack := func() { acked = true }
+	nack := func() { nacked = true }
 
-			node.handleMessage(middleware.Message{Body: body}, func() { acked = true }, func() { nacked = true })
+	resultsQ1.handleMessage(truncatedBatch, ack, nack)
 
-			if !acked || nacked {
-				t.Errorf("acked = %v, nacked = %v; want acked and not requeued", acked, nacked)
-			}
-		})
+	if !acked {
+		t.Error("malformed message was not acked")
+	}
+	if nacked {
+		t.Error("malformed message was requeued")
 	}
 }

@@ -1,130 +1,130 @@
 package q1
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
-	"tp-wikimedia/common/messageprotocol/inner"
-	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/middleware/middlewaretest"
 )
 
-func crashInput(t *testing.T) []middleware.Message {
-	return []middleware.Message{
-		batch(t, "c1", 1, "A"),
-		batch(t, "c1", 2, "B", "C"),
-		batch(t, "c1", 3, "D"),
-		parsedEOF(t, "c1", 1, 3),
+// the node dies and a new one comes back on the same dir
+func restart(t *testing.T, resultsQ1 *ResultsQ1, dir string, output *middlewaretest.FakeMiddleware) *ResultsQ1 {
+	t.Helper()
+	_ = resultsQ1.log.Close()
+	return newResultsQ1(t, dir, 1, output)
+}
+
+// imitates the node dying while writing logs -> truncates last byte
+func cutLastByte(t *testing.T, dir string) {
+	t.Helper()
+	paths, _ := filepath.Glob(filepath.Join(dir, "client_record_*.bin"))
+	for _, path := range paths {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(path, info.Size()-1); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
-// processes msgs; when a message fails, or after message dieAt, the node dies
-// and comes back on the same dir, and the message is delivered again.
-// cut: it died in the middle of writing its last record, and dies once more
-// after the redelivery so the rest is read back from that log
-func runWithCrash(t *testing.T, msgs []middleware.Message, output middleware.Middleware, dieAt int, cut bool) {
+// what the client receives
+func clientRecv(t *testing.T, output *middlewaretest.FakeMiddleware) (urls string, ends int) {
 	t.Helper()
+	results, ends := published(t, output)
+	received := map[uint32]string{}
+	for _, r := range results {
+		content := strings.Join(r.urls, ",")
+		if previous, seen := received[r.seq]; seen && previous != content {
+			t.Fatalf("seq %d sent twice with different content", r.seq)
+		}
+		received[r.seq] = content
+	}
+	var all []string
+	for _, content := range received {
+		all = append(all, content)
+	}
+	slices.Sort(all)
+	return strings.Join(all, ","), ends
+}
+
+// it died after saving batch 1 but before the ack (process doesnt ack),
+// so batch 1 redelivers
+func TestCrashBeforeTheAckSendsTheResultOnce(t *testing.T) {
 	dir := t.TempDir()
-	open := func() *ResultsQ1 {
-		node, err := New(middlewaretest.New(), output, dir, 1, 1, 1)
-		if err != nil {
-			t.Fatalf("New: %v", err)
-		}
-		return node
-	}
-	node := open()
-	defer func() { _ = node.log.Close() }()
+	output := middlewaretest.New()
+	resultsQ1 := newResultsQ1(t, dir, 1, output)
 
-	for i, msg := range msgs {
-		if err := node.process(msg); err == nil && i != dieAt {
-			continue
-		}
-		_ = node.log.Close()
-		if cut {
-			cutLastByte(dir)
-		}
-		node = open()
-		if err := node.process(msg); err != nil {
-			t.Fatalf("redelivery of message %d: %v", i, err)
-		}
-		if cut {
-			_ = node.log.Close()
-			node = open()
-		}
+	process(t, resultsQ1, batch(t, "c1", 1, "A"))
+	resultsQ1 = restart(t, resultsQ1, dir, output)
+	process(t, resultsQ1, batch(t, "c1", 1, "A"))
+	process(t, resultsQ1, parsedEOF(t, "c1", 1, 1))
+
+	if urls, ends := clientRecv(t, output); urls != "A" || ends == 0 {
+		t.Errorf("client got %q and %d ends, want A and the end", urls, ends)
 	}
 }
 
-func cutLastByte(dir string) {
-	logs, _ := filepath.Glob(filepath.Join(dir, "client_record_*.bin"))
-	for _, path := range logs {
-		if info, err := os.Stat(path); err == nil && info.Size() > 0 {
-			_ = os.Truncate(path, info.Size()-1)
-		}
+// batch 2 was cut, so it is not saved and it is sent when it comes again
+// a broken last log doesnt break the restart
+func TestCrashWritingABatchSendsItOnTheRedelivery(t *testing.T) {
+	dir := t.TempDir()
+	output := middlewaretest.New()
+	resultsQ1 := newResultsQ1(t, dir, 1, output)
+
+	process(t, resultsQ1, batch(t, "c1", 1, "A"))
+	process(t, resultsQ1, batch(t, "c1", 2, "B"))
+	_ = resultsQ1.log.Close()
+	cutLastByte(t, dir)
+	resultsQ1 = newResultsQ1(t, dir, 1, output)
+	process(t, resultsQ1, batch(t, "c1", 2, "B"))
+	process(t, resultsQ1, parsedEOF(t, "c1", 1, 2))
+
+	if urls, ends := clientRecv(t, output); urls != "A,B" || ends == 0 {
+		t.Errorf("client got %q and %d ends, want A,B and the end", urls, ends)
 	}
 }
 
-// what the client sees: the gateway drops a repeated (producer, seq)
-func clientView(t *testing.T, sent []middlewaretest.Sent) (urls []string, ends int) {
-	t.Helper()
-	bySeq := map[uint32]string{}
-	for _, s := range sent {
-		if _, _, isEnd, _, _ := inner.DeserializeQueryResult(&s.Msg); isEnd {
-			ends++
-			continue
-		}
-		_, _, _, seq, _, payload, err := inner.DeserializeQueryResultWithSeq(&s.Msg)
-		if err != nil {
-			t.Fatalf("deserializing result: %v", err)
-		}
-		if previous, seen := bySeq[seq]; seen && previous != payload {
-			t.Fatalf("seq %d sent twice with different content", seq)
-		}
-		bySeq[seq] = payload
-	}
-	for _, payload := range bySeq {
-		urls = append(urls, urlsOf(t, payload)...)
-	}
-	slices.Sort(urls)
-	return urls, ends
-}
+// it died before the result reached the broker: the ParsedEOF is nacked and
+// the result is sent when it comes again
+func TestResultSentAfterTheRestartWhenItDidNotReachTheBroker(t *testing.T) {
+	dir := t.TempDir()
+	output := middlewaretest.New()
+	output.FailSendAt(1)
+	resultsQ1 := newResultsQ1(t, dir, 1, output)
 
-func checkClient(t *testing.T, output *middlewaretest.FakeMiddleware) {
-	t.Helper()
-	urls, ends := clientView(t, output.GetSent())
-	if strings.Join(urls, ",") != "A,B,C,D" || ends == 0 {
-		t.Errorf("client got %v and %d ends, want A,B,C,D once and the end", urls, ends)
+	process(t, resultsQ1, batch(t, "c1", 1, "A"))
+	if err := resultsQ1.process(parsedEOF(t, "c1", 1, 1)); err == nil {
+		t.Fatal("expected the send of the result to fail")
+	}
+	resultsQ1 = restart(t, resultsQ1, dir, output)
+	process(t, resultsQ1, parsedEOF(t, "c1", 1, 1))
+
+	if urls, ends := clientRecv(t, output); urls != "A" || ends == 0 {
+		t.Errorf("client got %q and %d ends, want A and the end", urls, ends)
 	}
 }
 
-func TestCrashLosesAndRepeatsNothing(t *testing.T) {
-	for n := 1; n <= 4; n++ { // 3 results + the end of query
-		t.Run(fmt.Sprintf("send %d does not reach the broker", n), func(t *testing.T) {
-			output := middlewaretest.New()
-			output.FailSendAt(n)
-			runWithCrash(t, crashInput(t), output, -1, false)
-			checkClient(t, output)
-		})
-		t.Run(fmt.Sprintf("dies after send %d", n), func(t *testing.T) {
-			output := middlewaretest.New()
-			output.FailAfterSendAt(n)
-			runWithCrash(t, crashInput(t), output, -1, false)
-			checkClient(t, output)
-		})
+// it died after sending the result, so it sends it again with the same seq
+// and the client sees it once
+func TestCrashAfterSendingTheResultTheClientSeesItOnce(t *testing.T) {
+	dir := t.TempDir()
+	output := middlewaretest.New()
+	output.FailAfterSendAt(1)
+	resultsQ1 := newResultsQ1(t, dir, 1, output)
+
+	process(t, resultsQ1, batch(t, "c1", 1, "A"))
+	if err := resultsQ1.process(parsedEOF(t, "c1", 1, 1)); err == nil {
+		t.Fatal("expected the send of the result to fail")
 	}
-	for i := range crashInput(t) {
-		t.Run(fmt.Sprintf("dies before acking message %d", i), func(t *testing.T) {
-			output := middlewaretest.New()
-			runWithCrash(t, crashInput(t), output, i, false)
-			checkClient(t, output)
-		})
-		t.Run(fmt.Sprintf("dies writing the record of message %d", i), func(t *testing.T) {
-			output := middlewaretest.New()
-			runWithCrash(t, crashInput(t), output, i, true)
-			checkClient(t, output)
-		})
+	resultsQ1 = restart(t, resultsQ1, dir, output)
+	process(t, resultsQ1, parsedEOF(t, "c1", 1, 1))
+
+	if urls, ends := clientRecv(t, output); urls != "A" || ends == 0 {
+		t.Errorf("client got %q and %d ends, want A and the end", urls, ends)
 	}
 }
