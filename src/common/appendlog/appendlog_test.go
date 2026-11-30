@@ -204,38 +204,3 @@ func TestAppendRecoversAfterAFailedWrite(t *testing.T) {
 		t.Fatalf("got records %q, want %q", got, want)
 	}
 }
-
-// reading from where the last record ended gives only the ones appended after
-func TestForEachFromReadsOnlyTheNewRecords(t *testing.T) {
-	cr := New(t.TempDir())
-	defer cr.Close()
-	_ = cr.Append("c1", []byte("a"))
-	_ = cr.Append("c1", []byte("b"))
-
-	var end int64
-	err := cr.ForEachFrom("c1", 0, func(record []byte, recordEnd int64) error {
-		end = recordEnd
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("ForEachFrom: %v", err)
-	}
-	if end != 10 { // 2 records of 4 bytes of size + 1 byte
-		t.Fatalf("end = %d, want 10", end)
-	}
-
-	_ = cr.Append("c1", []byte("c"))
-
-	var got []string
-	err = cr.ForEachFrom("c1", end, func(record []byte, recordEnd int64) error {
-		got = append(got, string(record))
-		end = recordEnd
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("ForEachFrom: %v", err)
-	}
-	if !reflect.DeepEqual(got, []string{"c"}) || end != 15 {
-		t.Fatalf("got %q ending at %d, want [c] ending at 15", got, end)
-	}
-}

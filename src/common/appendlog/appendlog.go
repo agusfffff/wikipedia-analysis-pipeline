@@ -164,17 +164,10 @@ func writeRecord(w *bufio.Writer, record []byte) error {
 	return w.Flush()
 }
 
-// calls fn with every complete record of clientID, reopening the file from disk
-// If the last record was truncated due to an abrupt crash, it is ignored
+// ForEach calls fn with every complete record of clientID, reopening the deterministic
+// file from disk if needed (e.g., after a process restart). If the last record was
+// truncated due to an abrupt crash, it is ignored.
 func (s *Log) ForEach(clientID string, fn func(record []byte) error) error {
-	return s.ForEachFrom(clientID, 0, func(record []byte, _ int64) error {
-		return fn(record)
-	})
-}
-
-// like ForEach but starting at a byte, which must be the end of a
-// record (or 0). It return the end, offset after the record
-func (s *Log) ForEachFrom(clientID string, from int64, fn func(record []byte, end int64) error) error {
 	s.mu.Lock()
 	if sf, ok := s.files[clientID]; ok {
 		if err := sf.w.Flush(); err != nil {
@@ -194,11 +187,7 @@ func (s *Log) ForEachFrom(clientID string, from int64, fn func(record []byte, en
 	}
 	defer f.Close()
 
-	if _, err := f.Seek(from, io.SeekStart); err != nil {
-		return err
-	}
 	r := bufio.NewReader(f)
-	pos := from
 	for {
 		var size uint32
 		if err := binary.Read(r, binary.BigEndian, &size); err != nil {
@@ -214,8 +203,7 @@ func (s *Log) ForEachFrom(clientID string, from int64, fn func(record []byte, en
 			}
 			return err
 		}
-		pos += 4 + int64(size)
-		if err := fn(record, pos); err != nil {
+		if err := fn(record); err != nil {
 			return err
 		}
 	}
