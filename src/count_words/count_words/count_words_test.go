@@ -145,9 +145,9 @@ func TestCountWordsRoutesBatchBySeqNum(t *testing.T) {
 	}
 }
 
-func TestCountWordsForwardsAbortToEverySumQ5Replica(t *testing.T) {
+func TestCountWordsForwardsAbortToEverySumQ5AndFilterQ5Replica(t *testing.T) {
 	queue2020, queue2021 := middlewaretest.New(), middlewaretest.New()
-	countWords := createCountWords(t, CountWordsConfig{Id: 1, SumQ5Quantity: 2}, queue2020, queue2021)
+	countWords := createCountWords(t, CountWordsConfig{Id: 1, SumQ5Quantity: 2, FilterQ5Quantity: 3}, queue2020, queue2021)
 	abort, err := inner.SerializeClientAbort("c1")
 	if err != nil {
 		t.Fatal(err)
@@ -158,8 +158,8 @@ func TestCountWordsForwardsAbortToEverySumQ5Replica(t *testing.T) {
 	if got, want := keys(queue2020), []string{"1", "2"}; !slices.Equal(got, want) {
 		t.Errorf("2020 keys = %v, want %v", got, want)
 	}
-	if got := len(queue2021.GetSent()); got != 0 {
-		t.Errorf("%d messages sent to 2021, want 0", got)
+	if got, want := keys(queue2021), []string{"1", "2", "3"}; !slices.Equal(got, want) {
+		t.Errorf("2021 keys = %v, want %v", got, want)
 	}
 }
 

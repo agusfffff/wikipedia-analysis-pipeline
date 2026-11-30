@@ -87,11 +87,15 @@ func (countwords *CountWords) handleMessage(msg middleware.Message, ack func(), 
 	ack()
 }
 
-// forwardAbort sends the client's abort to every sum_q5 replica; filter_q5
-// gets it later through the average broadcast.
+// forwardAbort sends the client's abort to every sum_q5 and filter_q5 replica
 func (countwords *CountWords) forwardAbort(msg *middleware.Message) error {
 	for r := 1; r <= countwords.sumQ5Quantity; r++ {
 		if err := countwords.queue2020.SendWithKey(*msg, strconv.Itoa(r)); err != nil {
+			return err
+		}
+	}
+	for r := 1; r <= countwords.filterQ5Quantity; r++ {
+		if err := countwords.queue2021.SendWithKey(*msg, strconv.Itoa(r)); err != nil {
 			return err
 		}
 	}
