@@ -1,4 +1,4 @@
-package election
+package testutils
 
 import (
 	"bytes"
@@ -10,16 +10,16 @@ import (
 	"time"
 )
 
-// captureHandler accumulates several nodes' log records into a
+// CaptureHandler accumulates several nodes' log records into a
 // concurrency-safe buffer.
-type captureHandler struct {
+type CaptureHandler struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
 }
 
-func (h *captureHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *CaptureHandler) Enabled(context.Context, slog.Level) bool { return true }
 
-func (h *captureHandler) Handle(_ context.Context, r slog.Record) error {
+func (h *CaptureHandler) Handle(_ context.Context, r slog.Record) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.buf.WriteString(r.Message)
@@ -35,34 +35,34 @@ func (h *captureHandler) Handle(_ context.Context, r slog.Record) error {
 	return nil
 }
 
-func (h *captureHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
-func (h *captureHandler) WithGroup(string) slog.Handler      { return h }
+func (h *CaptureHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *CaptureHandler) WithGroup(string) slog.Handler      { return h }
 
-func (h *captureHandler) contains(sub string) bool {
+func (h *CaptureHandler) Contains(sub string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return strings.Contains(h.buf.String(), sub)
 }
 
-func (h *captureHandler) reset() {
+func (h *CaptureHandler) Reset() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.buf.Reset()
 }
 
-func (h *captureHandler) String() string {
+func (h *CaptureHandler) String() string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.buf.String()
 }
 
-func waitLogEvent(t *testing.T, h *captureHandler, event string) {
+func WaitLogEvent(t *testing.T, h *CaptureHandler, event string) {
 	t.Helper()
-	deadline := time.NewTimer(elTestDeadline)
+	deadline := time.NewTimer(ElTestDeadline)
 	defer deadline.Stop()
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
-	for !h.contains(event) {
+	for !h.Contains(event) {
 		select {
 		case <-ticker.C:
 		case <-deadline.C:
