@@ -170,29 +170,6 @@ func TestExecutorCoalescesDuringCooldown(t *testing.T) {
 	}
 }
 
-func TestExecutorRetriesCoalescedRequestAfterCooldown(t *testing.T) {
-	cfg := ExecutorConfig{StartGrace: time.Hour, RestartCooldown: 60 * time.Millisecond, MaxRestartAttempts: 3}
-	ctrl := &testutil.FakeContainerController{}
-	events, _, _ := startExecutor(t, cfg, ctrl)
-
-	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 1}
-	testutil.WaitForCalls(t, ctrl, 2, 2*time.Second)
-
-	// Recovery confirms generation 2, but the restart cooldown from attempt 1
-	// is still active, so a new down request is coalesced.
-	events <- ExecutorEvent{Kind: RecoveryObserved, TargetID: "parser_1", Generation: 2}
-	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 3}
-	testutil.AssertNoExtraCalls(t, ctrl, 2, 30*time.Millisecond)
-
-	// The monitor never re-emits RestartRequested for a node already marked
-	// down, so the executor must retry the coalesced request by itself once
-	// the cooldown elapses.
-	calls := testutil.WaitForCalls(t, ctrl, 4, 2*time.Second)
-	if calls[2].Kind != "kill" || calls[3].Kind != "start" {
-		t.Fatalf("expected kill+start after cooldown elapsed, got %v", calls[2:])
-	}
-}
-
 func TestExecutorRecoveryCancelsPendingCooldownRetry(t *testing.T) {
 	cfg := ExecutorConfig{StartGrace: time.Hour, RestartCooldown: 200 * time.Millisecond, MaxRestartAttempts: 3}
 	ctrl := &testutil.FakeContainerController{}

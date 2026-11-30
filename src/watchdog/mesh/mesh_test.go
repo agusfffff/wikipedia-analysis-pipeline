@@ -546,33 +546,34 @@ func TestMeshFullSendQueueClosesSession(t *testing.T) {
 	expectNoMeshEvent(t, n.m.Events()) // exactly one Down: stale teardowns stay quiet
 }
 
-func TestMeshRejectsWrongDirectionHello(t *testing.T) {
-	logger := testutil.DiscardLogger()
-	ln := listenTCP(t)
-	addr := ln.Addr().String()
-	peers := map[int]string{1: addr, 2: "127.0.0.1:1"}
+// TestMeshRejectsInvalidHello covers inbound handshakes that violate the mesh
+// rules: a higher ID must wait to be dialed, and only known peers are
+// accepted. Both get the same reject-close treatment.
+func TestMeshRejectsInvalidHello(t *testing.T) {
+	cases := []struct {
+		name      string
+		meshID    int
+		rawID     int
+		extraPeer int
+	}{
+		{"higher id must wait to be dialed", 1, 2, 2},
+		{"unknown peer", 3, 9, 4},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := testutil.DiscardLogger()
+			ln := listenTCP(t)
+			addr := ln.Addr().String()
+			peers := map[int]string{tc.meshID: addr, tc.extraPeer: "127.0.0.1:1"}
 
-	n := startMesh(t, 1, 1, peers, ln, logger)
+			n := startMesh(t, tc.meshID, 1, peers, ln, logger)
 
-	// Peer 2 must wait to be dialed; a hello from a higher ID is rejected.
-	c := rawDial(t, addr)
-	sendRawHello(t, c, 2, 1)
-	expectRejectClose(t, c)
-	expectNoMeshEvent(t, n.m.Events())
-}
-
-func TestMeshRejectsUnknownPeer(t *testing.T) {
-	logger := testutil.DiscardLogger()
-	ln := listenTCP(t)
-	addr := ln.Addr().String()
-	peers := map[int]string{3: addr, 4: "127.0.0.1:1"}
-
-	n := startMesh(t, 3, 1, peers, ln, logger)
-
-	c := rawDial(t, addr)
-	sendRawHello(t, c, 9, 1)
-	expectRejectClose(t, c)
-	expectNoMeshEvent(t, n.m.Events())
+			c := rawDial(t, addr)
+			sendRawHello(t, c, tc.rawID, 1)
+			expectRejectClose(t, c)
+			expectNoMeshEvent(t, n.m.Events())
+		})
+	}
 }
 
 func TestMeshRunClosesEventsOnInvalidConfig(t *testing.T) {

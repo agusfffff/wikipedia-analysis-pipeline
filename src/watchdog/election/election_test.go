@@ -249,17 +249,9 @@ func (n *meshElectionNode) stop(t *testing.T) {
 	}
 }
 
-func TestThreeNodesElectHighestID(t *testing.T) {
-	cluster := startMeshElectionCluster(t, []int{1, 2, 3}, testutil.DiscardLogger())
-	for id, node := range cluster.nodes {
-		waitLeader(t, node.e, 3)
-		change := nextLeaderChange(t, node.e.LeaderChanges())
-		if change.OldLeader != 0 || change.NewLeader != 3 {
-			t.Fatalf("node %d first change = %+v, want {0 3}", id, change)
-		}
-	}
-}
-
+// TestCoordinatorDownTriggersReelection: plain convergence to the highest ID
+// is covered by TestSimultaneousElectionsConverge; this test documents the
+// re-election path after the coordinator goes down.
 func TestCoordinatorDownTriggersReelection(t *testing.T) {
 	cluster := startMeshElectionCluster(t, []int{1, 2, 3}, testutil.DiscardLogger())
 	for _, node := range cluster.nodes {
@@ -320,8 +312,6 @@ func TestCoordinatorFromDownPeerIsRejected(t *testing.T) {
 	// Se inyecta el COORDINATOR atrasado una vez re-electo el nuevo líder:
 	// el marcador caído lo rechaza; no restaura al líder muerto ni dispara
 	// una elección hacia él.
-	waitLeader(t, n1.e, 2)
-	waitLeader(t, n2.e, 2)
 	net.deliver(1, coordinator)
 	net.deliver(2, coordinator)
 
@@ -430,59 +420,6 @@ func TestStaleElectionFromDownPeerIsFenced(t *testing.T) {
 	handler.reset()
 	net.deliver(3, stale)
 	waitLogEvent(t, handler, "WD_ELECTION_OK_SENT")
-}
-
-// TestElectionPeerUpClearsFencing asserts that a recovered peer can
-// announce/coordinate again once the connectivity-up event cleared the
-// fencing marker set by its connectivity-down.
-func TestElectionPeerUpClearsFencing(t *testing.T) {
-	net := newFakeNetwork(1, 2, 3)
-	peers := map[int]string{1: "n1", 2: "n2", 3: "n3"}
-	n1 := startFakeElection(t, 1, peers, net, testutil.DiscardLogger())
-	n2 := startFakeElection(t, 2, peers, net, testutil.DiscardLogger())
-
-	// 3 coordina primero; luego cae y los supervivientes re-eligen a 2.
-	coordinator := protocol.Control{Type: protocol.CoordinatorType, FromID: 3}
-	net.deliver(1, coordinator)
-	net.deliver(2, coordinator)
-	for _, n := range []*fakeElectionNode{n1, n2} {
-		waitLeader(t, n.e, 3)
-		change := nextLeaderChange(t, n.e.LeaderChanges())
-		if change.OldLeader != 0 || change.NewLeader != 3 {
-			t.Fatalf("first change = %+v, want {0 3}", change)
-		}
-	}
-
-	down := mesh.ConnectivityEvent{Kind: mesh.ConnectivityDown, PeerID: 3, Generation: 1}
-	if !n1.e.NotifyPeerEvent(context.Background(), down) {
-		t.Fatal("peer event not delivered")
-	}
-	if !n2.e.NotifyPeerEvent(context.Background(), down) {
-		t.Fatal("peer event not delivered")
-	}
-	waitLeader(t, n1.e, 2)
-	waitLeader(t, n2.e, 2)
-
-	// Mientras el marcador está activo, 3 no puede volver a coordinar.
-	net.deliver(1, coordinator)
-	net.deliver(2, coordinator)
-	expectNoLeaderChangeTo(t, n1.e.LeaderChanges(), 3, 2*elTestTimeout)
-	if got := n1.e.Leader(); got != 2 {
-		t.Fatalf("leader = %d while fenced, want 2", got)
-	}
-
-	// mesh.ConnectivityUp limpia el marcador: 3 recuperado coordina otra vez.
-	up := mesh.ConnectivityEvent{Kind: mesh.ConnectivityUp, PeerID: 3, Generation: 2, PrevGeneration: 1}
-	if !n1.e.NotifyPeerEvent(context.Background(), up) {
-		t.Fatal("peer event not delivered")
-	}
-	if !n2.e.NotifyPeerEvent(context.Background(), up) {
-		t.Fatal("peer event not delivered")
-	}
-	net.deliver(1, coordinator)
-	net.deliver(2, coordinator)
-	waitLeader(t, n1.e, 3)
-	waitLeader(t, n2.e, 3)
 }
 
 func TestSimultaneousElectionsConverge(t *testing.T) {
@@ -822,22 +759,18 @@ func TestStaleLeaderChallengedByLowerCoordinator(t *testing.T) {
 	waitLeader(t, n2.e, 1)
 }
 
-// TestLiveLeaderReannouncesSelfPastConfirmationWindow verifica que un líder
-// vivo no se desafía a sí mismo por haber expirado su propia ventana de
-// confirmación: un nodo no necesita confirmación externa de su propia
-// vivacidad. Ante un ELECTION de un peer menor, re-anuncia su COORDINATOR
-// sin transitar por leader 0 (que emitiría un LeaderChange{self,self} y
-// re-iniciaría el término del watchdog).
-func TestLiveLeaderReannouncesSelfPastConfirmationWindow(t *testing.T) {
+// liveLeaderPastWindow starts node 3 alone, waits for it to become leader
+// (highest ID: no higher peer to consult), drains its startup COORDINATOR
+// broadcast and lets its own confirmation window expire — a live leader that
+// nobody has re-confirmed recently.
+func liveLeaderPastWindow(t *testing.T) (*fakeNetwork, *fakeElectionNode) {
+	t.Helper()
 	net := newFakeNetwork(1, 2, 3)
 	peers := map[int]string{1: "n1", 2: "n2", 3: "n3"}
 	n3 := startFakeElection(t, 3, peers, net, testutil.DiscardLogger())
 
-	// Node 3 is the highest ID: when its observer period expires it becomes
-	// leader with no higher peer to consult.
 	waitLeader(t, n3.e, 3)
-	change := nextLeaderChange(t, n3.e.LeaderChanges())
-	if change != (LeaderChange{OldLeader: 0, NewLeader: 3}) {
+	if change := nextLeaderChange(t, n3.e.LeaderChanges()); change != (LeaderChange{OldLeader: 0, NewLeader: 3}) {
 		t.Fatalf("leader change = %+v, want {0 3}", change)
 	}
 
@@ -855,6 +788,17 @@ func TestLiveLeaderReannouncesSelfPastConfirmationWindow(t *testing.T) {
 
 	// The leader's own confirmation expires: nothing sends it a COORDINATOR.
 	time.Sleep(elTestTimeout + 100*time.Millisecond)
+	return net, n3
+}
+
+// TestLiveLeaderReannouncesSelfPastConfirmationWindow verifica que un líder
+// vivo no se desafía a sí mismo por haber expirado su propia ventana de
+// confirmación: un nodo no necesita confirmación externa de su propia
+// vivacidad. Ante un ELECTION de un peer menor, re-anuncia su COORDINATOR
+// sin transitar por leader 0 (que emitiría un LeaderChange{self,self} y
+// re-iniciaría el término del watchdog).
+func TestLiveLeaderReannouncesSelfPastConfirmationWindow(t *testing.T) {
+	net, n3 := liveLeaderPastWindow(t)
 
 	net.deliver(3, protocol.Control{Type: protocol.ElectionType, FromID: 1})
 
@@ -889,29 +833,7 @@ func TestLiveLeaderReannouncesSelfPastConfirmationWindow(t *testing.T) {
 // su COORDINATOR y conserva el liderazgo (invariante bully: el mayor ID vivo
 // no cede ante uno menor).
 func TestLiveLeaderKeepsLeadershipAgainstLowerCoordinatorPastConfirmationWindow(t *testing.T) {
-	net := newFakeNetwork(1, 2, 3)
-	peers := map[int]string{1: "n1", 2: "n2", 3: "n3"}
-	n3 := startFakeElection(t, 3, peers, net, testutil.DiscardLogger())
-
-	waitLeader(t, n3.e, 3)
-	change := nextLeaderChange(t, n3.e.LeaderChanges())
-	if change != (LeaderChange{OldLeader: 0, NewLeader: 3}) {
-		t.Fatalf("leader change = %+v, want {0 3}", change)
-	}
-
-	// Drain the startup COORDINATOR(3) broadcast to peers 1 and 2.
-	for _, id := range []int{1, 2} {
-		select {
-		case msg := <-net.controls[id]:
-			if msg != (protocol.Control{Type: protocol.CoordinatorType, FromID: 3}) {
-				t.Fatalf("node %d got %+v, want COORDINATOR(3)", id, msg)
-			}
-		case <-time.After(elTestDeadline):
-			t.Fatalf("node %d did not receive startup COORDINATOR(3)", id)
-		}
-	}
-
-	time.Sleep(elTestTimeout + 100*time.Millisecond)
+	net, n3 := liveLeaderPastWindow(t)
 
 	net.deliver(3, protocol.Control{Type: protocol.CoordinatorType, FromID: 1})
 

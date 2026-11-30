@@ -16,47 +16,49 @@ func setValidBaseEnv(t *testing.T) {
 	t.Setenv("WD_NODES", "parser_1:9201, filter_q5_2:9202, avg_joiner_3:9203")
 }
 
-func TestLoadConfigParsesNodeWindows(t *testing.T) {
-	setValidBaseEnv(t)
-	t.Setenv("WD_NODE_WINDOWS", "filter_q5_2=45s, parser_1=90s")
+func TestLoadConfigNodeWindows(t *testing.T) {
+	t.Run("parses overrides", func(t *testing.T) {
+		setValidBaseEnv(t)
+		t.Setenv("WD_NODE_WINDOWS", "filter_q5_2=45s, parser_1=90s")
 
-	cfg, err := loadConfig()
-	if err != nil {
-		t.Fatalf("loadConfig returned error: %v", err)
-	}
-	want := map[string]time.Duration{"filter_q5_2": 45 * time.Second, "parser_1": 90 * time.Second}
-	if len(cfg.Monitor.NodeWindows) != len(want) {
-		t.Fatalf("NodeWindows = %v, want %v", cfg.Monitor.NodeWindows, want)
-	}
-	for id, window := range want {
-		if cfg.Monitor.NodeWindows[id] != window {
-			t.Errorf("NodeWindows[%q] = %v, want %v", id, cfg.Monitor.NodeWindows[id], window)
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatalf("loadConfig returned error: %v", err)
 		}
-	}
-}
-
-func TestLoadConfigNodeWindowsDefaultEmpty(t *testing.T) {
-	setValidBaseEnv(t)
-
-	cfg, err := loadConfig()
-	if err != nil {
-		t.Fatalf("loadConfig returned error: %v", err)
-	}
-	if len(cfg.Monitor.NodeWindows) != 0 {
-		t.Fatalf("NodeWindows = %v, want empty", cfg.Monitor.NodeWindows)
-	}
-}
-
-func TestLoadConfigRejectsInvalidNodeWindows(t *testing.T) {
-	for _, value := range []string{"parser_1", "parser_1=abc", "parser_1=-5s", "=90s", "parser_1=0s"} {
-		t.Run(value, func(t *testing.T) {
-			setValidBaseEnv(t)
-			t.Setenv("WD_NODE_WINDOWS", value)
-			if _, err := loadConfig(); err == nil {
-				t.Fatalf("expected error for WD_NODE_WINDOWS=%q", value)
+		want := map[string]time.Duration{"filter_q5_2": 45 * time.Second, "parser_1": 90 * time.Second}
+		if len(cfg.Monitor.NodeWindows) != len(want) {
+			t.Fatalf("NodeWindows = %v, want %v", cfg.Monitor.NodeWindows, want)
+		}
+		for id, window := range want {
+			if cfg.Monitor.NodeWindows[id] != window {
+				t.Errorf("NodeWindows[%q] = %v, want %v", id, cfg.Monitor.NodeWindows[id], window)
 			}
-		})
-	}
+		}
+	})
+
+	t.Run("default empty", func(t *testing.T) {
+		setValidBaseEnv(t)
+
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatalf("loadConfig returned error: %v", err)
+		}
+		if len(cfg.Monitor.NodeWindows) != 0 {
+			t.Fatalf("NodeWindows = %v, want empty", cfg.Monitor.NodeWindows)
+		}
+	})
+
+	t.Run("rejects invalid", func(t *testing.T) {
+		for _, value := range []string{"parser_1", "parser_1=abc", "parser_1=-5s", "=90s", "parser_1=0s"} {
+			t.Run(value, func(t *testing.T) {
+				setValidBaseEnv(t)
+				t.Setenv("WD_NODE_WINDOWS", value)
+				if _, err := loadConfig(); err == nil {
+					t.Fatalf("expected error for WD_NODE_WINDOWS=%q", value)
+				}
+			})
+		}
+	})
 }
 
 func TestLoadConfigDefaults(t *testing.T) {
@@ -91,63 +93,65 @@ func TestLoadConfigDefaults(t *testing.T) {
 	}
 }
 
-func TestLoadConfigAcceptsFullPortRange(t *testing.T) {
-	for _, port := range []string{"1", "1999", "2000", "65535"} {
-		t.Run("peer port "+port, func(t *testing.T) {
-			t.Setenv("WD_ID", "1")
-			t.Setenv("WD_PEERS", "w1:"+port+", w2:9101")
-			t.Setenv("WD_NODES", "n_1:9201")
+func TestLoadConfigPortRanges(t *testing.T) {
+	t.Run("accepts full range", func(t *testing.T) {
+		for _, port := range []string{"1", "1999", "2000", "65535"} {
+			t.Run("peer port "+port, func(t *testing.T) {
+				t.Setenv("WD_ID", "1")
+				t.Setenv("WD_PEERS", "w1:"+port+", w2:9101")
+				t.Setenv("WD_NODES", "n_1:9201")
+
+				if _, err := loadConfig(); err != nil {
+					t.Fatalf("loadConfig rejected peer port %s: %v", port, err)
+				}
+			})
+		}
+
+		t.Run("control port 1999", func(t *testing.T) {
+			setValidBaseEnv(t)
+			t.Setenv("WD_CONTROL_PORT", "1999")
 
 			if _, err := loadConfig(); err != nil {
-				t.Fatalf("loadConfig rejected peer port %s: %v", port, err)
+				t.Fatalf("loadConfig rejected control port 1999: %v", err)
 			}
 		})
-	}
+	})
 
-	t.Run("control port 1999", func(t *testing.T) {
-		setValidBaseEnv(t)
-		t.Setenv("WD_CONTROL_PORT", "1999")
+	t.Run("rejects out of range", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			peers string
+		}{
+			{"zero peer port", "w1:0, w2:9101"},
+			{"peer port above max", "w1:65536, w2:9101"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("WD_ID", "1")
+				t.Setenv("WD_PEERS", tc.peers)
 
-		if _, err := loadConfig(); err != nil {
-			t.Fatalf("loadConfig rejected control port 1999: %v", err)
+				_, err := loadConfig()
+				if err == nil || !strings.Contains(err.Error(), "invalid port") {
+					t.Fatalf("loadConfig error = %v, want invalid port error", err)
+				}
+			})
+		}
+
+		for _, port := range []string{"0", "65536"} {
+			t.Run("control port "+port, func(t *testing.T) {
+				setValidBaseEnv(t)
+				t.Setenv("WD_CONTROL_PORT", port)
+
+				_, err := loadConfig()
+				if err == nil || !strings.Contains(err.Error(), "between 1 and 65535") {
+					t.Fatalf("loadConfig error = %v, want port range error", err)
+				}
+			})
 		}
 	})
 }
 
-func TestLoadConfigRejectsOutOfRangePorts(t *testing.T) {
-	cases := []struct {
-		name  string
-		peers string
-	}{
-		{"zero peer port", "w1:0, w2:9101"},
-		{"peer port above max", "w1:65536, w2:9101"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("WD_ID", "1")
-			t.Setenv("WD_PEERS", tc.peers)
-
-			_, err := loadConfig()
-			if err == nil || !strings.Contains(err.Error(), "invalid port") {
-				t.Fatalf("loadConfig error = %v, want invalid port error", err)
-			}
-		})
-	}
-
-	for _, port := range []string{"0", "65536"} {
-		t.Run("control port "+port, func(t *testing.T) {
-			setValidBaseEnv(t)
-			t.Setenv("WD_CONTROL_PORT", port)
-
-			_, err := loadConfig()
-			if err == nil || !strings.Contains(err.Error(), "between 1 and 65535") {
-				t.Fatalf("loadConfig error = %v, want port range error", err)
-			}
-		})
-	}
-}
-
-func TestLoadConfigRequiresIDAndPeers(t *testing.T) {
+func TestLoadConfigRequires(t *testing.T) {
 	t.Run("missing ID", func(t *testing.T) {
 		t.Setenv("WD_PEERS", "w1:9001, w2:9101, w3:9102")
 		_, err := loadConfig()
@@ -161,6 +165,16 @@ func TestLoadConfigRequiresIDAndPeers(t *testing.T) {
 		_, err := loadConfig()
 		if err == nil || !strings.Contains(err.Error(), "WD_PEERS") {
 			t.Errorf("loadConfig error = %v, want error mentioning WD_PEERS", err)
+		}
+	})
+
+	t.Run("missing nodes", func(t *testing.T) {
+		t.Setenv("WD_ID", "1")
+		t.Setenv("WD_PEERS", "w1:9001, w2:9101")
+
+		_, err := loadConfig()
+		if err == nil || !strings.Contains(err.Error(), "WD_NODES") {
+			t.Errorf("loadConfig error = %v, want error mentioning WD_NODES", err)
 		}
 	})
 }
@@ -298,16 +312,6 @@ func TestLoadConfigParsesNodes(t *testing.T) {
 	}
 }
 
-func TestLoadConfigRequiresNodes(t *testing.T) {
-	t.Setenv("WD_ID", "1")
-	t.Setenv("WD_PEERS", "w1:9001, w2:9101")
-
-	_, err := loadConfig()
-	if err == nil || !strings.Contains(err.Error(), "WD_NODES") {
-		t.Errorf("loadConfig error = %v, want error mentioning WD_NODES", err)
-	}
-}
-
 func TestLoadConfigRejectsInvalidNodes(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -426,9 +430,9 @@ func TestLoadConfigParsesOverrides(t *testing.T) {
 	}
 }
 
-func TestLoadConfigIgnoresInventedEnvNames(t *testing.T) {
-	// Names from an earlier draft are not part of the spec: setting them must
-	// not change any value.
+func TestLoadConfigIgnoresUnknownEnvNames(t *testing.T) {
+	// Names from an earlier draft and heartbeat-era variables are not part of
+	// the spec: setting them must not change any value nor fail validation.
 	setValidBaseEnv(t)
 	t.Setenv("WD_MESH_RECONNECT_INTERVAL", "9s")
 	t.Setenv("WD_MESH_KEEPALIVE", "9s")
@@ -440,10 +444,14 @@ func TestLoadConfigIgnoresInventedEnvNames(t *testing.T) {
 	t.Setenv("WD_EXECUTOR_RESTART_COOLDOWN", "9s")
 	t.Setenv("WD_EXECUTOR_FAIL_BACKOFF", "9s")
 	t.Setenv("WD_EXECUTOR_MAX_RESTART_ATTEMPTS", "9")
+	t.Setenv("WD_HEARTBEAT_INTERVAL", "garbage")
+	t.Setenv("WD_HEARTBEAT_TIMEOUT", "not-a-duration")
+	t.Setenv("WD_HEARTBEAT_PORT", "0")
+	t.Setenv("WD_ACTION_VERIFY_PINGS", "-1")
 
 	cfg, err := loadConfig()
 	if err != nil {
-		t.Fatalf("loadConfig returned error: %v", err)
+		t.Fatalf("loadConfig failed with unknown variables set: %v", err)
 	}
 
 	if cfg.Mesh.ReconnectInterval != time.Second ||
@@ -456,20 +464,6 @@ func TestLoadConfigIgnoresInventedEnvNames(t *testing.T) {
 		cfg.Executor.RestartCooldown != time.Minute ||
 		cfg.Executor.FailBackoff != 10*time.Minute ||
 		cfg.Executor.MaxRestartAttempts != 5 {
-		t.Errorf("invented env names changed the config: %+v", cfg)
-	}
-}
-
-func TestLoadConfigIgnoresRemovedHeartbeatEnv(t *testing.T) {
-	// Heartbeat-era variables are gone; setting them must not affect the
-	// config nor fail validation.
-	setValidBaseEnv(t)
-	t.Setenv("WD_HEARTBEAT_INTERVAL", "garbage")
-	t.Setenv("WD_HEARTBEAT_TIMEOUT", "not-a-duration")
-	t.Setenv("WD_HEARTBEAT_PORT", "0")
-	t.Setenv("WD_ACTION_VERIFY_PINGS", "-1")
-
-	if _, err := loadConfig(); err != nil {
-		t.Fatalf("loadConfig failed with removed variables set: %v", err)
+		t.Errorf("unknown env names changed the config: %+v", cfg)
 	}
 }

@@ -53,14 +53,16 @@ func TestStalledAppliesToSingletonRole(t *testing.T) {
 	}
 }
 
-func TestIdleNodeNeverStalls(t *testing.T) {
+func TestNodeWithoutInflightNeverStalls(t *testing.T) {
 	tracker, base := testTracker()
+	// parser_1 is alive and idle: no in-flight messages, count long frozen;
+	// it may simply have no load. parser_2 never sends a sample: without
+	// evidence it can never be declared stalled. Neither may stall, no
+	// matter how much time passes.
 	tracker.Observe(Sample{NodeID: "parser_1", Role: "parser", Count: 5, InFlight: 0, Generation: 1}, base)
 
-	// No load for two whole windows: not stalled, an idle node may simply
-	// have no work.
 	if ids := stalledIDs(tracker, base.Add(2*30*time.Second)); len(ids) != 0 {
-		t.Fatalf("idle node must never stall, got %v", ids)
+		t.Fatalf("node without in-flight messages must never stall, got %v", ids)
 	}
 }
 
@@ -145,15 +147,6 @@ func TestResetSuppressesRetrigger(t *testing.T) {
 	}
 	if got := stalledIDs(tracker, base.Add(60*time.Second)); len(got) != 1 || got[0] != "parser_1" {
 		t.Fatalf("expected [parser_1] once the suppression window elapsed, got %v", got)
-	}
-}
-
-func TestUnobservedNodeNeverStalls(t *testing.T) {
-	tracker, base := testTracker()
-	// parser_2 never sends a sample: without evidence it can never be
-	// declared stalled.
-	if ids := stalledIDs(tracker, base.Add(2*30*time.Second)); len(ids) != 0 {
-		t.Fatalf("unobserved node must never stall, got %v", ids)
 	}
 }
 
