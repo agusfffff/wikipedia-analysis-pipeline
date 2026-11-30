@@ -26,6 +26,10 @@ type clientState struct {
 	seen       *clientstate.IntervalSet
 	sent       *clientstate.IntervalSet // result already published
 	sentCounts map[string]uint32        // origin -> batches with data it sent
+
+	// not saved in the snapshot: rebuilt when the log is replayed
+	logBytes      int // written to the log since the last snapshot
+	snapshotBytes int // node state in the last snapshot
 }
 
 type baseLog struct {
@@ -105,6 +109,7 @@ func (log *baseLog) write(client string, c *clientState, rec record) error {
 		return err
 	}
 	rec.markIn(c)
+	c.logBytes += len(w.Bytes())
 	return nil
 }
 

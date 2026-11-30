@@ -89,10 +89,12 @@ func (log *baseLog) recover(client string, snapshots map[string]snapshot, restor
 			return fmt.Errorf("client %s has a snapshot but the node cannot restore it", client)
 		}
 		*c = snap.client
+		c.snapshotBytes = len(snap.nodeState)
 		restore(client, snap.nodeState)
 	}
 
 	err := log.records.ForEach(client, func(data []byte) error {
+		c.logBytes += len(data)
 		return c.replay(client, data, apply)
 	})
 	if err != nil {
@@ -130,7 +132,21 @@ func (log *SnapshotLog) Snapshot(client string, state []byte) error {
 	if err := log.snapshots.Save(client, snapshot{client: *c, nodeState: state}); err != nil {
 		return err
 	}
-	return log.records.Drop(client)
+	if err := log.records.Drop(client); err != nil {
+		return err
+	}
+	c.logBytes, c.snapshotBytes = 0, len(state)
+	return nil
+}
+
+// when to shanpshot: its log since the last one passed minLog
+// and twice the last snapshot
+func (log *SnapshotLog) NeedsSnapshot(client string, minLog int) bool {
+	log.mu.Lock()
+	defer log.mu.Unlock()
+
+	c, ok := log.clients[client]
+	return ok && c.logBytes >= minLog && c.logBytes >= 2*c.snapshotBytes
 }
 
 func encodeSnapshot(w *binio.Writer, s snapshot) {

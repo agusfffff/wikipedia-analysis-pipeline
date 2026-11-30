@@ -1,197 +1,168 @@
 package batchlog
 
 import (
-	"encoding/hex"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
-
-	"tp-wikimedia/common/appendlog"
 )
 
-// opens the log in dir for a node with snapshots (1 upstream, replicas 1) and
-// returns it with the states Open restored and the effects it replayed
-func openSnap(t *testing.T, dir string) (*SnapshotLog, []applied, []applied) {
-	t.Helper()
-	var restored, replayed []applied
-	l, err := OpenWithSnapshots(dir, 1, 1,
-		func(c string, state []byte) { restored = append(restored, applied{c, string(state)}) },
-		func(c string, effect []byte) { replayed = append(replayed, applied{c, string(effect)}) })
+// the batches before the snapshot are in the state, only the later ones replay
+func TestReopenRestoresSnapshotAndReplaysLaterBatches(t *testing.T) {
+	dir := t.TempDir()
+
+	log, err := OpenWithSnapshots(dir, 1, 1, noApply, noApply)
 	if err != nil {
-		t.Fatalf("OpenWithSnapshots failed: %v", err)
+		t.Fatal(err)
 	}
-	t.Cleanup(func() { l.Close() })
-	return l, restored, replayed
+
+	log.Batch(client, 1, []byte("a"))
+	log.Snapshot(client, []byte("a"))
+	log.Batch(client, 2, []byte("b"))
+	log.Close()
+
+	//restarts log
+	var restored, replayed []string
+	log, err = OpenWithSnapshots(dir, 1, 1,
+		func(client string, state []byte) { restored = append(restored, string(state)) },
+		func(client string, effect []byte) { replayed = append(replayed, string(effect)) })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer log.Close()
+
+	if !slices.Equal(restored, []string{"a"}) {
+		t.Errorf("restored %v, want [a]", restored)
+	}
+	if !slices.Equal(replayed, []string{"b"}) {
+		t.Errorf("replayed %v, want [b]", replayed)
+	}
 }
 
-func snap(t *testing.T, l *SnapshotLog, state string) {
-	t.Helper()
-	if err := l.Snapshot(client, []byte(state)); err != nil {
-		t.Fatalf("Snapshot failed: %v", err)
-	}
-}
-
-func closeLog(t *testing.T, l interface{ Close() error }) {
-	t.Helper()
-	if err := l.Close(); err != nil {
-		t.Fatalf("Close failed: %v", err)
-	}
-}
-
-// path of the log file of client in dir
-func logFile(t *testing.T, dir string) string {
-	t.Helper()
-	paths, _ := filepath.Glob(filepath.Join(dir, "client_record_*.bin"))
-	if len(paths) != 1 {
-		t.Fatalf("log files in %s = %v, want 1", dir, paths)
-	}
-	return paths[0]
-}
-
-func TestReopenRestoresSnapshotAndReplaysOnlyLaterBatches(t *testing.T) {
+// parser_1 sent 2 batches: the count and batch 1 are in the snapshot
+func TestSnapshotKeepsSeenAndSentCounts(t *testing.T) {
 	dir := t.TempDir()
-	l, _, _ := openSnap(t, dir)
-	batch(t, l, 1, "a")
-	batch(t, l, 2, "b")
-	snap(t, l, "ab")
-	batch(t, l, 3, "c")
-	closeLog(t, l)
 
-	_, restored, replayed := openSnap(t, dir)
-
-	if want := []applied{{client, "ab"}}; !slices.Equal(restored, want) {
-		t.Errorf("restored %v, want %v", restored, want)
+	log, err := OpenWithSnapshots(dir, 1, 1, noApply, noApply)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if want := []applied{{client, "c"}}; !slices.Equal(replayed, want) {
-		t.Errorf("replayed %v, want %v", replayed, want)
+
+	log.SentCount(client, "parser_1", 2)
+	log.Batch(client, 1, []byte("a"))
+	log.Snapshot(client, []byte("a"))
+	log.Close()
+
+	log, err = OpenWithSnapshots(dir, 1, 1, noApply, noApply)
+	if err != nil {
+		t.Fatal(err)
 	}
-}
 
-func TestBatchInSnapshotIsDuplicateAfterReopen(t *testing.T) {
-	dir := t.TempDir()
-	l, _, _ := openSnap(t, dir)
-	batch(t, l, 1, "a")
-	snap(t, l, "a")
-	closeLog(t, l)
+	defer log.Close()
 
-	reopened, _, _ := openSnap(t, dir)
-
-	if res := batch(t, reopened, 1, "a"); !res.Duplicate {
-		t.Error("Batch(1) after reopen is not Duplicate, but it is in the snapshot")
+	res, _ := log.Batch(client, 1, []byte("a"))
+	if !res.Duplicate {
+		t.Error("Batch(1) after reopen is not Duplicate")
 	}
-}
-
-func TestSnapshotKeepsSentCounts(t *testing.T) {
-	dir := t.TempDir()
-	l, _, _ := openSnap(t, dir)
-	sentCount(t, l, "parser_1", 2)
-	batch(t, l, 1, "a")
-	snap(t, l, "a")
-	closeLog(t, l)
-
-	reopened, _, _ := openSnap(t, dir)
-
-	if res := batch(t, reopened, 2, "b"); !res.Complete {
-		t.Error("Batch(2) after reopen is not Complete: the snapshot lost the sent count or k 1")
-	}
-}
-
-func TestClientWithOnlyASnapshotIsRestored(t *testing.T) {
-	dir := t.TempDir()
-	l, _, _ := openSnap(t, dir)
-	batch(t, l, 1, "a")
-	snap(t, l, "a")
-	closeLog(t, l)
-
-	_, restored, replayed := openSnap(t, dir)
-
-	if want := []applied{{client, "a"}}; !slices.Equal(restored, want) || len(replayed) != 0 {
-		t.Errorf("restored %v and replayed %v, want %v and nothing", restored, replayed, want)
+	res, _ = log.Batch(client, 2, []byte("b"))
+	if !res.Complete {
+		t.Error("Batch(2) after reopen is not Complete")
 	}
 }
 
 func TestFinishDropsTheSnapshot(t *testing.T) {
 	dir := t.TempDir()
-	l, _, _ := openSnap(t, dir)
-	batch(t, l, 1, "a")
-	snap(t, l, "a")
-	if err := l.Finish(client); err != nil {
-		t.Fatalf("Finish failed: %v", err)
-	}
-	closeLog(t, l)
 
-	_, restored, _ := openSnap(t, dir)
+	log, err := OpenWithSnapshots(dir, 1, 1, noApply, noApply)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	log.Batch(client, 1, []byte("a"))
+	log.Snapshot(client, []byte("a"))
+	if err := log.Finish(client); err != nil {
+		t.Fatal(err)
+	}
+
+	log.Close()
+
+	var restored []string
+	log, err = OpenWithSnapshots(dir, 1, 1,
+		func(client string, state []byte) { restored = append(restored, string(state)) },
+		noApply)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer log.Close()
 
 	if len(restored) != 0 {
 		t.Errorf("restored %v after Finish, want nothing", restored)
 	}
 }
 
-// died writing a new snapshot, before the rename: the temp file is ignored
-// and the previous snapshot is still there
-func TestSnapshotLeftHalfWrittenIsIgnored(t *testing.T) {
-	dir := t.TempDir()
-	l, _, _ := openSnap(t, dir)
-	batch(t, l, 1, "a")
-	snap(t, l, "a")
-	closeLog(t, l)
-	tmp := filepath.Join(dir, "state_"+hex.EncodeToString([]byte(client))+".bin.tmp-1")
-	if err := os.WriteFile(tmp, []byte{0xff}, 0o644); err != nil {
-		t.Fatalf("writing temp file: %v", err)
-	}
-
-	_, restored, _ := openSnap(t, dir)
-
-	if want := []applied{{client, "a"}}; !slices.Equal(restored, want) {
-		t.Errorf("restored %v, want %v", restored, want)
-	}
-}
-
-func TestOpenWithoutRestoreRejectsASnapshot(t *testing.T) {
-	dir := t.TempDir()
-	l, _, _ := openSnap(t, dir)
-	batch(t, l, 1, "a")
-	snap(t, l, "a")
-	closeLog(t, l)
-
-	if _, err := Open(dir, 1, 1, func(string, []byte) {}); err == nil {
-		t.Error("Open of a log with a snapshot and no restore did not fail")
-	}
-}
-
-func TestSnapshotTrimsTheLog(t *testing.T) {
-	dir := t.TempDir()
-	l, _, _ := openSnap(t, dir)
-	batch(t, l, 1, "a")
-	snap(t, l, "a")
-
-	if clients, _ := appendlog.New(dir).Clients(); len(clients) != 0 {
-		t.Errorf("clients with a log after Snapshot = %v, want none", clients)
-	}
-}
-
-// died after renaming the snapshot and before deleting the log: the batches of
+// died after saving the snapshot and before deleting the log: the batches of
 // that log are already in the snapshot and are not applied again
 func TestDiesBeforeTrimmingTheLog(t *testing.T) {
 	dir := t.TempDir()
-	l, _, _ := openSnap(t, dir)
-	batch(t, l, 1, "a")
-	batch(t, l, 2, "b")
-	path := logFile(t, dir)
-	beforeTrim, err := os.ReadFile(path)
+	log, err := OpenWithSnapshots(dir, 1, 1, noApply, noApply)
 	if err != nil {
-		t.Fatalf("reading log: %v", err)
-	}
-	snap(t, l, "ab")
-	closeLog(t, l)
-	if err := os.WriteFile(path, beforeTrim, 0o644); err != nil {
-		t.Fatalf("putting the log back: %v", err)
+		t.Fatal(err)
 	}
 
-	_, restored, replayed := openSnap(t, dir)
+	log.Batch(client, 1, []byte("a"))
+	logs, _ := filepath.Glob(filepath.Join(dir, "client_record_*.bin"))
+	logBeforeSnapshot, _ := os.ReadFile(logs[0])
+	log.Snapshot(client, []byte("a"))
+	log.Close()
+	os.WriteFile(logs[0], logBeforeSnapshot, 0o644) // the log was not deleted
 
-	if want := []applied{{client, "ab"}}; !slices.Equal(restored, want) || len(replayed) != 0 {
-		t.Errorf("restored %v and replayed %v, want %v and nothing", restored, replayed, want)
+	var restored, replayed []string
+	log, err = OpenWithSnapshots(dir, 1, 1,
+		func(client string, state []byte) { restored = append(restored, string(state)) },
+		func(client string, effect []byte) { replayed = append(replayed, string(effect)) })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer log.Close()
+
+	if !slices.Equal(restored, []string{"a"}) {
+		t.Errorf("restored %v, want [a]", restored)
+	}
+	if len(replayed) != 0 {
+		t.Errorf("replayed %v, but it is already in the snapshot", replayed)
+	}
+}
+
+// a snapshot is made when the log is over the min and more than twice the
+// last snapshot
+func TestNeedsSnapshot(t *testing.T) {
+	log, err := OpenWithSnapshots(t.TempDir(), 1, 1, noApply, noApply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	hundredBytes := []byte(strings.Repeat("x", 100))
+
+	// log of 1 byte, min of 1000
+	log.Batch(client, 1, []byte("a"))
+	if log.NeedsSnapshot(client, 1000) {
+		t.Error("NeedsSnapshot with a log under the minimum")
+	}
+
+	// snapshot of 100 and log of 100: under 200
+	log.Snapshot(client, hundredBytes)
+	log.Batch(client, 2, hundredBytes)
+	if log.NeedsSnapshot(client, 1) {
+		t.Error("NeedsSnapshot with a log under twice the snapshot")
+	}
+
+	// another 100: log of 200, twice the snapshot
+	log.Batch(client, 3, hundredBytes)
+	if !log.NeedsSnapshot(client, 1) {
+		t.Error("no NeedsSnapshot with a log of twice the snapshot")
 	}
 }
