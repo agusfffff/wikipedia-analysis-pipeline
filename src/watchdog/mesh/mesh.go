@@ -429,9 +429,10 @@ func (m *PeerMesh) activate(conn net.Conn, peerID int, generation uint64) {
 	}()
 }
 
-// install registers s as the live session for its peer, replacing a stale
-// session from an older generation. It reports false when the mesh is
-// closing or the current session is at least as new, in which case the
+// install registers s as the live session for its peer, displacing the
+// current one when it belongs to an older process or the same process
+// reconnecting. It reports false when the mesh is closing or the incoming
+// session is a stale duplicate from an older generation, in which case the
 // caller closes s.
 func (m *PeerMesh) install(s *peerSession) bool {
 	m.mu.Lock()
@@ -444,7 +445,11 @@ func (m *PeerMesh) install(s *peerSession) bool {
 		tr = &peerTrack{}
 		m.tracks[s.peerID] = tr
 	}
-	if tr.session != nil && s.generation <= tr.curGen {
+	// An equal generation is the same process reconnecting (e.g. after a
+	// TCP flap) and must displace the possibly half-open current session;
+	// only a strictly-lower generation is a stale duplicate from an older
+	// process and stays rejected.
+	if tr.session != nil && s.generation < tr.curGen {
 		m.mu.Unlock()
 		return false
 	}

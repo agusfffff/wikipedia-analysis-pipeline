@@ -370,6 +370,54 @@ func TestMeshStaleCloseDoesNotDownCurrentSession(t *testing.T) {
 	assertMeshControl(t, nextMeshControl(t, n.m.Controls()), coordinator)
 }
 
+// pipeSession builds a peerSession around a net.Pipe pair for direct install
+// calls. The remote end stands in for the peer; both ends are closed on
+// cleanup.
+func pipeSession(t *testing.T, m *PeerMesh, peerID int, generation uint64) *peerSession {
+	t.Helper()
+	local, remote := net.Pipe()
+	t.Cleanup(func() {
+		local.Close()
+		remote.Close()
+	})
+	return &peerSession{
+		peerID:     peerID,
+		generation: generation,
+		conn:       local,
+		outgoing:   make(chan protocol.Control, meshChannelCapacity),
+		done:       make(chan struct{}),
+		logger:     m.logger,
+	}
+}
+
+// TestMeshSameGenerationReconnectReplacesSession verifies that install
+// accepts a session from the same generation — the same process
+// reconnecting after a TCP flap — displacing the possibly half-open
+// current session, while a strictly-lower generation stays rejected.
+func TestMeshSameGenerationReconnectReplacesSession(t *testing.T) {
+	m := NewPeerMesh(1, 1, nil, listenTCP(t), meshTestConfig(), testutil.DiscardLogger())
+
+	first := pipeSession(t, m, 2, 1)
+	if !m.install(first) {
+		t.Fatal("first install of generation 1 returned false")
+	}
+
+	replacement := pipeSession(t, m, 2, 1)
+	if !m.install(replacement) {
+		t.Fatal("same-generation reconnect install returned false")
+	}
+	select {
+	case <-first.done:
+	case <-time.After(meshTestDeadline):
+		t.Fatal("replaced session was not shut down")
+	}
+
+	stale := pipeSession(t, m, 2, 0)
+	if m.install(stale) {
+		t.Fatal("strictly-lower generation install returned true")
+	}
+}
+
 // blockingConn stubs a peer connection that answers the mesh handshake with
 // a scripted HELLO and then parks every Write until the connection is
 // closed, so the mesh writer goroutine stays blocked mid-write and the
