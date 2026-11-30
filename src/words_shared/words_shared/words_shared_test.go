@@ -15,12 +15,12 @@ import (
 // partition 0 of 1 whose log lives in dir
 func newNode(t *testing.T, dir string, parsers int, output *middlewaretest.FakeMiddleware) *WordsShared {
 	t.Helper()
-	node, err := NewWordsShared(WordsSharedConfig{PartitionID: 0, PartitionsR: 1, ParserQuantity: parsers, StateDir: dir}, middlewaretest.New(), output)
+	wordsShared, err := NewWordsShared(WordsSharedConfig{PartitionID: 0, PartitionsR: 1, ParserQuantity: parsers, StateDir: dir}, middlewaretest.New(), output)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	t.Cleanup(func() { _ = node.log.Close() })
-	return node
+	t.Cleanup(func() { _ = wordsShared.log.Close() })
+	return wordsShared
 }
 
 // a word with the languages it appeared in, in batch k
@@ -38,7 +38,7 @@ func batch(t *testing.T, client string, k uint32, pairs ...inner.WordLanguagesPa
 	return *msg
 }
 
-// what parser replica `parser` says it sent with abstract
+// what parser replica sent with abstract
 func parsedEOF(t *testing.T, client string, parser int, abstract uint32) middleware.Message {
 	t.Helper()
 	msg, err := inner.SerializeParsedEOF(client, parser, 0, 0, abstract)
@@ -48,10 +48,10 @@ func parsedEOF(t *testing.T, client string, parser int, abstract uint32) middlew
 	return *msg
 }
 
-func process(t *testing.T, node *WordsShared, msgs ...middleware.Message) {
+func process(t *testing.T, wordsShared *WordsShared, msgs ...middleware.Message) {
 	t.Helper()
 	for _, msg := range msgs {
-		if err := node.process(msg); err != nil {
+		if err := wordsShared.process(msg); err != nil {
 			t.Fatalf("process: %v", err)
 		}
 	}
@@ -115,9 +115,9 @@ func allWords(results []result) string {
 
 func TestWordInBothLanguagesIsPublished(t *testing.T) {
 	output := middlewaretest.New()
-	node := newNode(t, t.TempDir(), 1, output)
+	wordsShared := newNode(t, t.TempDir(), 1, output)
 
-	process(t, node, batch(t, "c1", 1, pair("hola", "en", "fr")), parsedEOF(t, "c1", 1, 1))
+	process(t, wordsShared, batch(t, "c1", 1, pair("hola", "en", "fr")), parsedEOF(t, "c1", 1, 1))
 
 	results, ends := published(t, output)
 	if allWords(results) != "hola" || ends != 1 {
@@ -127,9 +127,9 @@ func TestWordInBothLanguagesIsPublished(t *testing.T) {
 
 func TestWordInBothLanguagesAcrossBatchesIsPublished(t *testing.T) {
 	output := middlewaretest.New()
-	node := newNode(t, t.TempDir(), 1, output)
+	wordsShared := newNode(t, t.TempDir(), 1, output)
 
-	process(t, node, batch(t, "c1", 1, pair("hola", "en")), batch(t, "c1", 2, pair("hola", "fr")), parsedEOF(t, "c1", 1, 2))
+	process(t, wordsShared, batch(t, "c1", 1, pair("hola", "en")), batch(t, "c1", 2, pair("hola", "fr")), parsedEOF(t, "c1", 1, 2))
 
 	if results, _ := published(t, output); allWords(results) != "hola" {
 		t.Errorf("published %q, want hola", allWords(results))
@@ -138,9 +138,9 @@ func TestWordInBothLanguagesAcrossBatchesIsPublished(t *testing.T) {
 
 func TestWordInOneLanguageIsNotPublished(t *testing.T) {
 	output := middlewaretest.New()
-	node := newNode(t, t.TempDir(), 1, output)
+	wordsShared := newNode(t, t.TempDir(), 1, output)
 
-	process(t, node, batch(t, "c1", 1, pair("hola", "en"), pair("chau", "fr")), parsedEOF(t, "c1", 1, 1))
+	process(t, wordsShared, batch(t, "c1", 1, pair("hola", "en"), pair("chau", "fr")), parsedEOF(t, "c1", 1, 1))
 
 	results, ends := published(t, output)
 	if len(results) != 0 || ends != 1 {
@@ -150,9 +150,9 @@ func TestWordInOneLanguageIsNotPublished(t *testing.T) {
 
 func TestEachBatchPublishesTheWordsItCompleted(t *testing.T) {
 	output := middlewaretest.New()
-	node := newNode(t, t.TempDir(), 1, output)
+	wordsShared := newNode(t, t.TempDir(), 1, output)
 
-	process(t, node, batch(t, "c1", 1, pair("a", "en", "fr")), batch(t, "c1", 2, pair("b", "en", "fr")), parsedEOF(t, "c1", 1, 2))
+	process(t, wordsShared, batch(t, "c1", 1, pair("a", "en", "fr")), batch(t, "c1", 2, pair("b", "en", "fr")), parsedEOF(t, "c1", 1, 2))
 
 	results, _ := published(t, output)
 	if len(results) != 2 || results[0].seq != 1 || results[0].words[0] != "a" || results[1].seq != 2 || results[1].words[0] != "b" {
@@ -162,9 +162,9 @@ func TestEachBatchPublishesTheWordsItCompleted(t *testing.T) {
 
 func TestWordIsPublishedOnceInTheBatchThatCompletedIt(t *testing.T) {
 	output := middlewaretest.New()
-	node := newNode(t, t.TempDir(), 1, output)
+	wordsShared := newNode(t, t.TempDir(), 1, output)
 
-	process(t, node,
+	process(t, wordsShared,
 		batch(t, "c1", 1, pair("hola", "en")),
 		batch(t, "c1", 2, pair("hola", "fr")),
 		batch(t, "c1", 3, pair("hola", "en", "fr")),
@@ -179,10 +179,10 @@ func TestWordIsPublishedOnceInTheBatchThatCompletedIt(t *testing.T) {
 // the log keeps only what changes the words: a word already seen with the
 // same languages adds nothing
 func TestEffectHasOnlyTheWordsThatChanged(t *testing.T) {
-	node := newNode(t, t.TempDir(), 1, middlewaretest.New())
-	process(t, node, batch(t, "c1", 1, pair("hola", "en")))
+	wordsShared := newNode(t, t.TempDir(), 1, middlewaretest.New())
+	process(t, wordsShared, batch(t, "c1", 1, pair("hola", "en")))
 
-	effect := node.changes("c1", []inner.WordLanguagesPair{pair("hola", "en"), pair("chau", "fr")})
+	effect := wordsShared.changes("c1", []inner.WordLanguagesPair{pair("hola", "en"), pair("chau", "fr")})
 
 	r := binio.NewReader(effect)
 	n, word, langs := r.ReadUint32(), r.ReadString(), r.ReadByte()
@@ -193,9 +193,9 @@ func TestEffectHasOnlyTheWordsThatChanged(t *testing.T) {
 
 func TestRepeatedBatchCountsOnce(t *testing.T) {
 	output := middlewaretest.New()
-	node := newNode(t, t.TempDir(), 1, output)
+	wordsShared := newNode(t, t.TempDir(), 1, output)
 
-	process(t, node, batch(t, "c1", 1, pair("hola", "en")), batch(t, "c1", 1, pair("hola", "en")), parsedEOF(t, "c1", 1, 2))
+	process(t, wordsShared, batch(t, "c1", 1, pair("hola", "en")), batch(t, "c1", 1, pair("hola", "en")), parsedEOF(t, "c1", 1, 2))
 
 	if sent := output.GetSent(); len(sent) != 0 {
 		t.Errorf("closed with 1 of 2 batches, published %d messages", len(sent))
@@ -204,14 +204,14 @@ func TestRepeatedBatchCountsOnce(t *testing.T) {
 
 func TestParsedEOFBeforeTheDataDoesNotClose(t *testing.T) {
 	output := middlewaretest.New()
-	node := newNode(t, t.TempDir(), 1, output)
+	wordsShared := newNode(t, t.TempDir(), 1, output)
 
-	process(t, node, parsedEOF(t, "c1", 1, 1))
+	process(t, wordsShared, parsedEOF(t, "c1", 1, 1))
 	if sent := output.GetSent(); len(sent) != 0 {
 		t.Fatalf("published %d messages before the batch arrived, want 0", len(sent))
 	}
 
-	process(t, node, batch(t, "c1", 1, pair("hola", "en", "fr")))
+	process(t, wordsShared, batch(t, "c1", 1, pair("hola", "en", "fr")))
 	if results, ends := published(t, output); allWords(results) != "hola" || ends != 1 {
 		t.Errorf("published %q and %d ends, want hola and 1", allWords(results), ends)
 	}
@@ -219,14 +219,14 @@ func TestParsedEOFBeforeTheDataDoesNotClose(t *testing.T) {
 
 func TestWaitsForEveryParser(t *testing.T) {
 	output := middlewaretest.New()
-	node := newNode(t, t.TempDir(), 2, output)
+	wordsShared := newNode(t, t.TempDir(), 2, output)
 
-	process(t, node, batch(t, "c1", 1, pair("hola", "en", "fr")), parsedEOF(t, "c1", 1, 1))
+	process(t, wordsShared, batch(t, "c1", 1, pair("hola", "en", "fr")), parsedEOF(t, "c1", 1, 1))
 	if sent := output.GetSent(); len(sent) != 0 {
 		t.Fatalf("closed with 1 of 2 parsers, published %d messages", len(sent))
 	}
 
-	process(t, node, parsedEOF(t, "c1", 2, 0))
+	process(t, wordsShared, parsedEOF(t, "c1", 2, 0))
 	if _, ends := published(t, output); ends != 1 {
 		t.Errorf("query ends = %d, want 1", ends)
 	}
@@ -234,9 +234,9 @@ func TestWaitsForEveryParser(t *testing.T) {
 
 func TestClientWithoutAbstractBatchesStillEnds(t *testing.T) {
 	output := middlewaretest.New()
-	node := newNode(t, t.TempDir(), 1, output)
+	wordsShared := newNode(t, t.TempDir(), 1, output)
 
-	process(t, node, parsedEOF(t, "c1", 1, 0))
+	process(t, wordsShared, parsedEOF(t, "c1", 1, 0))
 
 	if results, ends := published(t, output); len(results) != 0 || ends != 1 {
 		t.Errorf("published %d results and %d ends, want 0 and 1", len(results), ends)
@@ -245,9 +245,9 @@ func TestClientWithoutAbstractBatchesStillEnds(t *testing.T) {
 
 func TestRepeatedParsedEOFAfterClosingPublishesNothing(t *testing.T) {
 	output := middlewaretest.New()
-	node := newNode(t, t.TempDir(), 1, output)
+	wordsShared := newNode(t, t.TempDir(), 1, output)
 
-	process(t, node, batch(t, "c1", 1, pair("hola", "en", "fr")), parsedEOF(t, "c1", 1, 1), parsedEOF(t, "c1", 1, 1))
+	process(t, wordsShared, batch(t, "c1", 1, pair("hola", "en", "fr")), parsedEOF(t, "c1", 1, 1), parsedEOF(t, "c1", 1, 1))
 
 	if sent := output.GetSent(); len(sent) != 2 {
 		t.Errorf("published %d messages, want 2 (result + end)", len(sent))
@@ -256,9 +256,9 @@ func TestRepeatedParsedEOFAfterClosingPublishesNothing(t *testing.T) {
 
 func TestKeepsClientsApart(t *testing.T) {
 	output := middlewaretest.New()
-	node := newNode(t, t.TempDir(), 1, output)
+	wordsShared := newNode(t, t.TempDir(), 1, output)
 
-	process(t, node, batch(t, "c1", 1, pair("hola", "en")), batch(t, "c2", 1, pair("hola", "fr")), parsedEOF(t, "c1", 1, 1))
+	process(t, wordsShared, batch(t, "c1", 1, pair("hola", "en")), batch(t, "c2", 1, pair("hola", "fr")), parsedEOF(t, "c1", 1, 1))
 
 	results, ends := published(t, output)
 	if len(results) != 0 || ends != 1 {
@@ -268,9 +268,9 @@ func TestKeepsClientsApart(t *testing.T) {
 
 func TestResultsAreRoutedByClient(t *testing.T) {
 	output := middlewaretest.New()
-	node := newNode(t, t.TempDir(), 1, output)
+	wordsShared := newNode(t, t.TempDir(), 1, output)
 
-	process(t, node, batch(t, "c7", 1, pair("hola", "en", "fr")), parsedEOF(t, "c7", 1, 1))
+	process(t, wordsShared, batch(t, "c7", 1, pair("hola", "en", "fr")), parsedEOF(t, "c7", 1, 1))
 
 	for _, s := range output.GetSent() {
 		if s.Key != "c7" {
@@ -281,13 +281,13 @@ func TestResultsAreRoutedByClient(t *testing.T) {
 
 func TestEndAnnouncesEveryPartition(t *testing.T) {
 	output := middlewaretest.New()
-	node, err := NewWordsShared(WordsSharedConfig{PartitionID: 2, PartitionsR: 3, ParserQuantity: 1, StateDir: t.TempDir()}, middlewaretest.New(), output)
+	wordsShared, err := NewWordsShared(WordsSharedConfig{PartitionID: 2, PartitionsR: 3, ParserQuantity: 1, StateDir: t.TempDir()}, middlewaretest.New(), output)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	t.Cleanup(func() { _ = node.log.Close() })
+	t.Cleanup(func() { _ = wordsShared.log.Close() })
 
-	process(t, node, parsedEOF(t, "c1", 1, 0))
+	process(t, wordsShared, parsedEOF(t, "c1", 1, 0))
 
 	sent := output.GetSent()
 	if len(sent) != 1 {
@@ -319,14 +319,14 @@ func TestWordsSurviveARestart(t *testing.T) {
 
 func TestFailedPublishIsRetriedWithoutRepeatingResults(t *testing.T) {
 	output := middlewaretest.New()
-	node := newNode(t, t.TempDir(), 1, output)
-	process(t, node, batch(t, "c1", 1, pair("a", "en", "fr")), batch(t, "c1", 2, pair("b", "en", "fr")))
+	wordsShared := newNode(t, t.TempDir(), 1, output)
+	process(t, wordsShared, batch(t, "c1", 1, pair("a", "en", "fr")), batch(t, "c1", 2, pair("b", "en", "fr")))
 
 	output.FailSendAt(2) // the result of k = 2
-	if err := node.process(parsedEOF(t, "c1", 1, 2)); err == nil {
+	if err := wordsShared.process(parsedEOF(t, "c1", 1, 2)); err == nil {
 		t.Fatal("process succeeded, want error so the message is requeued")
 	}
-	process(t, node, parsedEOF(t, "c1", 1, 2)) // the redelivery
+	process(t, wordsShared, parsedEOF(t, "c1", 1, 2)) // the redelivery
 
 	results, ends := published(t, output)
 	if len(results) != 2 || ends != 1 {
@@ -336,13 +336,13 @@ func TestFailedPublishIsRetriedWithoutRepeatingResults(t *testing.T) {
 
 func TestAbortDropsTheClient(t *testing.T) {
 	output := middlewaretest.New()
-	node := newNode(t, t.TempDir(), 1, output)
+	wordsShared := newNode(t, t.TempDir(), 1, output)
 	abort, err := inner.SerializeClientAbort("c1")
 	if err != nil {
 		t.Fatalf("serializing abort: %v", err)
 	}
 
-	process(t, node, batch(t, "c1", 1, pair("hola", "en", "fr")), *abort, parsedEOF(t, "c1", 1, 1))
+	process(t, wordsShared, batch(t, "c1", 1, pair("hola", "en", "fr")), *abort, parsedEOF(t, "c1", 1, 1))
 
 	if sent := output.GetSent(); len(sent) != 0 {
 		t.Errorf("published %d messages for an aborted client, want 0", len(sent))
@@ -358,10 +358,10 @@ func TestMalformedMessageIsAckedAndDropped(t *testing.T) {
 		"truncated abort": string([]byte{inner.MsgClientAbort, 0, 0}),
 	} {
 		t.Run(name, func(t *testing.T) {
-			node := newNode(t, t.TempDir(), 1, middlewaretest.New())
+			wordsShared := newNode(t, t.TempDir(), 1, middlewaretest.New())
 			acked, nacked := false, false
 
-			node.handleMessage(middleware.Message{Body: body}, func() { acked = true }, func() { nacked = true })
+			wordsShared.handleMessage(middleware.Message{Body: body}, func() { acked = true }, func() { nacked = true })
 
 			if !acked || nacked {
 				t.Errorf("acked = %v, nacked = %v; want acked and not requeued", acked, nacked)
@@ -374,12 +374,12 @@ func TestMalformedMessageIsAckedAndDropped(t *testing.T) {
 // read is published and the query still ends
 func TestCorruptEffectDoesNotBlockTheClient(t *testing.T) {
 	output := middlewaretest.New()
-	node := newNode(t, t.TempDir(), 1, output)
-	if _, err := node.log.Batch("c1", 1, []byte{0, 0, 0, 5}); err != nil { // says 5 words, has none
+	wordsShared := newNode(t, t.TempDir(), 1, output)
+	if _, err := wordsShared.log.Batch("c1", 1, []byte{0, 0, 0, 5}); err != nil { // says 5 words, has none
 		t.Fatalf("saving corrupt batch: %v", err)
 	}
 
-	process(t, node, parsedEOF(t, "c1", 1, 1))
+	process(t, wordsShared, parsedEOF(t, "c1", 1, 1))
 
 	if _, ends := published(t, output); ends != 1 {
 		t.Errorf("query ends = %d, want 1", ends)
