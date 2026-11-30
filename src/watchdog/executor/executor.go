@@ -239,6 +239,10 @@ func (r *executorState) restart(targetID string, st *executorTargetState) {
 	st.cooldownUntil = time.Now().Add(r.executor.cfg.RestartCooldown)
 	r.executor.logger.Info("executor restarting target", eventAttr, "WD_RESTART_EXECUTED", "target", targetID, "reason", st.reason, "attempt", st.attempts, "signal", restartSignal)
 	if err := r.executor.containers.KillContainer(r.ctx, targetID, restartSignal); err != nil {
+		if r.ctx.Err() != nil {
+			r.executor.logger.Debug("executor aborting restart, term ending", "target", targetID, "error", err)
+			return
+		}
 		r.executor.logger.Warn("executor kill failed, attempting start anyway", "target", targetID, "error", err)
 	}
 	startCtx, cancel := context.WithTimeout(context.WithoutCancel(r.ctx), startTimeout)

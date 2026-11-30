@@ -5,11 +5,37 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"tp-wikimedia/watchdog/internal/testutil"
 )
+
+// cancelBlockingController blocks KillContainer until the context is done and
+// then returns ctx.Err(), mimicking a Docker client aborting an in-flight kill
+// when the executor's term ends. StartContainer calls are counted.
+type cancelBlockingController struct {
+	killSeen chan struct{}
+	killOnce sync.Once
+	starts   int32
+}
+
+func newCancelBlockingController() *cancelBlockingController {
+	return &cancelBlockingController{killSeen: make(chan struct{})}
+}
+
+func (c *cancelBlockingController) KillContainer(ctx context.Context, _, _ string) error {
+	c.killOnce.Do(func() { close(c.killSeen) })
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (c *cancelBlockingController) StartContainer(_ context.Context, _ string) error {
+	atomic.AddInt32(&c.starts, 1)
+	return nil
+}
 
 func startExecutor(t *testing.T, cfg ExecutorConfig, ctrl ContainerController) (chan ExecutorEvent, context.CancelFunc, chan error) {
 	t.Helper()
@@ -293,6 +319,37 @@ func TestExecutorStartCompletesAfterCancellation(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Run did not return after cancellation")
+	}
+}
+
+func TestExecutorAbortsStartWhenKillAbortedByContext(t *testing.T) {
+	cfg := ExecutorConfig{StartGrace: time.Hour, MaxRestartAttempts: 3}
+	ctrl := newCancelBlockingController()
+	events, cancel, errCh := startExecutor(t, cfg, ctrl)
+
+	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 1}
+
+	// The kill is in flight, blocked on the run context; end the term mid-kill.
+	select {
+	case <-ctrl.killSeen:
+	case <-time.After(2 * time.Second):
+		t.Fatal("kill was never invoked")
+	}
+	cancel()
+
+	// Run returns once the aborted kill unwinds; restart must not proceed to
+	// StartContainer after the cancelled kill.
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled from Run, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return after cancellation")
+	}
+
+	if n := atomic.LoadInt32(&ctrl.starts); n != 0 {
+		t.Fatalf("StartContainer must not run after a context-cancelled kill, got %d starts", n)
 	}
 }
 
