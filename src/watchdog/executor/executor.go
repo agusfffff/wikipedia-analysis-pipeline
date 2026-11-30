@@ -201,8 +201,12 @@ func (r *executorState) handleRestartRequested(ev ExecutorEvent, st *executorTar
 }
 
 func (r *executorState) handleRecoveryObserved(ev ExecutorEvent, st *executorTargetState) {
-	if ev.Generation <= st.generation {
-		r.executor.logger.Debug("executor ignoring stale recovery", "target", ev.TargetID, "generation", ev.Generation)
+	// A strictly-lower generation is stale. An equal generation is accepted: it
+	// can only come from the same live process (a killed process cannot pong),
+	// so the pending state is a false positive and any retry timer must be
+	// cancelled.
+	if ev.Generation < st.generation {
+		r.executor.logger.Debug("executor ignoring recovery from superseded generation", "target", ev.TargetID, "generation", ev.Generation)
 		return
 	}
 	st.generation = ev.Generation

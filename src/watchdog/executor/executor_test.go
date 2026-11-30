@@ -192,6 +192,28 @@ func TestExecutorRecoveryCancelsPendingCooldownRetry(t *testing.T) {
 	}
 }
 
+func TestExecutorSameGenerationRecoveryCancelsCooldownRetry(t *testing.T) {
+	cfg := ExecutorConfig{StartGrace: time.Hour, RestartCooldown: 200 * time.Millisecond, MaxRestartAttempts: 3}
+	ctrl := &testutil.FakeContainerController{}
+	events, _, _ := startExecutor(t, cfg, ctrl)
+
+	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 1}
+	testutil.WaitForCalls(t, ctrl, 2, 2*time.Second)
+
+	// Restart executed (attempt 1). A recovery confirms generation 2 and
+	// clears the in-flight grace window, so the next down request lands in
+	// the still-active cooldown and is coalesced into a cooldown retry.
+	events <- ExecutorEvent{Kind: RecoveryObserved, TargetID: "parser_1", TargetKind: TargetNode, Generation: 2}
+	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 3}
+
+	// The node then answers again with the SAME generation (3, matching the
+	// last known one): it never died, so the recovery must cancel the pending
+	// cooldown retry, and no second kill may happen after the cooldown
+	// elapses.
+	events <- ExecutorEvent{Kind: RecoveryObserved, TargetID: "parser_1", TargetKind: TargetNode, Generation: 3}
+	testutil.AssertNoExtraCalls(t, ctrl, 2, 400*time.Millisecond)
+}
+
 func TestExecutorGraceExpiryRetryUntilBackoff(t *testing.T) {
 	cfg := ExecutorConfig{
 		StartGrace:         20 * time.Millisecond,
