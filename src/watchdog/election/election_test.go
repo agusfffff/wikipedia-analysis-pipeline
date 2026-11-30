@@ -758,6 +758,70 @@ func TestLowerCoordinatorReannouncesLeaderWithoutStealing(t *testing.T) {
 	}
 }
 
+// TestStaleLeaderChallengedByElection verifica que un coordinador aprendido
+// de segunda mano y nunca re-confirmado dentro de la ventana de confirmación
+// es desafiado: ante un ELECTION de un peer menor, el nodo lanza elección en
+// vez de re-anunciar al coordinador. Re-anunciarlo para siempre sería un
+// livlock permanente una vez que el coordinador muere.
+func TestStaleLeaderChallengedByElection(t *testing.T) {
+	net := newFakeNetwork(1, 2, 3)
+	peers := map[int]string{1: "n1", 2: "n2", 3: "n3"}
+	n2 := startFakeElection(t, 2, peers, net, testutil.DiscardLogger())
+
+	// Node 2 learns coordinator 3 second-hand during observer mode.
+	net.deliver(2, protocol.Control{Type: protocol.CoordinatorType, FromID: 3})
+	waitLeader(t, n2.e, 3)
+
+	// Without a fresh confirmation from 3, the coordinator goes stale.
+	time.Sleep(elTestTimeout + 100*time.Millisecond)
+
+	net.deliver(2, protocol.Control{Type: protocol.ElectionType, FromID: 1})
+
+	// Node 2 answers OK to the lower candidate, then challenges the stale
+	// coordinator by starting an election: ELECTION to its only higher
+	// peer, 3.
+	select {
+	case msg := <-net.controls[1]:
+		if msg != (protocol.Control{Type: protocol.OKType, FromID: 2}) {
+			t.Fatalf("node 1 got %+v, want OK(2)", msg)
+		}
+	case <-time.After(elTestDeadline):
+		t.Fatal("node 1 did not receive OK(2)")
+	}
+	select {
+	case msg := <-net.controls[3]:
+		if msg != (protocol.Control{Type: protocol.ElectionType, FromID: 2}) {
+			t.Fatalf("node 3 got %+v, want ELECTION(2)", msg)
+		}
+	case <-time.After(elTestDeadline):
+		t.Fatal("node 3 did not receive challenge ELECTION(2)")
+	}
+
+	// No COORDINATOR(3) re-announce to node 1.
+	time.Sleep(100 * time.Millisecond)
+	if got := len(net.controls[1]); got != 0 {
+		t.Fatalf("node 1 received %d extra messages, want none (no COORDINATOR re-announce)", got)
+	}
+}
+
+// TestStaleLeaderChallengedByLowerCoordinator verifica que un COORDINATOR de
+// un peer menor desplaza al coordinador vigente cuando éste se volvió stale
+// (sin confirmación fresca dentro de la ventana), en vez de responder con un
+// re-anuncio que perpetuaría al coordinador muerto.
+func TestStaleLeaderChallengedByLowerCoordinator(t *testing.T) {
+	net := newFakeNetwork(1, 2, 3)
+	peers := map[int]string{1: "n1", 2: "n2", 3: "n3"}
+	n2 := startFakeElection(t, 2, peers, net, testutil.DiscardLogger())
+
+	net.deliver(2, protocol.Control{Type: protocol.CoordinatorType, FromID: 3})
+	waitLeader(t, n2.e, 3)
+
+	time.Sleep(elTestTimeout + 100*time.Millisecond)
+
+	net.deliver(2, protocol.Control{Type: protocol.CoordinatorType, FromID: 1})
+	waitLeader(t, n2.e, 1)
+}
+
 func TestElectionRunClosesLeaderChangesOnInvalidConfig(t *testing.T) {
 	// Timeout 0 fails validate; Run must return an error and still close
 	// its outbound channels.

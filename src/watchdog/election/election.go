@@ -182,6 +182,14 @@ type electionState struct {
 	// lastLeader remembers the last non-null coordinator, so the change
 	// after a clearing (leader 0) reports the correct OldLeader.
 	lastLeader int
+
+	// leaderConfirmedAt is the last time the standing coordinator was
+	// confirmed: on acceptLeader/becomeLeader and on every COORDINATOR
+	// received from it. A coordinator learned second-hand and never
+	// re-confirmed within cfg.Timeout is stale and gets challenged instead
+	// of re-announced — re-announcing it forever would livelock the cluster
+	// once it is dead.
+	leaderConfirmedAt time.Time
 }
 
 func (s *electionState) observing() bool {
@@ -190,6 +198,14 @@ func (s *electionState) observing() bool {
 
 func (s *electionState) electionActive() bool {
 	return s.phase == phaseWaitOK || s.phase == phaseWaitCoordinator
+}
+
+// leaderFresh reports whether the standing coordinator was confirmed within
+// the confirmation window (cfg.Timeout). A coordinator never confirmed, or
+// not confirmed recently, is stale: this node only learned of it second-hand
+// and must not re-announce it — it challenges it instead.
+func (s *electionState) leaderFresh() bool {
+	return !s.leaderConfirmedAt.IsZero() && time.Since(s.leaderConfirmedAt) < s.e.cfg.Timeout
 }
 
 func (s *electionState) handlePeerEvent(ev mesh.ConnectivityEvent) {
@@ -276,6 +292,7 @@ func (s *electionState) restartElection() {
 // becomeLeader proclaims self coordinator and announces it to every peer.
 func (s *electionState) becomeLeader() {
 	s.stopTimer()
+	s.leaderConfirmedAt = time.Now()
 
 	msg := protocol.Control{Type: protocol.CoordinatorType, FromID: uint32(s.e.id)}
 	for _, peerID := range s.e.otherPeers() {
@@ -304,10 +321,13 @@ func (s *electionState) handleControl(msg protocol.Control) {
 // handleElection answers a lower candidate with OK and, outside observer
 // mode and with no active election, resolves the candidacy. An ELECTION from
 // a peer marked down is rejected: it would be dead and its message stale.
-// With a known coordinator, the lower node's election is obsolete: the
-// standing coordinator is re-announced instead of launching an own election,
-// because the higher-ID node would proclaim itself and steal leadership on a
-// stale ELECTION (anti-flap).
+// With a known coordinator confirmed within the confirmation window, the
+// lower node's election is obsolete: the standing coordinator is re-announced
+// instead of launching an own election, because the higher-ID node would
+// proclaim itself and steal leadership on a stale ELECTION (anti-flap). A
+// stale coordinator — learned second-hand and never re-confirmed — is
+// challenged instead: re-announcing it forever would livelock the cluster
+// once it is dead.
 func (s *electionState) handleElection(fromID int) {
 	if s.down[fromID] || fromID > s.e.id {
 		return
@@ -321,11 +341,14 @@ func (s *electionState) handleElection(fromID int) {
 		return
 	}
 	if leader := s.e.Leader(); leader != 0 {
-		reannounce := protocol.Control{Type: protocol.CoordinatorType, FromID: uint32(leader)}
-		s.sendControl(fromID, reannounce)
-		s.e.logger.Info("coordinator re-announced to lower candidate",
-			eventAttr, "WD_COORDINATOR_ANNOUNCED", "leader_id", leader, "to_id", fromID)
-		return
+		if s.leaderFresh() {
+			reannounce := protocol.Control{Type: protocol.CoordinatorType, FromID: uint32(leader)}
+			s.sendControl(fromID, reannounce)
+			s.e.logger.Info("coordinator re-announced to lower candidate",
+				eventAttr, "WD_COORDINATOR_ANNOUNCED", "leader_id", leader, "to_id", fromID)
+			return
+		}
+		s.setLeader(0)
 	}
 	s.startElection(reasonElectionRecv)
 }
@@ -345,9 +368,11 @@ func (s *electionState) handleOK(fromID int) {
 // handleCoordinator applies an announcement from fromID. A COORDINATOR from
 // a peer reported down is always rejected. Otherwise, during observer mode
 // it is accepted even from a lower ID; outside it, a higher ID displaces the
-// leader, an equal one only confirms, and a lower one does not displace the
-// current leader — the standing coordinator is re-announced to fromID so
-// anti-flap is preserved without stealing leadership.
+// leader, an equal one only confirms (refreshing the confirmation window),
+// and a lower one does not displace a freshly confirmed leader — the standing
+// coordinator is re-announced to fromID so anti-flap is preserved without
+// stealing leadership. A stale leader is displaced instead: re-announcing it
+// would livelock the cluster once it is dead.
 func (s *electionState) handleCoordinator(fromID int) {
 	if s.down[fromID] {
 		return
@@ -358,16 +383,22 @@ func (s *electionState) handleCoordinator(fromID int) {
 		s.acceptLeader(fromID)
 	case fromID == leader:
 		s.stopTimer()
+		s.leaderConfirmedAt = time.Now()
 	default:
-		reannounce := protocol.Control{Type: protocol.CoordinatorType, FromID: uint32(leader)}
-		s.sendControl(fromID, reannounce)
-		s.e.logger.Info("coordinator re-announced to lower coordinator",
-			eventAttr, "WD_COORDINATOR_ANNOUNCED", "leader_id", leader, "to_id", fromID)
+		if s.leaderFresh() {
+			reannounce := protocol.Control{Type: protocol.CoordinatorType, FromID: uint32(leader)}
+			s.sendControl(fromID, reannounce)
+			s.e.logger.Info("coordinator re-announced to lower coordinator",
+				eventAttr, "WD_COORDINATOR_ANNOUNCED", "leader_id", leader, "to_id", fromID)
+			return
+		}
+		s.acceptLeader(fromID)
 	}
 }
 
 func (s *electionState) acceptLeader(fromID int) {
 	s.stopTimer()
+	s.leaderConfirmedAt = time.Now()
 	s.e.logger.Info("coordinator announced",
 		eventAttr, "WD_COORDINATOR_ANNOUNCED", "leader_id", fromID)
 	s.setLeader(fromID)
