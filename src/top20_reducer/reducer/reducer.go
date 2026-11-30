@@ -27,6 +27,10 @@ type ReducerConfig struct {
 	StateDir       string
 }
 
+// log of a client before its first snapshot
+// after that it snapshots when the log passes twice the last snapshot
+const snapshotMinBytes = 1 << 20
+
 type partial struct {
 	wordsCount map[string]uint32
 }
@@ -35,10 +39,10 @@ type partial struct {
 // counts of the words of its partition) and saves it in batchlog.
 // once every parser replica sent its ParsedEOF and all of the batches arrived,
 // it sends its local top 20 to the join of the client.
-// the counts are rebuilt from the log after a restart.
+// the counts are rebuilt from the last snapshot and the log after it.
 type Reducer struct {
 	id             int
-	log            *batchlog.Log
+	log            *batchlog.SnapshotLog
 	inputExchange  middleware.Middleware
 	joinExchange   middleware.Middleware
 	joinPrefix     string
@@ -65,7 +69,7 @@ func NewReducer(config ReducerConfig, inputExchange, joinExchange middleware.Mid
 		clientPartials: make(map[string]*partial),
 	}
 
-	log, err := batchlog.Open(dir, parserQuantity, 1, reducer.addCounts)
+	log, err := batchlog.OpenWithSnapshots(dir, parserQuantity, 1, reducer.restore, reducer.addCounts)
 	if err != nil {
 		return nil, fmt.Errorf("opening batchlog: %w", err)
 	}
@@ -139,7 +143,36 @@ func (reducer *Reducer) handleDataMessage(msg middleware.Message) error {
 	if !res.Duplicate {
 		reducer.addCounts(clientId, effect)
 	}
-	return reducer.closeIfDone(clientId, res)
+	if res.Complete {
+		return reducer.closeIfDone(clientId, res)
+	}
+	return reducer.snapshotIfDue(clientId)
+}
+
+// saves the counts of the client and trims its log once the log passed
+// twice the last snapshot
+func (reducer *Reducer) snapshotIfDue(clientId string) error {
+	if !reducer.log.NeedsSnapshot(clientId, snapshotMinBytes) {
+		return nil
+	}
+	w := binio.NewWriter()
+	w.WriteMapStringUint32(reducer.getPartial(clientId).wordsCount)
+	if err := reducer.log.Snapshot(clientId, w.Bytes()); err != nil {
+		return fmt.Errorf("snapshot of client %s: %w", clientId, err)
+	}
+	slog.Info("client snapshot saved", "client", clientId, "words", len(reducer.getPartial(clientId).wordsCount), "bytes", len(w.Bytes()))
+	return nil
+}
+
+// the counts of a client from its snapshot, before the log after it is replayed
+func (reducer *Reducer) restore(clientId string, state []byte) {
+	r := binio.NewReader(state)
+	counts := r.ReadMapStringUint32()
+	if err := r.Err(); err != nil {
+		slog.Error("corrupt top20_reducer snapshot", "client", clientId, "err", err)
+		return
+	}
+	reducer.getPartial(clientId).wordsCount = counts
 }
 
 // how many abstract batches a parser replica sent
