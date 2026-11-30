@@ -274,15 +274,10 @@ func TestWatchdogDrainsLeaderChangesAndPeerEventsConcurrently(t *testing.T) {
 		close(errs)
 	}()
 
-	// Fill the leader-change pipeline before the loop starts: every accepted
-	// COORDINATOR publishes one change and publish #17 blocks the owner
-	// until somebody drains the channel.
 	for id := 2; id <= leaderSweep; id++ {
 		controls <- protocol.Control{Type: protocol.CoordinatorType, FromID: uint32(id)}
 	}
 
-	// Peer 41 never coordinates, so its churn produces changes only via the
-	// 40 forwarded connectivity events (> 16).
 	events := make(chan mesh.ConnectivityEvent, eventChurn)
 	for i := 0; i < eventChurn/2; i++ {
 		events <- mesh.ConnectivityEvent{Kind: mesh.ConnectivityDown, PeerID: 41, Generation: 1}
@@ -307,8 +302,6 @@ func TestWatchdogDrainsLeaderChangesAndPeerEventsConcurrently(t *testing.T) {
 		done <- runErr
 	}()
 
-	// Closing the control stream ends the election; the loop must still
-	// drain everything pending and terminate.
 	close(controls)
 
 	select {
@@ -358,10 +351,6 @@ func TestWatchdogRejoinObservesCurrentLeader(t *testing.T) {
 	waitForLeader(t, handles[1].wd, 2)
 	waitForLeader(t, handles[2].wd, 2)
 
-	// Restart 3 with a fresh generation on its old address. The mesh
-	// reconnects, peers 1 and 2 report it up and the standing leader 2
-	// re-announces itself, so the rejoined node accepts leader 2 instead of
-	// electing itself.
 	port, err := strconv.Atoi(strings.Split(handles[3].addr, ":")[1])
 	if err != nil {
 		t.Fatalf("parse port from %q: %v", handles[3].addr, err)
@@ -596,8 +585,6 @@ func TestOnlyLeaderMonitorsAndFailoverHandsOff(t *testing.T) {
 		return trackerA.pingCount() >= 3 && trackerB.pingCount() >= 3
 	})
 
-	// Each node is pinged from exactly one source: the leader's pinger
-	// socket for that node.
 	remotesA := trackerA.snapshotRemotes()
 	remotesB := trackerB.snapshotRemotes()
 	if len(remotesA) != 1 || len(remotesB) != 1 {
@@ -606,7 +593,6 @@ func TestOnlyLeaderMonitorsAndFailoverHandsOff(t *testing.T) {
 	oldRemoteA := trackerA.dominantRemote()
 	oldRemoteB := trackerB.dominantRemote()
 
-	// Stop the leader: its pings stop and the successor pings every node.
 	if err := handles[3].stop(); err != nil {
 		t.Fatalf("watchdog 3 did not stop cleanly: %v", err)
 	}
@@ -645,18 +631,14 @@ func TestLeaderRestartsAlreadyDownPeerOnAssumption(t *testing.T) {
 	handles := startClusterWithNodes(t, []int{1, 2, 3}, 1, logger, nodes, controllers)
 	waitForLeader(t, handles[3].wd, 3)
 
-	// Peer 1 goes down while 3 leads: the standing leader restarts it.
 	if err := handles[1].stop(); err != nil {
 		t.Fatalf("watchdog 1 did not stop cleanly: %v", err)
 	}
 	const wantContainer = "watchdog_1"
 	waitForCall(t, ctrl3, 5*time.Second, killCallFor(wantContainer))
 
-	// While a follower, 2 generates no actions at all.
 	testutil.AssertNoExtraCalls(t, ctrl2, 0, 300*time.Millisecond)
 
-	// Fail over to 2: it must restart the already-down peer right on
-	// assumption, without waiting for a new connectivity event.
 	if err := handles[3].stop(); err != nil {
 		t.Fatalf("watchdog 3 did not stop cleanly: %v", err)
 	}
@@ -681,16 +663,13 @@ func TestFollowerDoesNotRestartNodesOrPeers(t *testing.T) {
 	handles := startClusterWithNodes(t, []int{1, 2, 3}, 1, logger, nodes, controllers)
 	waitForLeader(t, handles[3].wd, 3)
 
-	// The monitored node goes down: only the leader's executor restarts it.
 	waitForCall(t, ctrl3, 5*time.Second, killCallFor("silent_1"))
 
-	// A peer goes down: again only the leader restarts it.
 	if err := handles[1].stop(); err != nil {
 		t.Fatalf("watchdog 1 did not stop cleanly: %v", err)
 	}
 	waitForCall(t, ctrl3, 5*time.Second, killCallFor("watchdog_1"))
 
-	// Followers never ping nodes nor restart anything.
 	testutil.AssertNoExtraCalls(t, ctrl1, 0, 300*time.Millisecond)
 	testutil.AssertNoExtraCalls(t, ctrl2, 0, 300*time.Millisecond)
 }
@@ -728,7 +707,6 @@ func TestOldMonitorPongCannotReachNewTerm(t *testing.T) {
 	waitFor(t, "leader pings", func() bool { return tracker.pingCount() >= 3 })
 	oldRemote := tracker.dominantRemote()
 
-	// Leave pings unanswered in the old term, then kill its leader.
 	setResponse(false, 1)
 	waitFor(t, "unanswered old-term pings", func() bool { return tracker.pingCount() >= 5 })
 	if err := handles[3].stop(); err != nil {
@@ -736,8 +714,6 @@ func TestOldMonitorPongCannotReachNewTerm(t *testing.T) {
 	}
 	oldCount := tracker.countFrom(oldRemote)
 
-	// The node recovers with a fresh generation under the new leader; pongs
-	// answering the dead term's pings must not leak into the new term.
 	setResponse(true, 2)
 	waitForLeader(t, handles[2].wd, 2)
 	waitFor(t, "new leader pings", func() bool { return tracker.countExcept(oldRemote) >= 3 })
@@ -746,8 +722,6 @@ func TestOldMonitorPongCannotReachNewTerm(t *testing.T) {
 		t.Fatalf("old term source kept pinging after handoff: %d -> %d", oldCount, after)
 	}
 
-	// The follower never acted, and the new term never saw a stale restart or
-	// recovery for the node: only the down peer container is restarted.
 	testutil.AssertNoExtraCalls(t, ctrl1, 0, 300*time.Millisecond)
 	for _, call := range ctrl2.Snapshot() {
 		if call.ID == "worker_1" {

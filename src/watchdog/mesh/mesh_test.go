@@ -503,7 +503,6 @@ func TestMeshFullSendQueueClosesSession(t *testing.T) {
 	conn := newBlockingConn(framed.Bytes())
 	n := startMesh(t, 3, 1, peers, &stubAcceptListener{Listener: ln, conn: conn}, logger)
 
-	// The dial only triggers the accept; the mesh talks to blockingConn.
 	c := rawDial(t, ln.Addr().String())
 	defer c.Close()
 	up := nextMeshEvent(t, n.m.Events())

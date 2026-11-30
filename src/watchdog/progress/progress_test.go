@@ -1,198 +1,166 @@
 package progress
 
 import (
+	"reflect"
+	"sort"
 	"testing"
 	"time"
 )
 
-// testTracker builds a tracker with two parser replicas and one gateway
-// singleton over a 30s window, plus a base instant for fake clock math.
-func testTracker() (*Tracker, time.Time) {
-	base := time.Now()
-	tracker := NewTracker([]Target{
+type sample struct {
+	at       time.Duration
+	id       string
+	count    uint64
+	inFlight uint64
+	gen      uint64
+}
+
+type check struct {
+	at    time.Duration
+	want  []StalledNode
+	reset string
+}
+
+func TestTrackerStalledScenarios(t *testing.T) {
+	parser1 := StalledNode{ID: "parser_1", Role: "parser", Generation: 1}
+	parser1Gen2 := StalledNode{ID: "parser_1", Role: "parser", Generation: 2}
+	gateway1 := StalledNode{ID: "gateway_1", Role: "gateway", Generation: 1}
+	images1 := StalledNode{ID: "images_1", Role: "images_downloader", Generation: 1}
+	defaultTargets := []Target{
 		{ID: "parser_1", Role: "parser"},
 		{ID: "parser_2", Role: "parser"},
 		{ID: "gateway_1", Role: "gateway"},
-	}, 30*time.Second)
-	return tracker, base
-}
-
-func stalledIDs(tracker *Tracker, now time.Time) []string {
-	var ids []string
-	for _, st := range tracker.Stalled(now) {
-		ids = append(ids, st.ID)
-	}
-	return ids
-}
-
-func TestStalledHungNodeWithInflight(t *testing.T) {
-	tracker, base := testTracker()
-	// parser_1 processed 5 messages and still has 2 in flight; afterwards
-	// it hangs: no completions and in-flight never drains.
-	tracker.Observe(Sample{NodeID: "parser_1", Role: "parser", Count: 5, InFlight: 2, Generation: 1}, base)
-
-	if ids := stalledIDs(tracker, base.Add(29*time.Second)); len(ids) != 0 {
-		t.Fatalf("inside the window no detection yet, got %v", ids)
-	}
-	got := stalledIDs(tracker, base.Add(30*time.Second))
-	if len(got) != 1 || got[0] != "parser_1" {
-		t.Fatalf("expected [parser_1] once the window elapsed, got %v", got)
-	}
-	stalled := tracker.Stalled(base.Add(30 * time.Second))
-	if stalled[0].Role != "parser" || stalled[0].Generation != 1 {
-		t.Fatalf("unexpected stalled info: %+v", stalled[0])
-	}
-}
-
-func TestStalledAppliesToSingletonRole(t *testing.T) {
-	tracker, base := testTracker()
-	tracker.Observe(Sample{NodeID: "gateway_1", Role: "gateway", Count: 3, InFlight: 1, Generation: 1}, base)
-
-	if got := stalledIDs(tracker, base.Add(30*time.Second)); len(got) != 1 || got[0] != "gateway_1" {
-		t.Fatalf("singleton with hung in-flight messages must stall, got %v", got)
-	}
-}
-
-func TestNodeWithoutInflightNeverStalls(t *testing.T) {
-	tracker, base := testTracker()
-	// parser_1 is alive and idle: no in-flight messages, count long frozen;
-	// it may simply have no load. parser_2 never sends a sample: without
-	// evidence it can never be declared stalled. Neither may stall, no
-	// matter how much time passes.
-	tracker.Observe(Sample{NodeID: "parser_1", Role: "parser", Count: 5, InFlight: 0, Generation: 1}, base)
-
-	if ids := stalledIDs(tracker, base.Add(2*30*time.Second)); len(ids) != 0 {
-		t.Fatalf("node without in-flight messages must never stall, got %v", ids)
-	}
-}
-
-func TestContinuousCompletionWithSteadyInflightNeverStalls(t *testing.T) {
-	tracker, base := testTracker()
-	// parser_1 permanently holds 3 in-flight messages but keeps completing:
-	// steady progress, never stalled.
-	tracker.Observe(Sample{NodeID: "parser_1", Role: "parser", Count: 1, InFlight: 3, Generation: 1}, base)
-	for now := 10 * time.Second; now <= 120*time.Second; now += 10 * time.Second {
-		tracker.Observe(Sample{NodeID: "parser_1", Role: "parser", Count: uint64(now/time.Second) + 1, InFlight: 3, Generation: 1}, base.Add(now))
-		if ids := stalledIDs(tracker, base.Add(now)); len(ids) != 0 {
-			t.Fatalf("node completing with steady in-flight must not stall, got %v at +%s", ids, now)
-		}
-	}
-}
-
-func TestDrainedInflightResetsProgress(t *testing.T) {
-	tracker, base := testTracker()
-	// parser_1 works, drains to idle at +10s, then receives a new burst at
-	// +12s that hangs. The drain is the last observed progress, so the new
-	// burst is only stalled a full window after it.
-	tracker.Observe(Sample{NodeID: "parser_1", Role: "parser", Count: 5, InFlight: 0, Generation: 1}, base.Add(10*time.Second))
-	tracker.Observe(Sample{NodeID: "parser_1", Role: "parser", Count: 5, InFlight: 4, Generation: 1}, base.Add(12*time.Second))
-
-	if ids := stalledIDs(tracker, base.Add(39*time.Second)); len(ids) != 0 {
-		t.Fatalf("fresh burst inside a window since the drain must not stall, got %v", ids)
-	}
-	if got := stalledIDs(tracker, base.Add(40*time.Second)); len(got) != 1 || got[0] != "parser_1" {
-		t.Fatalf("expected [parser_1] a window after the drain, got %v", got)
-	}
-}
-
-func TestCompletionResetsProgress(t *testing.T) {
-	tracker, base := testTracker()
-	// parser_1 hangs with 4 in flight until +20s, then completes one and
-	// hangs again. The completion is progress: the stalled clock restarts.
-	tracker.Observe(Sample{NodeID: "parser_1", Role: "parser", Count: 5, InFlight: 4, Generation: 1}, base)
-	tracker.Observe(Sample{NodeID: "parser_1", Role: "parser", Count: 6, InFlight: 3, Generation: 1}, base.Add(20*time.Second))
-
-	if ids := stalledIDs(tracker, base.Add(49*time.Second)); len(ids) != 0 {
-		t.Fatalf("a window without completions since the last one must not stall, got %v", ids)
-	}
-	if got := stalledIDs(tracker, base.Add(50*time.Second)); len(got) != 1 || got[0] != "parser_1" {
-		t.Fatalf("expected [parser_1] a window after the last completion, got %v", got)
-	}
-}
-
-func TestGenerationChangeResetsBaseline(t *testing.T) {
-	tracker, base := testTracker()
-	tracker.Observe(Sample{NodeID: "parser_1", Role: "parser", Count: 5, InFlight: 4, Generation: 1}, base)
-
-	// parser_1 restarts: generation 2 resets its baseline at +20s with no
-	// in-flight messages. The old hang must not leak into the new process.
-	tracker.Observe(Sample{NodeID: "parser_1", Role: "parser", Count: 0, InFlight: 0, Generation: 2}, base.Add(20*time.Second))
-	if ids := stalledIDs(tracker, base.Add(49*time.Second)); len(ids) != 0 {
-		t.Fatalf("restarted node must not inherit the old stall, got %v", ids)
 	}
 
-	// New process hangs with in-flight messages: stalled a window after the
-	// restart was first observed.
-	tracker.Observe(Sample{NodeID: "parser_1", Role: "parser", Count: 0, InFlight: 2, Generation: 2}, base.Add(25*time.Second))
-	if ids := stalledIDs(tracker, base.Add(49*time.Second)); len(ids) != 0 {
-		t.Fatalf("inside the window since the restart no detection yet, got %v", ids)
+	var steadySamples []sample
+	var steadyChecks []check
+	for at := time.Duration(0); at <= 120*time.Second; at += 10 * time.Second {
+		steadySamples = append(steadySamples, sample{at, "parser_1", uint64(at/time.Second) + 1, 3, 1})
+		steadyChecks = append(steadyChecks, check{at: at})
 	}
-	if got := stalledIDs(tracker, base.Add(50*time.Second)); len(got) != 1 || got[0] != "parser_1" {
-		t.Fatalf("expected [parser_1] a window after the restart, got %v", got)
-	}
-}
 
-func TestResetSuppressesRetrigger(t *testing.T) {
-	tracker, base := testTracker()
-	tracker.Observe(Sample{NodeID: "parser_1", Role: "parser", Count: 5, InFlight: 2, Generation: 1}, base)
-
-	got := stalledIDs(tracker, base.Add(30*time.Second))
-	if len(got) != 1 || got[0] != "parser_1" {
-		t.Fatalf("expected [parser_1], got %v", got)
+	cases := []struct {
+		name    string
+		targets []Target
+		samples []sample
+		checks  []check
+	}{
+		{
+			name:    "hung node with inflight stalls after the window",
+			samples: []sample{{0, "parser_1", 5, 2, 1}},
+			checks: []check{
+				{at: 29 * time.Second},
+				{at: 30 * time.Second, want: []StalledNode{parser1}},
+			},
+		},
+		{
+			name:    "applies to singleton role",
+			samples: []sample{{0, "gateway_1", 3, 1, 1}},
+			checks:  []check{{at: 30 * time.Second, want: []StalledNode{gateway1}}},
+		},
+		{
+			name:    "idle observed and unobserved nodes never stall",
+			samples: []sample{{0, "parser_1", 5, 0, 1}},
+			checks:  []check{{at: 60 * time.Second}},
+		},
+		{
+			name:    "steady completion with constant inflight never stalls",
+			samples: steadySamples,
+			checks:  steadyChecks,
+		},
+		{
+			name: "drained inflight is the last progress",
+			samples: []sample{
+				{10 * time.Second, "parser_1", 5, 0, 1},
+				{12 * time.Second, "parser_1", 5, 4, 1},
+			},
+			checks: []check{
+				{at: 39 * time.Second},
+				{at: 40 * time.Second, want: []StalledNode{parser1}},
+			},
+		},
+		{
+			name: "completion resets the stalled clock",
+			samples: []sample{
+				{0, "parser_1", 5, 4, 1},
+				{20 * time.Second, "parser_1", 6, 3, 1},
+			},
+			checks: []check{
+				{at: 49 * time.Second},
+				{at: 50 * time.Second, want: []StalledNode{parser1}},
+			},
+		},
+		{
+			name: "generation change resets the baseline",
+			samples: []sample{
+				{0, "parser_1", 5, 4, 1},
+				{20 * time.Second, "parser_1", 0, 0, 2},
+				{25 * time.Second, "parser_1", 0, 2, 2},
+			},
+			checks: []check{
+				{at: 49 * time.Second},
+				{at: 50 * time.Second, want: []StalledNode{parser1Gen2}},
+			},
+		},
+		{
+			name:    "reset suppresses retrigger for a window",
+			samples: []sample{{0, "parser_1", 5, 2, 1}},
+			checks: []check{
+				{at: 30 * time.Second, want: []StalledNode{parser1}, reset: "parser_1"},
+				{at: 59 * time.Second},
+				{at: 60 * time.Second, want: []StalledNode{parser1}},
+			},
+		},
+		{
+			name: "per-node window override",
+			targets: []Target{
+				{ID: "parser_1", Role: "parser"},
+				{ID: "images_1", Role: "images_downloader", Window: 90 * time.Second},
+			},
+			samples: []sample{{0, "parser_1", 1, 1, 1}, {0, "images_1", 1, 1, 1}},
+			checks: []check{
+				{at: 30 * time.Second, want: []StalledNode{parser1}},
+				{at: 90 * time.Second, want: []StalledNode{images1, parser1}},
+			},
+		},
+		{
+			name: "override window governs re-report suppression",
+			targets: []Target{
+				{ID: "images_1", Role: "images_downloader", Window: 90 * time.Second},
+			},
+			samples: []sample{{0, "images_1", 1, 1, 1}},
+			checks: []check{
+				{at: 90 * time.Second, want: []StalledNode{images1}, reset: "images_1"},
+				{at: 120 * time.Second},
+				{at: 180 * time.Second, want: []StalledNode{images1}},
+			},
+		},
 	}
-	tracker.Reset("parser_1", base.Add(30*time.Second))
 
-	if ids := stalledIDs(tracker, base.Add(59*time.Second)); len(ids) != 0 {
-		t.Fatalf("reported node must be suppressed for a window, got %v", ids)
-	}
-	if got := stalledIDs(tracker, base.Add(60*time.Second)); len(got) != 1 || got[0] != "parser_1" {
-		t.Fatalf("expected [parser_1] once the suppression window elapsed, got %v", got)
-	}
-}
-
-func TestStalledUsesPerNodeWindowOverride(t *testing.T) {
-	base := time.Now()
-	tracker := NewTracker([]Target{
-		{ID: "parser_1", Role: "parser"},
-		{ID: "images_1", Role: "images_downloader", Window: 90 * time.Second},
-	}, 30*time.Second)
-	tracker.Observe(Sample{NodeID: "parser_1", Count: 1, InFlight: 1, Generation: 1}, base)
-	tracker.Observe(Sample{NodeID: "images_1", Count: 1, InFlight: 1, Generation: 1}, base)
-
-	// At the default window only parser_1 is stalled; images_1 holds a
-	// longer window and is not.
-	got := stalledIDs(tracker, base.Add(30*time.Second))
-	if len(got) != 1 || got[0] != "parser_1" {
-		t.Fatalf("expected [parser_1] at the default window, got %v", got)
-	}
-	// At its own window images_1 stalls too (and parser_1, whose suppression
-	// window already elapsed, is re-reported).
-	got = stalledIDs(tracker, base.Add(90*time.Second))
-	if len(got) != 2 {
-		t.Fatalf("expected both nodes at the long window, got %v", got)
-	}
-}
-
-func TestStalledPerNodeWindowAppliesToSuppression(t *testing.T) {
-	base := time.Now()
-	tracker := NewTracker([]Target{
-		{ID: "parser_1", Role: "parser"},
-		{ID: "images_1", Role: "images_downloader", Window: 90 * time.Second},
-	}, 30*time.Second)
-	tracker.Observe(Sample{NodeID: "images_1", Count: 1, InFlight: 1, Generation: 1}, base)
-
-	got := stalledIDs(tracker, base.Add(90*time.Second))
-	if len(got) != 1 || got[0] != "images_1" {
-		t.Fatalf("expected [images_1], got %v", got)
-	}
-	tracker.Reset("images_1", base.Add(90*time.Second))
-
-	// The override window also governs re-report suppression: 30s after the
-	// report (a full default window) images_1 must stay quiet.
-	if ids := stalledIDs(tracker, base.Add(120*time.Second)); len(ids) != 0 {
-		t.Fatalf("reported node must be suppressed for its own window, got %v", ids)
-	}
-	if got := stalledIDs(tracker, base.Add(180*time.Second)); len(got) != 1 || got[0] != "images_1" {
-		t.Fatalf("expected [images_1] once its suppression window elapsed, got %v", got)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base := time.Now()
+			targets := tc.targets
+			if targets == nil {
+				targets = defaultTargets
+			}
+			tracker := NewTracker(targets, 30*time.Second)
+			next := 0
+			for _, chk := range tc.checks {
+				for next < len(tc.samples) && tc.samples[next].at <= chk.at {
+					s := tc.samples[next]
+					tracker.Observe(Sample{NodeID: s.id, Count: s.count, InFlight: s.inFlight, Generation: s.gen}, base.Add(s.at))
+					next++
+				}
+				got := tracker.Stalled(base.Add(chk.at))
+				sort.Slice(got, func(i, j int) bool { return got[i].ID < got[j].ID })
+				if !reflect.DeepEqual(got, chk.want) {
+					t.Fatalf("Stalled at +%s = %v, want %v", chk.at, got, chk.want)
+				}
+				if chk.reset != "" {
+					tracker.Reset(chk.reset, base.Add(chk.at))
+				}
+			}
+		})
 	}
 }

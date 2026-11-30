@@ -124,33 +124,32 @@ func TestFrameRoundTrip(t *testing.T) {
 	}
 }
 
-func TestReadFrameRejectsTruncated(t *testing.T) {
-	if _, err := ReadFrame(bytes.NewReader([]byte{0x00, 0x00})); err == nil {
-		t.Fatal("ReadFrame accepted truncated length prefix")
-	}
-
-	// Full prefix announcing 10 bytes, but only 6 bytes of body.
+func TestReadFrameRejectsInvalid(t *testing.T) {
 	body := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
-	var buf bytes.Buffer
-	if err := WriteFrame(&buf, body); err != nil {
+	var framed bytes.Buffer
+	if err := WriteFrame(&framed, body); err != nil {
 		t.Fatalf("WriteFrame failed: %v", err)
 	}
-	if _, err := ReadFrame(bytes.NewReader(buf.Bytes()[:10])); err == nil {
-		t.Fatal("ReadFrame accepted truncated body")
-	}
-}
 
-func TestReadFrameRejectsOversized(t *testing.T) {
-	var buf bytes.Buffer
-	buf.Write([]byte{0x00, 0x00, 0x00, 65})
-	for range 65 {
-		buf.WriteByte(0xaa)
+	cases := []struct {
+		name       string
+		data       []byte
+		wantRemain int
+	}{
+		{"truncated length prefix", []byte{0x00, 0x00}, -1},
+		{"truncated body", framed.Bytes()[:10], -1},
+		{"oversized frame", append([]byte{0x00, 0x00, 0x00, 65}, bytes.Repeat([]byte{0xaa}, 65)...), 65},
 	}
-	if _, err := ReadFrame(&buf); err == nil {
-		t.Fatal("ReadFrame accepted oversized frame")
-	}
-	if buf.Len() != 65 {
-		t.Fatalf("ReadFrame consumed %d body bytes, want 0", 65-buf.Len())
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := bytes.NewReader(tc.data)
+			if _, err := ReadFrame(r); err == nil {
+				t.Fatal("ReadFrame accepted invalid frame")
+			}
+			if tc.wantRemain >= 0 && r.Len() != tc.wantRemain {
+				t.Fatalf("ReadFrame consumed %d body bytes, want %d", len(tc.data)-r.Len(), tc.wantRemain)
+			}
+		})
 	}
 }
 

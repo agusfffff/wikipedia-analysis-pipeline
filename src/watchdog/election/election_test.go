@@ -262,8 +262,6 @@ func TestCoordinatorDownTriggersReelection(t *testing.T) {
 	waitLeader(t, cluster.nodes[1].e, 2)
 	waitLeader(t, cluster.nodes[2].e, 2)
 
-	// The change after clearing the fallen leader remembers the previous
-	// one: {3 2}, not {0 2}.
 	for _, id := range []int{1, 2} {
 		first := nextLeaderChange(t, cluster.nodes[id].e.LeaderChanges())
 		if first.OldLeader != 0 || first.NewLeader != 3 {

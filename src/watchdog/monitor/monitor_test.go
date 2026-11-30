@@ -195,8 +195,6 @@ func TestMonitorSilentNodeDoesNotDelayHealthyNode(t *testing.T) {
 
 func TestMonitorStalledEmitsRestartWhenInflightNeverDrains(t *testing.T) {
 	_, addr := testutil.StartUDPNode(t, "worker_1", func(_ *testutil.UDPNode, seq uint64, _ *net.UDPAddr, reply func(uint64, protocol.NodePong)) {
-		// The node keeps answering (it is alive) but holds 2 messages that
-		// never complete: fixed count, constant in-flight.
 		reply(seq, protocol.NodePong{ProcessedCount: 10, InFlight: 2, Generation: 1})
 	})
 	cfg := MonitorConfig{
@@ -218,8 +216,6 @@ func TestMonitorStalledEmitsRestartWhenInflightNeverDrains(t *testing.T) {
 
 func TestMonitorIdleNodeWithQuietCountNeverStalls(t *testing.T) {
 	node, addr := testutil.StartUDPNode(t, "worker_1", func(_ *testutil.UDPNode, seq uint64, _ *net.UDPAddr, reply func(uint64, protocol.NodePong)) {
-		// Alive and idle: no in-flight messages, count long frozen. It may
-		// simply have no load and must never be restarted as stalled.
 		reply(seq, protocol.NodePong{ProcessedCount: 10, InFlight: 0, Generation: 1})
 	})
 	cfg := MonitorConfig{
@@ -271,7 +267,6 @@ func TestMonitorOutOfOrderPongs(t *testing.T) {
 		if len(buffered) < 3 {
 			return
 		}
-		// Answer the three buffered pings newest first.
 		for i := len(buffered) - 1; i >= 0; i-- {
 			reply(buffered[i], protocol.NodePong{ProcessedCount: c, Generation: 1})
 		}
@@ -296,8 +291,8 @@ func TestMonitorOutOfOrderPongs(t *testing.T) {
 func TestMonitorDropsUnknownAndDuplicateSeq(t *testing.T) {
 	node, addr := testutil.StartUDPNode(t, "worker_1", func(_ *testutil.UDPNode, seq uint64, _ *net.UDPAddr, reply func(uint64, protocol.NodePong)) {
 		reply(seq, protocol.NodePong{ProcessedCount: 1, Generation: 1})
-		reply(seq, protocol.NodePong{ProcessedCount: 100, Generation: 1})        // stale duplicate seq
-		reply(seq+500000, protocol.NodePong{ProcessedCount: 100, Generation: 1}) // unknown seq
+		reply(seq, protocol.NodePong{ProcessedCount: 100, Generation: 1})
+		reply(seq+500000, protocol.NodePong{ProcessedCount: 100, Generation: 1})
 	})
 	cfg := MonitorConfig{
 		Nodes:            []NodeTarget{{ID: "worker_1", Role: "worker", Addr: addr}},
@@ -313,7 +308,6 @@ func TestMonitorDropsUnknownAndDuplicateSeq(t *testing.T) {
 }
 
 func TestMonitorWrongNodeIDPongCountsAsMiss(t *testing.T) {
-	// The node answers every ping but claims a different identity.
 	_, addr := testutil.StartUDPNode(t, "impostor_1", testutil.AnsweringNode(1))
 	cfg := MonitorConfig{
 		Nodes:            []NodeTarget{{ID: "worker_1", Role: "worker", Addr: addr}},
@@ -435,13 +429,8 @@ func TestMonitorFastRestartEmitsRecoveryWithoutDownTransition(t *testing.T) {
 	}
 	collector, _, _ := startMonitor(t, cfg)
 
-	// Let the monitor learn generation 1 while the node is healthy.
 	waitForPings(t, node, 3, 3*time.Second)
 
-	// The executor restarts the node (e.g. after a stalled report); the
-	// replacement process answers so quickly that the pinger never reaches
-	// nodeDown. Recovery must still be reported, otherwise the executor's
-	// grace timer re-kills the healthy node in a loop.
 	mu.Lock()
 	generation = 2
 	mu.Unlock()
@@ -462,8 +451,6 @@ func TestMonitorReResolvesAddressWhileDown(t *testing.T) {
 	}
 	t.Cleanup(func() { dialUDP = origDial })
 
-	// Reserve a loopback port and release it: dials succeed but no UDP
-	// server ever answers, so the node goes down and stays down.
 	probe, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
 	if err != nil {
 		t.Fatal(err)
@@ -482,8 +469,6 @@ func TestMonitorReResolvesAddressWhileDown(t *testing.T) {
 
 	collector.waitFor(t, 5*time.Second, restartFor("silent_1"))
 
-	// While down, every tick must close and re-dial the socket, re-resolving
-	// DNS each time: the dial counter must keep growing past the initial dial.
 	deadline := time.Now().Add(500 * time.Millisecond)
 	for time.Now().Before(deadline) {
 		if dialCalls.Load() >= 3 {
@@ -505,8 +490,6 @@ func TestMonitorCancelCleansPendingWaits(t *testing.T) {
 	}
 	_, cancel, wait := startMonitor(t, cfg)
 
-	// Let at least one ping go pending with its 5s timeout, then cancel: Run
-	// must return without waiting for that timeout.
 	time.Sleep(60 * time.Millisecond)
 	cancel()
 	done := make(chan error, 1)

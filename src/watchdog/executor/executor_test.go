@@ -49,6 +49,22 @@ func startExecutor(t *testing.T, cfg ExecutorConfig, ctrl ContainerController) (
 	return events, cancel, errCh
 }
 
+// restartGen1 sends the initial restart request and waits for the kill+start
+// pair, returning all recorded calls.
+func restartGen1(t *testing.T, events chan ExecutorEvent, ctrl *testutil.FakeContainerController) []testutil.ContainerCall {
+	t.Helper()
+	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 1}
+	return testutil.WaitForCalls(t, ctrl, 2, 2*time.Second)
+}
+
+// expectKillStart asserts that calls[from:] begins with a kill+start pair.
+func expectKillStart(t *testing.T, calls []testutil.ContainerCall, from int) {
+	t.Helper()
+	if len(calls) < from+2 || calls[from].Kind != "kill" || calls[from+1].Kind != "start" {
+		t.Fatalf("expected kill+start at calls[%d:], got %v", from, calls[from:])
+	}
+}
+
 func TestExecutorRestartsAndConfirmsNewGeneration(t *testing.T) {
 	cfg := ExecutorConfig{StartGrace: time.Hour, MaxRestartAttempts: 3}
 	ctrl := &testutil.FakeContainerController{}
@@ -63,18 +79,13 @@ func TestExecutorRestartsAndConfirmsNewGeneration(t *testing.T) {
 		t.Fatalf("expected start parser_1, got %+v", calls[1])
 	}
 
-	// Coalesced while the grace window for generation 1 is still open.
 	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 1}
 	testutil.AssertNoExtraCalls(t, ctrl, 2, 100*time.Millisecond)
 
-	// A newer generation confirms the restart: state is cleared and a fresh
-	// request restarts immediately.
 	events <- ExecutorEvent{Kind: RecoveryObserved, TargetID: "parser_1", Generation: 2}
 	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 3}
 	calls = testutil.WaitForCalls(t, ctrl, 4, 2*time.Second)
-	if calls[2].Kind != "kill" || calls[3].Kind != "start" {
-		t.Fatalf("expected kill+start after recovery, got %v", calls[2:])
-	}
+	expectKillStart(t, calls, 2)
 }
 
 func TestExecutorCoalescedRequestAdvancesGeneration(t *testing.T) {
@@ -82,24 +93,17 @@ func TestExecutorCoalescedRequestAdvancesGeneration(t *testing.T) {
 	ctrl := &testutil.FakeContainerController{}
 	events, _, _ := startExecutor(t, cfg, ctrl)
 
-	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 1}
-	testutil.WaitForCalls(t, ctrl, 2, 2*time.Second)
+	restartGen1(t, events, ctrl)
 
-	// Coalesced during grace, but Gen5 still becomes the last known
-	// generation: a later RecoveryObserved Gen2 is stale and must not
-	// confirm or cancel the in-flight cycle.
 	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 5}
 	events <- ExecutorEvent{Kind: RecoveryObserved, TargetID: "parser_1", TargetKind: TargetNode, Generation: 2}
 	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 6}
 	testutil.AssertNoExtraCalls(t, ctrl, 2, 100*time.Millisecond)
 
-	// A generation newer than the last known one confirms the restart.
 	events <- ExecutorEvent{Kind: RecoveryObserved, TargetID: "parser_1", TargetKind: TargetNode, Generation: 7}
 	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 8}
 	calls := testutil.WaitForCalls(t, ctrl, 4, 2*time.Second)
-	if calls[2].Kind != "kill" || calls[3].Kind != "start" {
-		t.Fatalf("expected kill+start after confirmed recovery, got %v", calls[2:])
-	}
+	expectKillStart(t, calls, 2)
 }
 
 func TestExecutorCoalescesRequestsDuringBackoff(t *testing.T) {
@@ -111,28 +115,19 @@ func TestExecutorCoalescesRequestsDuringBackoff(t *testing.T) {
 	ctrl := &testutil.FakeContainerController{}
 	events, _, _ := startExecutor(t, cfg, ctrl)
 
-	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 1}
-	testutil.WaitForCalls(t, ctrl, 2, 2*time.Second)
+	restartGen1(t, events, ctrl)
 
-	// The grace expiry exhausts the single attempt and schedules backoff.
-	// Until BackoffExpired arrives, external requests are coalesced and no
-	// Docker call happens even though the cooldown has long expired.
 	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 2}
 	testutil.AssertNoExtraCalls(t, ctrl, 2, 150*time.Millisecond)
 
-	// Even a stale BackoffExpired does not restore eligibility.
 	events <- ExecutorEvent{Kind: BackoffExpired, TargetID: "parser_1", TargetKind: TargetNode, CycleID: 99}
 	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 3}
 	testutil.AssertNoExtraCalls(t, ctrl, 2, 100*time.Millisecond)
 
-	// The live BackoffExpired (cycle 2: grace cycle 1, backoff cycle 2)
-	// recovers eligibility.
 	events <- ExecutorEvent{Kind: BackoffExpired, TargetID: "parser_1", TargetKind: TargetNode, CycleID: 2}
 	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 4}
 	calls := testutil.WaitForCalls(t, ctrl, 4, 2*time.Second)
-	if calls[2].Kind != "kill" || calls[3].Kind != "start" {
-		t.Fatalf("expected kill+start after backoff expiry, got %v", calls[2:])
-	}
+	expectKillStart(t, calls, 2)
 }
 
 func TestExecutorSkipsStaleRequestAfterRecovery(t *testing.T) {
@@ -150,24 +145,16 @@ func TestExecutorCoalescesDuringCooldown(t *testing.T) {
 	ctrl := &testutil.FakeContainerController{}
 	events, _, _ := startExecutor(t, cfg, ctrl)
 
-	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 1}
-	testutil.WaitForCalls(t, ctrl, 2, 2*time.Second)
+	restartGen1(t, events, ctrl)
 
-	// Recovery confirms generation 2, but the restart cooldown from attempt 1
-	// is still active, so a new request is coalesced.
 	events <- ExecutorEvent{Kind: RecoveryObserved, TargetID: "parser_1", Generation: 2}
 	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 3}
 	testutil.AssertNoExtraCalls(t, ctrl, 2, 30*time.Millisecond)
 
-	// Once the cooldown elapses the executor retries the coalesced request by
-	// itself; the manual request below then coalesces into the new grace
-	// window without producing extra Docker calls.
 	time.Sleep(100 * time.Millisecond)
 	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 4}
 	calls := testutil.WaitForCalls(t, ctrl, 4, 2*time.Second)
-	if calls[2].Kind != "kill" || calls[3].Kind != "start" {
-		t.Fatalf("expected kill+start after cooldown, got %v", calls[2:])
-	}
+	expectKillStart(t, calls, 2)
 }
 
 func TestExecutorRecoveryCancelsPendingCooldownRetry(t *testing.T) {
@@ -175,24 +162,17 @@ func TestExecutorRecoveryCancelsPendingCooldownRetry(t *testing.T) {
 	ctrl := &testutil.FakeContainerController{}
 	events, _, _ := startExecutor(t, cfg, ctrl)
 
-	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 1}
-	testutil.WaitForCalls(t, ctrl, 2, 2*time.Second)
+	restartGen1(t, events, ctrl)
 
-	// Down again during cooldown: the request is coalesced but a retry is
-	// scheduled at cooldown expiry.
 	events <- ExecutorEvent{Kind: RecoveryObserved, TargetID: "parser_1", Generation: 2}
 	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 3}
 
-	// The node recovers before the retry fires: no spurious kill may happen.
 	events <- ExecutorEvent{Kind: RecoveryObserved, TargetID: "parser_1", Generation: 4}
 	testutil.AssertNoExtraCalls(t, ctrl, 2, 400*time.Millisecond)
 
-	// A later request after the cooldown restarts immediately.
 	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 5}
 	calls := testutil.WaitForCalls(t, ctrl, 4, 2*time.Second)
-	if calls[2].Kind != "kill" || calls[3].Kind != "start" {
-		t.Fatalf("expected kill+start on new request after recovery, got %v", calls[2:])
-	}
+	expectKillStart(t, calls, 2)
 }
 
 func TestExecutorSameGenerationRecoveryCancelsCooldownRetry(t *testing.T) {
@@ -200,19 +180,11 @@ func TestExecutorSameGenerationRecoveryCancelsCooldownRetry(t *testing.T) {
 	ctrl := &testutil.FakeContainerController{}
 	events, _, _ := startExecutor(t, cfg, ctrl)
 
-	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 1}
-	testutil.WaitForCalls(t, ctrl, 2, 2*time.Second)
+	restartGen1(t, events, ctrl)
 
-	// Restart executed (attempt 1). A recovery confirms generation 2 and
-	// clears the in-flight grace window, so the next down request lands in
-	// the still-active cooldown and is coalesced into a cooldown retry.
 	events <- ExecutorEvent{Kind: RecoveryObserved, TargetID: "parser_1", TargetKind: TargetNode, Generation: 2}
 	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 3}
 
-	// The node then answers again with the SAME generation (3, matching the
-	// last known one): it never died, so the recovery must cancel the pending
-	// cooldown retry, and no second kill may happen after the cooldown
-	// elapses.
 	events <- ExecutorEvent{Kind: RecoveryObserved, TargetID: "parser_1", TargetKind: TargetNode, Generation: 3}
 	testutil.AssertNoExtraCalls(t, ctrl, 2, 400*time.Millisecond)
 }
@@ -226,18 +198,12 @@ func TestExecutorGraceExpiryRetryUntilBackoff(t *testing.T) {
 	ctrl := &testutil.FakeContainerController{}
 	events, _, _ := startExecutor(t, cfg, ctrl)
 
-	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 1}
-	testutil.WaitForCalls(t, ctrl, 2, 2*time.Second)
+	restartGen1(t, events, ctrl)
 
-	// No recovery: the grace expiry reingested through the events channel
-	// drives the retry.
 	testutil.WaitForCalls(t, ctrl, 4, 2*time.Second)
 
-	// Attempts are exhausted: during backoff no restart happens.
 	testutil.AssertNoExtraCalls(t, ctrl, 4, 100*time.Millisecond)
 
-	// Once the backoff elapses without recovery, the executor automatically
-	// retries the still-down target without waiting for a new RestartRequested.
 	testutil.WaitForCalls(t, ctrl, 6, 2*time.Second)
 }
 
@@ -246,8 +212,7 @@ func TestExecutorStaleCycleIDNoop(t *testing.T) {
 	ctrl := &testutil.FakeContainerController{}
 	events, _, _ := startExecutor(t, cfg, ctrl)
 
-	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 1}
-	testutil.WaitForCalls(t, ctrl, 2, 2*time.Second)
+	restartGen1(t, events, ctrl)
 
 	events <- ExecutorEvent{Kind: GraceExpired, TargetID: "parser_1", TargetKind: TargetNode, CycleID: 42}
 	testutil.AssertNoExtraCalls(t, ctrl, 2, 100*time.Millisecond)
@@ -306,7 +271,6 @@ func TestExecutorAbortsStartWhenKillAbortedByContext(t *testing.T) {
 
 	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 1}
 
-	// The kill is in flight, blocked on the run context; end the term mid-kill.
 	select {
 	case <-ctrl.killSeen:
 	case <-time.After(2 * time.Second):
@@ -314,8 +278,6 @@ func TestExecutorAbortsStartWhenKillAbortedByContext(t *testing.T) {
 	}
 	cancel()
 
-	// Run returns once the aborted kill unwinds; restart must not proceed to
-	// StartContainer after the cancelled kill.
 	select {
 	case err := <-errCh:
 		if !errors.Is(err, context.Canceled) {
@@ -339,8 +301,6 @@ func TestExecutorNoNewRestartAfterCancellation(t *testing.T) {
 	events <- ExecutorEvent{Kind: RestartRequested, TargetID: "parser_1", TargetKind: TargetNode, Generation: 1}
 	testutil.WaitForCalls(t, ctrl, 2, 2*time.Second)
 
-	// The grace expiry must not trigger a second kill once leadership (the
-	// run context) is gone.
 	testutil.AssertNoExtraCalls(t, ctrl, 2, 200*time.Millisecond)
 
 	select {

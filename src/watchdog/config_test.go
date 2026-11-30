@@ -237,52 +237,62 @@ func TestLoadConfigParsesPeersByPosition(t *testing.T) {
 	}
 }
 
-func TestLoadConfigComponentDefaults(t *testing.T) {
-	setValidBaseEnv(t)
+func TestLoadConfigComponentValues(t *testing.T) {
+	cases := []struct {
+		name     string
+		key      string
+		env      string
+		def      any
+		override any
+		get      func(watchdog.Config) any
+	}{
+		{"mesh reconnect interval", "WD_RECONNECT_INTERVAL", "250ms", time.Second, 250 * time.Millisecond,
+			func(c watchdog.Config) any { return c.Mesh.ReconnectInterval }},
+		{"mesh keepalive", "WD_TCP_KEEPALIVE", "3s", 5 * time.Second, 3 * time.Second,
+			func(c watchdog.Config) any { return c.Mesh.KeepAlive }},
+		{"mesh handshake timeout follows election timeout", "WD_ELECTION_TIMEOUT", "7s", 5 * time.Second, 7 * time.Second,
+			func(c watchdog.Config) any { return c.Mesh.HandshakeTimeout }},
+		{"election observer period", "WD_REJOIN_OBSERVER_PERIOD", "3s", 10 * time.Second, 3 * time.Second,
+			func(c watchdog.Config) any { return c.Election.ObserverPeriod }},
+		{"monitor interval", "WD_PING_INTERVAL", "500ms", 2 * time.Second, 500 * time.Millisecond,
+			func(c watchdog.Config) any { return c.Monitor.Interval }},
+		{"monitor timeout", "WD_PING_TIMEOUT", "250ms", time.Second, 250 * time.Millisecond,
+			func(c watchdog.Config) any { return c.Monitor.Timeout }},
+		{"missed pings", "WD_MISSED_PINGS", "7", 3, 7,
+			func(c watchdog.Config) any { return c.Monitor.MissedPings }},
+		{"no progress window", "WD_NO_PROGRESS_WINDOW", "45s", 30 * time.Second, 45 * time.Second,
+			func(c watchdog.Config) any { return c.Monitor.NoProgressWindow }},
+		{"start grace", "WD_START_GRACE", "5s", 20 * time.Second, 5 * time.Second,
+			func(c watchdog.Config) any { return c.Executor.StartGrace }},
+		{"restart cooldown", "WD_RESTART_COOLDOWN", "30s", time.Minute, 30 * time.Second,
+			func(c watchdog.Config) any { return c.Executor.RestartCooldown }},
+		{"fail backoff", "WD_FAIL_BACKOFF", "2m", 10 * time.Minute, 2 * time.Minute,
+			func(c watchdog.Config) any { return c.Executor.FailBackoff }},
+		{"max restart attempts", "WD_MAX_RESTART_ATTEMPTS", "9", 5, 9,
+			func(c watchdog.Config) any { return c.Executor.MaxRestartAttempts }},
+		{"docker socket", "WD_DOCKER_SOCKET", "/tmp/docker.sock", "/var/run/docker.sock", "/tmp/docker.sock",
+			func(c watchdog.Config) any { return c.DockerSocket }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setValidBaseEnv(t)
+			cfg, err := loadConfig()
+			if err != nil {
+				t.Fatalf("loadConfig returned error: %v", err)
+			}
+			if got := tc.get(cfg); got != tc.def {
+				t.Errorf("default = %v, want %v", got, tc.def)
+			}
 
-	cfg, err := loadConfig()
-	if err != nil {
-		t.Fatalf("loadConfig returned error: %v", err)
-	}
-
-	if cfg.Mesh.ReconnectInterval != time.Second {
-		t.Errorf("Mesh.ReconnectInterval = %v, want 1s", cfg.Mesh.ReconnectInterval)
-	}
-	if cfg.Mesh.KeepAlive != 5*time.Second {
-		t.Errorf("Mesh.KeepAlive = %v, want 5s", cfg.Mesh.KeepAlive)
-	}
-	// The spec makes WD_ELECTION_TIMEOUT the deadline for mesh dial and
-	// handshake, so the default handshake timeout must be the default
-	// election timeout, not the mesh-internal fallback.
-	if cfg.Mesh.HandshakeTimeout != 5*time.Second {
-		t.Errorf("Mesh.HandshakeTimeout = %v, want 5s (WD_ELECTION_TIMEOUT default)", cfg.Mesh.HandshakeTimeout)
-	}
-	if cfg.Monitor.Interval != 2*time.Second {
-		t.Errorf("Monitor.Interval = %v, want 2s", cfg.Monitor.Interval)
-	}
-	if cfg.Monitor.Timeout != time.Second {
-		t.Errorf("Monitor.Timeout = %v, want 1s", cfg.Monitor.Timeout)
-	}
-	if cfg.Monitor.MissedPings != 3 {
-		t.Errorf("Monitor.MissedPings = %d, want 3", cfg.Monitor.MissedPings)
-	}
-	if cfg.Monitor.NoProgressWindow != 30*time.Second {
-		t.Errorf("Monitor.NoProgressWindow = %v, want 30s", cfg.Monitor.NoProgressWindow)
-	}
-	if cfg.Executor.StartGrace != 20*time.Second {
-		t.Errorf("Executor.StartGrace = %v, want 20s", cfg.Executor.StartGrace)
-	}
-	if cfg.Executor.RestartCooldown != time.Minute {
-		t.Errorf("Executor.RestartCooldown = %v, want 1m", cfg.Executor.RestartCooldown)
-	}
-	if cfg.Executor.FailBackoff != 10*time.Minute {
-		t.Errorf("Executor.FailBackoff = %v, want 10m", cfg.Executor.FailBackoff)
-	}
-	if cfg.Executor.MaxRestartAttempts != 5 {
-		t.Errorf("Executor.MaxRestartAttempts = %d, want 5", cfg.Executor.MaxRestartAttempts)
-	}
-	if cfg.DockerSocket != "/var/run/docker.sock" {
-		t.Errorf("DockerSocket = %q, want /var/run/docker.sock", cfg.DockerSocket)
+			t.Setenv(tc.key, tc.env)
+			cfg, err = loadConfig()
+			if err != nil {
+				t.Fatalf("loadConfig with %s=%q returned error: %v", tc.key, tc.env, err)
+			}
+			if got := tc.get(cfg); got != tc.override {
+				t.Errorf("with %s=%q: got %v, want %v", tc.key, tc.env, got, tc.override)
+			}
+		})
 	}
 }
 
@@ -394,45 +404,7 @@ func TestLoadConfigRejectsInvalidPositiveValues(t *testing.T) {
 	}
 }
 
-func TestLoadConfigParsesOverrides(t *testing.T) {
-	setValidBaseEnv(t)
-	t.Setenv("WD_RECONNECT_INTERVAL", "250ms")
-	t.Setenv("WD_TCP_KEEPALIVE", "3s")
-	t.Setenv("WD_ELECTION_TIMEOUT", "7s")
-	t.Setenv("WD_PING_INTERVAL", "500ms")
-	t.Setenv("WD_PING_TIMEOUT", "250ms")
-	t.Setenv("WD_MISSED_PINGS", "7")
-	t.Setenv("WD_NO_PROGRESS_WINDOW", "45s")
-	t.Setenv("WD_START_GRACE", "5s")
-	t.Setenv("WD_RESTART_COOLDOWN", "30s")
-	t.Setenv("WD_FAIL_BACKOFF", "2m")
-	t.Setenv("WD_MAX_RESTART_ATTEMPTS", "9")
-	t.Setenv("WD_DOCKER_SOCKET", "/tmp/docker.sock")
-
-	cfg, err := loadConfig()
-	if err != nil {
-		t.Fatalf("loadConfig returned error: %v", err)
-	}
-
-	if cfg.Mesh.ReconnectInterval != 250*time.Millisecond ||
-		cfg.Mesh.KeepAlive != 3*time.Second ||
-		cfg.Mesh.HandshakeTimeout != 7*time.Second ||
-		cfg.Monitor.Interval != 500*time.Millisecond ||
-		cfg.Monitor.Timeout != 250*time.Millisecond ||
-		cfg.Monitor.MissedPings != 7 ||
-		cfg.Monitor.NoProgressWindow != 45*time.Second ||
-		cfg.Executor.StartGrace != 5*time.Second ||
-		cfg.Executor.RestartCooldown != 30*time.Second ||
-		cfg.Executor.FailBackoff != 2*time.Minute ||
-		cfg.Executor.MaxRestartAttempts != 9 ||
-		cfg.DockerSocket != "/tmp/docker.sock" {
-		t.Errorf("unexpected config: %+v", cfg)
-	}
-}
-
 func TestLoadConfigIgnoresUnknownEnvNames(t *testing.T) {
-	// Names from an earlier draft and heartbeat-era variables are not part of
-	// the spec: setting them must not change any value nor fail validation.
 	setValidBaseEnv(t)
 	t.Setenv("WD_MESH_RECONNECT_INTERVAL", "9s")
 	t.Setenv("WD_MESH_KEEPALIVE", "9s")

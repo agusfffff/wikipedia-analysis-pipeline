@@ -26,7 +26,6 @@ func TestTrackerContainerNameAndDownPeerSnapshots(t *testing.T) {
 		t.Fatalf("ContainerName(2) = %q, want watchdog_2 fallback for IP", got)
 	}
 
-	// All peers start as "connecting" and are eligible for restart on assumption.
 	want := []PeerDownSnapshot{
 		{ID: 1, Container: "wd_alpha"},
 		{ID: 2, Container: "watchdog_2"},
@@ -85,7 +84,6 @@ func TestLeaderSupervisorRestartsNeverConnectedPeersOnAssumption(t *testing.T) {
 		t.Fatalf("expected start wd_alpha, got %+v", calls[1])
 	}
 
-	// Stepping down stops the term cleanly.
 	sup.HandleChange(ctx, election.LeaderChange{OldLeader: 3, NewLeader: 2}, tracker)
 	sup.Forward(executor.ExecutorEvent{Kind: executor.RestartRequested, TargetID: "wd_beta", TargetKind: executor.TargetWatchdog, Generation: 1})
 	testutil.AssertNoExtraCalls(t, ctrl, 2, 100*time.Millisecond)
