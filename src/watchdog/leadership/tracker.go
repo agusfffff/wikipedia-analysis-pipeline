@@ -72,20 +72,33 @@ func (t *Tracker) Generation(peerID int) uint64 {
 	return t.states[peerID].generation
 }
 
-// DownPeers returns the IDs of every peer not currently up (either down or
-// never connected since startup), sorted for deterministic restarts on
-// leadership assumption.
-func (t *Tracker) DownPeers() []int {
+// PeerDownSnapshot is a consistent single-lock view of one not-up peer.
+type PeerDownSnapshot struct {
+	ID         int
+	Container  string
+	Generation uint64
+}
+
+// DownPeerSnapshots returns one snapshot per peer not currently up (either
+// down or never connected since startup), sorted by ID for deterministic
+// restarts on leadership assumption. Container and generation are read under
+// the same lock hold, so a concurrent recovery cannot pair a down state with
+// the generation of the new session.
+func (t *Tracker) DownPeerSnapshots() []PeerDownSnapshot {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	var ids []int
+	var snapshots []PeerDownSnapshot
 	for id, st := range t.states {
 		if st.state != "up" {
-			ids = append(ids, id)
+			snapshots = append(snapshots, PeerDownSnapshot{
+				ID:         id,
+				Container:  st.container,
+				Generation: st.generation,
+			})
 		}
 	}
-	sort.Ints(ids)
-	return ids
+	sort.Slice(snapshots, func(i, j int) bool { return snapshots[i].ID < snapshots[j].ID })
+	return snapshots
 }
 
 func (t *Tracker) Snapshot() string {

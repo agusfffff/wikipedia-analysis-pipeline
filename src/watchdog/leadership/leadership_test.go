@@ -12,7 +12,7 @@ import (
 	"tp-wikimedia/watchdog/monitor"
 )
 
-func TestTrackerContainerNameAndDownPeers(t *testing.T) {
+func TestTrackerContainerNameAndDownPeerSnapshots(t *testing.T) {
 	tracker := NewTracker(map[int]string{
 		1: "wd_alpha:9101",
 		2: "127.0.0.1:9102",
@@ -27,14 +27,23 @@ func TestTrackerContainerNameAndDownPeers(t *testing.T) {
 	}
 
 	// All peers start as "connecting" and are eligible for restart on assumption.
-	if got := tracker.DownPeers(); !reflect.DeepEqual(got, []int{1, 2, 3}) {
-		t.Fatalf("DownPeers() = %v, want [1 2 3]", got)
+	want := []PeerDownSnapshot{
+		{ID: 1, Container: "wd_alpha"},
+		{ID: 2, Container: "watchdog_2"},
+		{ID: 3, Container: "wd_gamma"},
+	}
+	if got := tracker.DownPeerSnapshots(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("DownPeerSnapshots() = %v, want %v", got, want)
 	}
 
 	tracker.Set(2, "up", 10)
 	tracker.Set(3, "down", 20)
-	if got := tracker.DownPeers(); !reflect.DeepEqual(got, []int{1, 3}) {
-		t.Fatalf("DownPeers() = %v, want [1 3]", got)
+	want = []PeerDownSnapshot{
+		{ID: 1, Container: "wd_alpha"},
+		{ID: 3, Container: "wd_gamma", Generation: 20},
+	}
+	if got := tracker.DownPeerSnapshots(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("DownPeerSnapshots() = %v, want %v", got, want)
 	}
 	if got := tracker.Generation(3); got != 20 {
 		t.Fatalf("Generation(3) = %d, want 20", got)

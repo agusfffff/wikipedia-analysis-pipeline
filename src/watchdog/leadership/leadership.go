@@ -145,15 +145,15 @@ func (s *LeaderSupervisor) startTerm(ctx context.Context, tracker *Tracker) {
 	go run(nodeMonitor.Run)
 	go run(actionExecutor.Run)
 
-	for _, peerID := range tracker.DownPeers() {
+	for _, snap := range tracker.DownPeerSnapshots() {
 		s.logger.Info("restarting peer known down on assumption",
-			eventAttr, "WD_PEER_RESTART_ENQUEUED", "peer_id", peerID)
+			eventAttr, "WD_PEER_RESTART_ENQUEUED", "peer_id", snap.ID)
 		chanutil.SendOrDone(term.ctx, term.events, executor.ExecutorEvent{
 			Kind:       executor.RestartRequested,
-			TargetID:   tracker.ContainerName(peerID),
+			TargetID:   snap.Container,
 			TargetKind: executor.TargetWatchdog,
 			Reason:     "peer_down",
-			Generation: tracker.Generation(peerID),
+			Generation: snap.Generation,
 		})
 	}
 }
