@@ -26,8 +26,7 @@ type clientState struct {
 	seen       *clientstate.IntervalSet
 	sent       *clientstate.IntervalSet // result already published
 	sentCounts map[string]uint32        // origin -> batches with data it sent
-
-	// not saved in the snapshot: rebuilt when the log is replayed
+	// not saved in the snapshot
 	logBytes      int // written to the log since the last snapshot
 	snapshotBytes int // node state in the last snapshot
 }
@@ -78,6 +77,27 @@ func (log *baseLog) Batch(client string, k uint32, effect []byte) (Result, error
 // saves that origin(parser) sent n batches
 func (log *baseLog) SentCount(client, origin string, n uint32) (Result, error) {
 	return log.save(client, sentCountRec{origin: origin, n: n})
+}
+
+// whether Finish was called for client (until its tombstone expires)
+func (log *baseLog) Finished(client string) bool {
+	log.mu.Lock()
+	defer log.mu.Unlock()
+
+	return log.finished.Has(client)
+}
+
+// whether every origin sent its count and all of the batches arrived.
+// false for a finished client or one with nothing saved
+func (log *baseLog) Complete(client string) bool {
+	log.mu.Lock()
+	defer log.mu.Unlock()
+
+	c, ok := log.clients[client]
+	if !ok || log.finished.Has(client) {
+		return false
+	}
+	return log.result(c, false).Complete
 }
 
 // writes rec unless the client is finished or already has it

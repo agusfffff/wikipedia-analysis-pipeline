@@ -1,350 +1,275 @@
 package filter
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"log/slog"
 	"path/filepath"
 	"strconv"
 	"sync"
-	"tp-wikimedia/common/shard"
 
-	"tp-wikimedia/common/appendlog"
+	"tp-wikimedia/common/batchlog"
+	"tp-wikimedia/common/binio"
+	"tp-wikimedia/common/messageprotocol/external"
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
+	"tp-wikimedia/common/model"
 	"tp-wikimedia/common/shutdown"
-	"tp-wikimedia/common/stagesync"
 	"tp-wikimedia/common/state"
 )
 
-const ControlEOFKey = "eof"
-
 type FilterConfig struct {
-	Id                int
-	MomHost           string
-	MomPort           int
-	Queue2021         string
-	PromedioExchange  string
-	CountWordsAmount  int
-	FilterPrefix      string
-	ControlExchange   string
-	ResultsQueue      string
-	ResultsQ5Quantity int
+	Id               int
+	MomHost          string
+	MomPort          int
+	Queue2021        string
+	PromedioExchange string
+	ResultsExchange  string
+	FilterQuantity   int
+	ParserQuantity   int
+	StateDir         string
 }
 
-type persistedClient struct {
-	Average      float64
-	HasAvg       bool
-	PendingClose bool
-	Sent         uint32
-}
-
-func encodePersistedClient(w *state.Writer, p persistedClient) {
-	w.WriteFloat64(p.Average)
-	w.WriteBool(p.HasAvg)
-	w.WriteBool(p.PendingClose)
-	w.WriteUint32(p.Sent)
-}
-
-func decodePersistedClient(r *state.Reader) persistedClient {
-	return persistedClient{
-		Average:      r.ReadFloat64(),
-		HasAvg:       r.ReadBool(),
-		PendingClose: r.ReadBool(),
-		Sent:         r.ReadUint32(),
-	}
-}
-
-type AvgFilter struct {
-	id                int
-	countWordsAmount  int
-	resultsQ5Quantity int
-	inputQueue        middleware.Middleware
-	promedioExchange  middleware.Middleware
-	controlExchange   middleware.Middleware
-	resultsQueue      middleware.Middleware
-	mu                sync.Mutex
-	tracker           *stagesync.Tracker
-	clientsStore      *state.ClientStore[persistedClient]
-	pending           *appendlog.Log
-	recentFinished    *state.ExpiringSet
-	aborted           *state.ExpiringSet
-	clients           map[string]*client
-}
-
+// the average of a client, saved apart from batchlog (it comes only once)
 type client struct {
-	mu           sync.Mutex
-	average      float64
-	hasAvg       bool
-	pendingClose bool
-	sent         uint32
-	dirty        uint32
+	average    float64
+	hasAverage bool
 }
 
-func NewFilter(config FilterConfig, inputQueue, promedioExchange, controlExchange, resultsQueue middleware.Middleware) *AvgFilter {
-	resultsQ5Qty := config.ResultsQ5Quantity
-	if resultsQ5Qty <= 0 {
-		resultsQ5Qty = 1
-	}
-	dir := state.ResolveDir("filter_q5", config.Id)
-	tracker, err := stagesync.NewPersistent(config.Id, config.CountWordsAmount, filepath.Join(dir, "tracker"), stagesync.DefaultFlushEvery)
-	if err != nil {
-		slog.Error("failed to load stagesync state, starting fresh", "err", err)
-		tracker = stagesync.New(config.Id, config.CountWordsAmount)
-	}
-	clientsStore := state.NewClientStore[persistedClient](filepath.Join(dir, "clients"), encodePersistedClient, decodePersistedClient)
-	recentFinished, err := state.NewExpiringSet(filepath.Join(dir, "finished_clients.bin"), state.DefaultEntryTTL)
-	if err != nil {
-		recentFinished, _ = state.NewExpiringSet("", state.DefaultEntryTTL)
-	}
-	aborted, err := state.NewExpiringSet(filepath.Join(dir, "aborted_clients.bin"), state.DefaultEntryTTL)
-	if err != nil {
-		aborted, _ = state.NewExpiringSet("", state.DefaultEntryTTL)
-	}
-	clients := make(map[string]*client)
-	if loaded, err := clientsStore.LoadAll(); err == nil {
-		for cid, snap := range loaded {
-			clients[cid] = &client{
-				average:      snap.Average,
-				hasAvg:       snap.HasAvg,
-				pendingClose: snap.PendingClose,
-				sent:         snap.Sent,
-			}
-		}
-		if len(clients) > 0 {
-			slog.Info("recovered filter_q5 clients from disk", "clients", len(clients))
-		}
-	}
-	return &AvgFilter{
-		id:                config.Id,
-		countWordsAmount:  config.CountWordsAmount,
-		resultsQ5Quantity: resultsQ5Qty,
-		inputQueue:        inputQueue,
-		promedioExchange:  promedioExchange,
-		controlExchange:   controlExchange,
-		resultsQueue:      resultsQueue,
-		tracker:           tracker,
-		clientsStore:      clientsStore,
-		pending:           appendlog.New(filepath.Join(dir, "pending")),
-		recentFinished:    recentFinished,
-		aborted:           aborted,
-		clients:           clients,
-	}
+// AvgFilter is one replica of filter_q5: it gets the batches k of 2021
+// articles with shard.Replica(k, FilterQuantity) == its id and saves each one
+// in batchlog. once every parser replica sent its ParsedEOF, all of the
+// batches arrived and the average of the client is here, it publishes the
+// articles above the average to the client
+type AvgFilter struct {
+	id               int
+	replicas         int // replicas of this stage
+	inputQueue       middleware.Middleware
+	promedioExchange middleware.Middleware
+	output           middleware.Middleware
+	mu               sync.Mutex
+	log              *batchlog.Log
+	averages         *state.ClientStore[float64]
+	clients          map[string]*client
 }
 
-func (avgfilter *AvgFilter) Run() error {
-	defer avgfilter.closeAll()
-	defer avgfilter.flushState()
-	shutdown.StopConsumingOnSignal(avgfilter.inputQueue)
-	shutdown.StopConsumingOnSignal(avgfilter.controlExchange)
-	shutdown.StopConsumingOnSignal(avgfilter.promedioExchange)
+func NewFilter(config FilterConfig, inputQueue, promedioExchange, output middleware.Middleware) (*AvgFilter, error) {
+	dir := config.StateDir
+	if dir == "" {
+		dir = state.ResolveDir("filter_q5", config.Id)
+	}
+
+	replicas := max(config.FilterQuantity, 1)
+	filter := &AvgFilter{
+		id:               config.Id,
+		replicas:         replicas,
+		inputQueue:       inputQueue,
+		promedioExchange: promedioExchange,
+		output:           output,
+		averages:         state.NewClientStore(filepath.Join(dir, "average"), encodeAverage, decodeAverage),
+		clients:          make(map[string]*client),
+	}
+
+	log, err := batchlog.Open(dir, max(config.ParserQuantity, 1), replicas, func(string, []byte) {})
+	if err != nil {
+		return nil, fmt.Errorf("opening batchlog: %w", err)
+	}
+	filter.log = log
+
+	if err := filter.loadAverages(); err != nil {
+		_ = log.Close()
+		return nil, err
+	}
+	return filter, nil
+}
+
+func encodeAverage(w *state.Writer, average float64) {
+	w.WriteFloat64(average)
+}
+
+func decodeAverage(r *state.Reader) float64 {
+	return r.ReadFloat64()
+}
+
+// the averages saved before the restart. the one of a finished client is left
+// over: it is dropped
+func (filter *AvgFilter) loadAverages() error {
+	averages, err := filter.averages.LoadAll()
+	if err != nil {
+		return fmt.Errorf("loading averages: %w", err)
+	}
+
+	for clientId, average := range averages {
+		if filter.log.Finished(clientId) {
+			_ = filter.averages.Drop(clientId)
+			continue
+		}
+		c := filter.getClient(clientId)
+		c.average, c.hasAverage = average, true
+	}
+	return nil
+}
+
+func (filter *AvgFilter) Run() error {
+	defer filter.closeAll()
+	shutdown.StopConsumingOnSignal(filter.inputQueue)
+	shutdown.StopConsumingOnSignal(filter.promedioExchange)
 
 	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		err := avgfilter.controlExchange.StartConsuming(func(msg middleware.Message, ack, nack func()) {
-			avgfilter.handleControlMessage(msg, ack, nack)
-		})
-		if err != nil {
-			slog.Error("While consuming control exchange", "err", err)
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		err := avgfilter.promedioExchange.StartConsuming(func(msg middleware.Message, ack, nack func()) {
-			avgfilter.handleAvgMessage(msg, ack, nack)
-		})
-		if err != nil {
+	wg.Go(func() {
+		if err := filter.promedioExchange.StartConsuming(filter.handleMessage); err != nil {
 			slog.Error("While consuming promedio exchange", "err", err)
 		}
-	}()
-
-	err := avgfilter.inputQueue.StartConsuming(func(msg middleware.Message, ack, nack func()) {
-		avgfilter.handleMessage(msg, ack, nack)
 	})
 
-	if stopErr := avgfilter.controlExchange.StopConsuming(); stopErr != nil {
-		slog.Error("While stopping control consumer", "err", stopErr)
-	}
-	if stopErr := avgfilter.promedioExchange.StopConsuming(); stopErr != nil {
+	err := filter.inputQueue.StartConsuming(filter.handleMessage)
+
+	if stopErr := filter.promedioExchange.StopConsuming(); stopErr != nil {
 		slog.Error("While stopping promedio consumer", "err", stopErr)
 	}
 	wg.Wait()
 	return err
 }
 
-func (avgfilter *AvgFilter) handleMessage(msg middleware.Message, ack func(), nack func()) {
-	if inner.MessageType(&msg) == inner.MsgClientAbort {
+func (filter *AvgFilter) handleMessage(msg middleware.Message, ack func(), nack func()) {
+	err := filter.process(msg)
+	switch {
+	case err == nil:
+		ack()
+	case errors.Is(err, inner.ErrMalformed):
+		slog.Error("malformed message, dropping", "err", err)
+		ack()
+	default:
+		slog.Error("processing message, will be requeued", "err", err)
+		nack()
+	}
+}
+
+func (filter *AvgFilter) process(msg middleware.Message) error {
+	if len(msg.Body) == 0 {
+		return fmt.Errorf("%w: empty", inner.ErrMalformed)
+	}
+
+	filter.mu.Lock()
+	defer filter.mu.Unlock()
+
+	switch msg.Body[0] {
+	case inner.MsgCountWordsBatch:
+		return filter.handleDataMessage(msg)
+	case inner.MsgParsedEOF:
+		return filter.handleParsedEOF(msg)
+	case inner.MsgAverageBroadcast:
+		return filter.handleAverage(msg)
+	case inner.MsgClientAbort:
 		clientId, err := inner.DeserializeClientAbort(&msg)
 		if err != nil {
-			slog.Error("While deserializing ClientAbort", "err", err)
-			ack()
-			return
+			return fmt.Errorf("%w: deserializing ClientAbort: %w", inner.ErrMalformed, err)
 		}
-		if err := avgfilter.abortClient(clientId); err != nil {
-			slog.Error("While aborting client", "client", clientId, "err", err)
-			nack()
-			return
-		}
-		ack()
-		return
+		return filter.handleAbort(clientId)
+	default:
+		slog.Warn("unknown message type, dropping", "type", msg.Body[0])
+		return nil
 	}
-
-	clientId, origin, seqNum, _, items, isEOF, expected, err := inner.DeserializeCountWordsBatchWithSeq(&msg)
-	if err != nil {
-		slog.Error("While deserializing count words batch", "client", clientId, "err", err)
-		ack()
-		return
-	}
-	if (avgfilter.aborted != nil && avgfilter.aborted.Has(clientId)) || (avgfilter.recentFinished != nil && avgfilter.recentFinished.Has(clientId)) {
-		ack()
-		return
-	}
-	slog.Debug("batch received", "client", clientId, "origin", origin, "eof", isEOF, "articles", len(items))
-
-	if isEOF {
-		slog.Info("EOF received", "client", clientId, "expected", expected, "origin", origin)
-		// each CountWords replica sends its own EOF, so origin deduplicates redeliveries
-		res := avgfilter.tracker.RecordUpstreamEOF(clientId, strconv.Itoa(origin), expected)
-		err = avgfilter.act(clientId, res)
-	} else {
-		err = avgfilter.handleDataMessage(clientId, seqNum, items, msg.Body)
-		if err == nil {
-			res := avgfilter.tracker.RecordData(clientId)
-			err = avgfilter.act(clientId, res)
-		}
-	}
-	if err != nil {
-		slog.Error("While handling count words batch", "client", clientId, "err", err)
-		nack()
-		return
-	}
-	ack()
 }
 
-// handle the reports that every replica publishes with its received count
-func (avgfilter *AvgFilter) handleControlMessage(msg middleware.Message, ack func(), nack func()) {
-	clientId, replicaId, received, eofs, expected, err := inner.DeserializeStageEOF(&msg)
+// batch k from count_words: logs its 2021 articles
+func (filter *AvgFilter) handleDataMessage(msg middleware.Message) error {
+	clientId, origin, k, _, items, _, _, err := inner.DeserializeCountWordsBatchWithSeq(&msg)
 	if err != nil {
-		slog.Error("While deserializing eof", "client", clientId, "err", err)
-		ack()
-		return
+		return fmt.Errorf("%w: deserializing count words batch: %w", inner.ErrMalformed, err)
 	}
-	slog.Debug("report received", "client", clientId, "origin", replicaId, "received", received, "eofs", eofs, "expected", expected)
 
-	res := avgfilter.tracker.HandleReport(clientId, stagesync.Report{ReplicaID: replicaId, Received: received, Eofs: eofs, Expected: expected})
-	if err := avgfilter.act(clientId, res); err != nil {
-		slog.Error("While handling control message", "client", clientId, "err", err)
-		nack()
-		return
+	slog.Debug("batch received", "client", clientId, "origin", origin, "k", k, "articles", len(items))
+
+	res, err := filter.log.Batch(clientId, k, encodeEffect(items))
+	if err != nil {
+		return fmt.Errorf("saving batch %d of client %s: %w", k, clientId, err)
 	}
-	ack()
+	return filter.closeIfComplete(clientId, res.Complete)
 }
 
-// act publishes the report broadcast and, when the tracker closed the client,
-// finishes it if the average already arrived (or marks pendingClose to finish
-// as soon as AverageBroadcast arrives).
-func (avgfilter *AvgFilter) act(clientId string, res stagesync.Result) error {
-	if res.Broadcast != nil {
-		if err := avgfilter.sendReport(clientId, res.Broadcast); err != nil {
-			return fmt.Errorf("while sending report: %w", err)
-		}
+func (filter *AvgFilter) handleParsedEOF(msg middleware.Message) error {
+	clientId, parser, _, _, abstract, err := inner.DeserializeParsedEOF(&msg)
+	if err != nil {
+		return fmt.Errorf("%w: deserializing ParsedEOF: %w", inner.ErrMalformed, err)
 	}
-	if !res.Closed {
+
+	slog.Info("ParsedEOF received", "client", clientId, "parser", parser, "abstract", abstract)
+
+	res, err := filter.log.SentCount(clientId, strconv.Itoa(parser), abstract)
+	if err != nil {
+		return fmt.Errorf("saving ParsedEOF of client %s: %w", clientId, err)
+	}
+	return filter.closeIfComplete(clientId, res.Complete)
+}
+
+// the average of the client, from avg_joiner
+// it comes only once, so it is saved before the ack
+func (filter *AvgFilter) handleAverage(msg middleware.Message) error {
+	clientId, average, err := inner.DeserializeAverageBroadcast(&msg)
+	if err != nil {
+		return fmt.Errorf("%w: deserializing average: %w", inner.ErrMalformed, err)
+	}
+	if filter.log.Finished(clientId) {
 		return nil
 	}
 
-	c := avgfilter.getClient(clientId)
-	c.mu.Lock()
-	if !c.hasAvg {
-		c.pendingClose = true
-		_ = avgfilter.clientsStore.Save(clientId, persistedClient{
-			Average:      c.average,
-			HasAvg:       c.hasAvg,
-			PendingClose: true,
-			Sent:         c.sent,
-		})
-		c.mu.Unlock()
-		return nil
+	c := filter.getClient(clientId)
+	if !c.hasAverage {
+		if err := filter.averages.Save(clientId, average); err != nil {
+			return fmt.Errorf("saving average of client %s: %w", clientId, err)
+		}
+		c.average, c.hasAverage = average, true
+		slog.Info("average received", "client", clientId, "average", average)
 	}
-	err := avgfilter.finishClientLocked(c, clientId)
-	c.mu.Unlock()
-	if err != nil {
-		return err
-	}
-	avgfilter.cleanupFinished(clientId)
-	return nil
+	return filter.closeIfComplete(clientId, filter.log.Complete(clientId))
 }
 
-// must be called with c.mu held
-func (avgfilter *AvgFilter) finishClientLocked(c *client, clientId string) error {
-	msg, err := inner.SerializeCountWordsBatch(clientId, avgfilter.id, "", nil, true, c.sent)
-	if err != nil {
-		return err
-	}
-	if err := avgfilter.resultsQueue.SendWithKey(*msg, "1"); err != nil {
-		return err
-	}
-	slog.Info("client finished", "client", clientId, "sent", c.sent)
-	return nil
-}
-
-func (avgfilter *AvgFilter) cleanupFinished(clientId string) {
-	_ = avgfilter.clientsStore.Drop(clientId)
-	_ = avgfilter.pending.Drop(clientId)
-	if avgfilter.recentFinished != nil {
-		avgfilter.recentFinished.Add(clientId)
-	}
-	avgfilter.mu.Lock()
-	delete(avgfilter.clients, clientId)
-	avgfilter.mu.Unlock()
-	avgfilter.tracker.Finish(clientId)
-}
-
-func (avgfilter *AvgFilter) abortClient(clientId string) error {
-	if avgfilter.aborted != nil && !avgfilter.aborted.Add(clientId) {
-		return nil
-	}
+func (filter *AvgFilter) handleAbort(clientId string) error {
 	slog.Info("aborting client in filter_q5", "client", clientId)
-
-	avgfilter.mu.Lock()
-	delete(avgfilter.clients, clientId)
-	_ = avgfilter.clientsStore.Drop(clientId)
-	_ = avgfilter.pending.Drop(clientId)
-	avgfilter.mu.Unlock()
-
-	if avgfilter.recentFinished != nil {
-		avgfilter.recentFinished.Remove(clientId)
-	}
-	avgfilter.tracker.Drop(clientId)
-
-	abortMsg, err := inner.SerializeClientAbort(clientId)
-	if err != nil {
-		return err
-	}
-	for r := 1; r <= avgfilter.resultsQ5Quantity; r++ {
-		if err := avgfilter.resultsQueue.SendWithKey(*abortMsg, strconv.Itoa(r)); err != nil {
-			return err
-		}
-	}
-	return nil
+	return filter.drop(clientId)
 }
 
-// publishes the count to every replica (including this one)
-func (avgfilter *AvgFilter) sendReport(clientId string, r *stagesync.Report) error {
-	message, err := inner.SerializeStageEOF(clientId, avgfilter.id, r.Received, r.Eofs, r.Expected)
-	if err != nil {
-		return err
+// with the average and the client complete: publishes its results
+func (filter *AvgFilter) closeIfComplete(clientId string, complete bool) error {
+	if filter.log.Finished(clientId) {
+		return nil // a late copy: nothing to send and no state to create
 	}
-
-	return avgfilter.controlExchange.SendWithKey(*message, ControlEOFKey)
+	c := filter.getClient(clientId)
+	if !c.hasAverage || !complete {
+		return nil
+	}
+	slog.Info("client complete, publishing Q5 results", "client", clientId, "average", c.average)
+	return filter.flush(clientId, c.average)
 }
 
-// sends results_q5 the articles above the average, must be called with c.mu held
-func (avgfilter *AvgFilter) filterMessage(c *client, clientId string, seqNum uint32, items []inner.CountWordsPair) error {
+// publishes one result message per saved batch, then the end of query, then
+// drops the client. SendPending skips batches confirmed
+func (filter *AvgFilter) flush(clientId string, average float64) error {
+	err := filter.log.SendPending(clientId, func(k uint32, effect []byte) error {
+		return filter.sendResult(clientId, k, average, effect)
+	})
+	if err != nil {
+		return fmt.Errorf("publishing Q5 results of client %s: %w", clientId, err)
+	}
+	if err := filter.sendQueryEnd(clientId); err != nil {
+		return err
+	}
+	return filter.drop(clientId)
+}
+
+// result of batch k, with seq = k: only its articles above the average.
+// a batch left empty is not sent
+func (filter *AvgFilter) sendResult(clientId string, k uint32, average float64, effect []byte) error {
+	items, err := decodeEffect(effect)
+	if err != nil {
+		return fmt.Errorf("decoding batch %d: %w", k, err)
+	}
+
 	var above []inner.CountWordsPair
 	for _, item := range items {
-		if float64(item.WordCount) > c.average {
+		if float64(item.WordCount) > average {
 			above = append(above, item)
 		}
 	}
@@ -352,155 +277,92 @@ func (avgfilter *AvgFilter) filterMessage(c *client, clientId string, seqNum uin
 		return nil
 	}
 
-	msg, err := inner.SerializeCountWordsBatchWithSeq(clientId, avgfilter.id, seqNum, "2021", above, false, 0)
+	payload, err := encodeResults(above)
 	if err != nil {
 		return err
 	}
-	target := shard.Replica(seqNum, avgfilter.resultsQ5Quantity)
-	if err := avgfilter.resultsQueue.SendWithKey(*msg, strconv.Itoa(target)); err != nil {
-		return err
+
+	msg, err := inner.SerializeQueryResultWithSeq(clientId, model.Query5, filter.id, k, false, string(payload))
+	if err != nil {
+		return fmt.Errorf("serializing Q5 result message: %w", err)
 	}
-	c.sent++
-	c.dirty++
-	if c.dirty >= stagesync.DefaultFlushEvery {
-		_ = avgfilter.clientsStore.Save(clientId, persistedClient{
-			Average:      c.average,
-			HasAvg:       c.hasAvg,
-			PendingClose: c.pendingClose,
-			Sent:         c.sent,
-		})
-		c.dirty = 0
+	return filter.output.SendWithKey(*msg, clientId)
+}
+
+func (filter *AvgFilter) sendQueryEnd(clientId string) error {
+	endMsg, err := inner.SerializeQueryEnd(clientId, model.Query5, filter.id, filter.replicas)
+	if err != nil {
+		return fmt.Errorf("serializing end of Query5 for client %s: %w", clientId, err)
+	}
+
+	if err := filter.output.SendWithKey(*endMsg, clientId); err != nil {
+		return fmt.Errorf("publishing end of Query5 for client %s: %w", clientId, err)
 	}
 	return nil
 }
 
-func (avgfilter *AvgFilter) handleDataMessage(clientId string, seqNum uint32, items []inner.CountWordsPair, rawBody string) error {
-	c := avgfilter.getClient(clientId)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if avgfilter.tracker.IsFinished(clientId) {
-		slog.Warn("Data for an already finished client", "client", clientId)
-		return nil
+// finishes the client in batchlog, then drops its average: if it dies in
+// between, the next start drops the average of the finished client
+func (filter *AvgFilter) drop(clientId string) error {
+	if err := filter.log.Finish(clientId); err != nil {
+		return err
 	}
 
-	if !c.hasAvg {
-		return avgfilter.pending.Append(clientId, []byte(rawBody))
+	if err := filter.averages.Drop(clientId); err != nil {
+		slog.Error("while dropping the average", "client", clientId, "err", err)
 	}
-
-	return avgfilter.filterMessage(c, clientId, seqNum, items)
+	delete(filter.clients, clientId)
+	return nil
 }
 
-func (avgfilter *AvgFilter) handleAvgMessage(msg middleware.Message, ack func(), nack func()) {
-	if inner.MessageType(&msg) == inner.MsgClientAbort {
-		clientId, err := inner.DeserializeClientAbort(&msg)
-		if err != nil {
-			ack()
-			return
-		}
-		if err := avgfilter.abortClient(clientId); err != nil {
-			slog.Error("While aborting client on promedioExchange", "client", clientId, "err", err)
-			nack()
-			return
-		}
-		ack()
-		return
+// effect of a batch: its 2021 articles
+func encodeEffect(items []inner.CountWordsPair) []byte {
+	w := binio.NewWriter()
+	w.WriteUint32(uint32(len(items)))
+	for _, item := range items {
+		w.WriteString(item.URL)
+		w.WriteUint32(item.WordCount)
 	}
-
-	clientId, average, err := inner.DeserializeAverageBroadcast(&msg)
-	if err != nil {
-		ack()
-		return
-	}
-	if (avgfilter.aborted != nil && avgfilter.aborted.Has(clientId)) || (avgfilter.recentFinished != nil && avgfilter.recentFinished.Has(clientId)) || avgfilter.tracker.IsFinished(clientId) {
-		ack()
-		return
-	}
-
-	c := avgfilter.getClient(clientId)
-	c.mu.Lock()
-	if !c.hasAvg {
-		c.average = average
-		c.hasAvg = true
-
-		err := avgfilter.pending.ForEach(clientId, func(rec []byte) error {
-			_, _, seqNum, _, items, _, _, err := inner.DeserializeCountWordsBatchWithSeq(&middleware.Message{Body: string(rec)})
-			if err != nil {
-				return err
-			}
-			return avgfilter.filterMessage(c, clientId, seqNum, items)
-		})
-		if err != nil {
-			c.hasAvg = false
-			c.mu.Unlock()
-			slog.Error("While flushing pending 2021 batches", "client", clientId, "err", err)
-			nack()
-			return
-		}
-		_ = avgfilter.pending.Drop(clientId)
-		_ = avgfilter.clientsStore.Save(clientId, persistedClient{
-			Average:      c.average,
-			HasAvg:       true,
-			PendingClose: c.pendingClose,
-			Sent:         c.sent,
-		})
-	}
-
-	if c.pendingClose {
-		err := avgfilter.finishClientLocked(c, clientId)
-		c.mu.Unlock()
-		if err != nil {
-			slog.Error("While finishing client after average arrived", "client", clientId, "err", err)
-			nack()
-			return
-		}
-		avgfilter.cleanupFinished(clientId)
-		ack()
-		return
-	}
-	c.mu.Unlock()
-	ack()
+	return w.Bytes()
 }
 
-func (avgfilter *AvgFilter) closeAll() {
-	middlewares := []middleware.Middleware{avgfilter.inputQueue, avgfilter.controlExchange, avgfilter.promedioExchange, avgfilter.resultsQueue}
+func decodeEffect(effect []byte) ([]inner.CountWordsPair, error) {
+	r := binio.NewReader(effect)
+	n := r.ReadUint32()
+	var items []inner.CountWordsPair
+	for ; n > 0 && r.Err() == nil; n-- {
+		items = append(items, inner.CountWordsPair{URL: r.ReadString(), WordCount: r.ReadUint32()})
+	}
+	return items, r.Err()
+}
+
+func encodeResults(items []inner.CountWordsPair) ([]byte, error) {
+	var payload bytes.Buffer
+	for _, item := range items {
+		if err := external.WriteResultQ5(&payload, &model.Q5Result{URL: item.URL, WordCount: item.WordCount}); err != nil {
+			return nil, fmt.Errorf("serializing Q5 result: %w", err)
+		}
+	}
+	return payload.Bytes(), nil
+}
+
+func (filter *AvgFilter) getClient(clientId string) *client {
+	c, ok := filter.clients[clientId]
+	if !ok {
+		c = &client{}
+		filter.clients[clientId] = c
+	}
+	return c
+}
+
+func (filter *AvgFilter) closeAll() {
+	if err := filter.log.Close(); err != nil {
+		slog.Error("while closing batchlog", "err", err)
+	}
+	middlewares := []middleware.Middleware{filter.inputQueue, filter.promedioExchange, filter.output}
 	for _, m := range middlewares {
 		if err := m.Close(); err != nil {
 			slog.Error("Closing filter middleware", "err", err)
 		}
 	}
-}
-
-func (avgfilter *AvgFilter) flushState() {
-	avgfilter.mu.Lock()
-	for cid, c := range avgfilter.clients {
-		c.mu.Lock()
-		if c.dirty > 0 {
-			if err := avgfilter.clientsStore.Save(cid, persistedClient{
-				Average:      c.average,
-				HasAvg:       c.hasAvg,
-				PendingClose: c.pendingClose,
-				Sent:         c.sent,
-			}); err != nil {
-				slog.Error("while saving filter_q5 client state", "client", cid, "err", err)
-			}
-			c.dirty = 0
-		}
-		c.mu.Unlock()
-	}
-	avgfilter.mu.Unlock()
-	if err := avgfilter.tracker.Flush(); err != nil {
-		slog.Error("while flushing tracker state", "err", err)
-	}
-}
-
-func (avgfilter *AvgFilter) getClient(clientId string) *client {
-	avgfilter.mu.Lock()
-	defer avgfilter.mu.Unlock()
-	c, ok := avgfilter.clients[clientId]
-	if !ok {
-		c = &client{}
-		avgfilter.clients[clientId] = c
-	}
-	return c
 }

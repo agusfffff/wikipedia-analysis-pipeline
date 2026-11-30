@@ -68,8 +68,6 @@ services:
         condition: service_healthy
       filter_q5_1:
         condition: service_healthy
-      results_q5_1:
-        condition: service_healthy
     healthcheck:
       test: ["CMD", "test", "-f", "/tmp/ready"]
       interval: 1s
@@ -565,35 +563,11 @@ services:
       - RABBIT_PORT=5672
       - QUEUE_2021=2021
       - PROMEDIO_EXCHANGE=promedio
-      - Q5_QUEUE=q5_results
-      - FILTER_PREFIX=filter_q5
-      - COUNT_WORDS_AMOUNT=1
+      - RESULTS_EXCHANGE=results
+      - FILTER_QUANTITY=1
+      - PARSER_QUANTITY=3
       - REPLICA_ID=1
       - LOG_LEVEL=info
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
-      interval: 1s
-      timeout: 1s
-      retries: 60
-    networks:
-      - distri_net
-
-  results_q5_1:
-    image: tp-wikimedia
-    pull_policy: never
-    entrypoint: ["/app/results_q5"]
-    environment:
-      - RABBIT_HOST=rabbitmq
-      - RABBIT_PORT=5672
-      - Q5_QUEUE=q5_results
-      - RESULTS_EXCHANGE=results
-      - CONTROL_EXCHANGE=q5_control
-      - FILTER_QUANTITY=1
-      - RESULTS_QUANTITY=1
-      - REPLICA_ID=1
     depends_on:
       rabbitmq:
         condition: service_healthy

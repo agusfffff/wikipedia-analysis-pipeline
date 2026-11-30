@@ -113,12 +113,6 @@ services:
         condition: service_healthy
       filter_q5_3:
         condition: service_healthy
-      results_q5_1:
-        condition: service_healthy
-      results_q5_2:
-        condition: service_healthy
-      results_q5_3:
-        condition: service_healthy
     healthcheck:
       test: ["CMD", "test", "-f", "/tmp/ready"]
       interval: 1s
@@ -224,12 +218,6 @@ services:
         condition: service_healthy
       filter_q5_3:
         condition: service_healthy
-      results_q5_1:
-        condition: service_healthy
-      results_q5_2:
-        condition: service_healthy
-      results_q5_3:
-        condition: service_healthy
     healthcheck:
       test: ["CMD", "test", "-f", "/tmp/ready"]
       interval: 1s
@@ -334,12 +322,6 @@ services:
       filter_q5_2:
         condition: service_healthy
       filter_q5_3:
-        condition: service_healthy
-      results_q5_1:
-        condition: service_healthy
-      results_q5_2:
-        condition: service_healthy
-      results_q5_3:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "test", "-f", "/tmp/ready"]
@@ -1363,10 +1345,9 @@ services:
       - STATE_DIR=/var/lib/tp-state
       - QUEUE_2021=2021
       - PROMEDIO_EXCHANGE=promedio
-      - Q5_QUEUE=q5_results
-      - FILTER_PREFIX=filter_q5
-      - COUNT_WORDS_AMOUNT=3
-      - RESULTS_Q5_QUANTITY=3
+      - RESULTS_EXCHANGE=results
+      - FILTER_QUANTITY=3
+      - PARSER_QUANTITY=3
       - REPLICA_ID=1
       - LOG_LEVEL=info
     depends_on:
@@ -1390,10 +1371,9 @@ services:
       - STATE_DIR=/var/lib/tp-state
       - QUEUE_2021=2021
       - PROMEDIO_EXCHANGE=promedio
-      - Q5_QUEUE=q5_results
-      - FILTER_PREFIX=filter_q5
-      - COUNT_WORDS_AMOUNT=3
-      - RESULTS_Q5_QUANTITY=3
+      - RESULTS_EXCHANGE=results
+      - FILTER_QUANTITY=3
+      - PARSER_QUANTITY=3
       - REPLICA_ID=2
       - LOG_LEVEL=info
     depends_on:
@@ -1417,87 +1397,11 @@ services:
       - STATE_DIR=/var/lib/tp-state
       - QUEUE_2021=2021
       - PROMEDIO_EXCHANGE=promedio
-      - Q5_QUEUE=q5_results
-      - FILTER_PREFIX=filter_q5
-      - COUNT_WORDS_AMOUNT=3
-      - RESULTS_Q5_QUANTITY=3
+      - RESULTS_EXCHANGE=results
+      - FILTER_QUANTITY=3
+      - PARSER_QUANTITY=3
       - REPLICA_ID=3
       - LOG_LEVEL=info
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
-      interval: 1s
-      timeout: 1s
-      retries: 60
-    networks:
-      - distri_net
-
-  results_q5_1:
-    image: tp-wikimedia
-    pull_policy: never
-    entrypoint: ["/app/results_q5"]
-    environment:
-      - RABBIT_HOST=rabbitmq
-      - RABBIT_PORT=5672
-      - STATE_DIR=/var/lib/tp-state
-      - Q5_QUEUE=q5_results
-      - RESULTS_EXCHANGE=results
-      - CONTROL_EXCHANGE=q5_control
-      - FILTER_QUANTITY=3
-      - RESULTS_QUANTITY=3
-      - REPLICA_ID=1
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
-      interval: 1s
-      timeout: 1s
-      retries: 60
-    networks:
-      - distri_net
-
-  results_q5_2:
-    image: tp-wikimedia
-    pull_policy: never
-    entrypoint: ["/app/results_q5"]
-    environment:
-      - RABBIT_HOST=rabbitmq
-      - RABBIT_PORT=5672
-      - STATE_DIR=/var/lib/tp-state
-      - Q5_QUEUE=q5_results
-      - RESULTS_EXCHANGE=results
-      - CONTROL_EXCHANGE=q5_control
-      - FILTER_QUANTITY=3
-      - RESULTS_QUANTITY=3
-      - REPLICA_ID=2
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
-      interval: 1s
-      timeout: 1s
-      retries: 60
-    networks:
-      - distri_net
-
-  results_q5_3:
-    image: tp-wikimedia
-    pull_policy: never
-    entrypoint: ["/app/results_q5"]
-    environment:
-      - RABBIT_HOST=rabbitmq
-      - RABBIT_PORT=5672
-      - STATE_DIR=/var/lib/tp-state
-      - Q5_QUEUE=q5_results
-      - RESULTS_EXCHANGE=results
-      - CONTROL_EXCHANGE=q5_control
-      - FILTER_QUANTITY=3
-      - RESULTS_QUANTITY=3
-      - REPLICA_ID=3
     depends_on:
       rabbitmq:
         condition: service_healthy

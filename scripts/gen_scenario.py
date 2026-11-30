@@ -17,6 +17,7 @@ la coordinacion de EOF (stagesync):
   - top20_joiner espera PARTITIONS_R parciales y reparte por TOP20_JOINER_QUANTITY
   - sum_q5 espera PARSER_QUANTITY ParsedEOF (el parser los manda directo) y reparte entre AVG_JOINER_QUANTITY joiners
   - avg_joiner espera SUM_Q5_QUANTITY parciales
+  - filter_q5 espera PARSER_QUANTITY ParsedEOF (el parser los manda directo) y el promedio, y manda los resultados al gateway
 """
 
 import os
@@ -30,7 +31,6 @@ DEFAULTS = {
     "PARSER_QUANTITY": 1,
     "RESULTS_Q1_QUANTITY": 1,
     "RESULTS_Q2_QUANTITY": 1,
-    "RESULTS_Q5_QUANTITY": 1,
     "TOKENIZER_QUANTITY": 1,
     "IMAGES_DOWNLOADER_QUANTITY": 1,
     "SPLIT_WORDS_QUANTITY": 1,
@@ -358,22 +358,11 @@ def build_services(cfg):
         services[f"filter_q5_{i}"] = node("filter_q5", RABBIT_ENV + [
             "QUEUE_2021=2021",
             "PROMEDIO_EXCHANGE=promedio",
-            "Q5_QUEUE=q5_results",
-            "FILTER_PREFIX=filter_q5",
-            f"COUNT_WORDS_AMOUNT={cfg['COUNT_WORDS_QUANTITY']}",
-            f"RESULTS_Q5_QUANTITY={cfg['RESULTS_Q5_QUANTITY']}",
+            "RESULTS_EXCHANGE=results",
+            f"FILTER_QUANTITY={cfg['FILTER_Q5_QUANTITY']}",
+            f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             f"REPLICA_ID={i}",
             "LOG_LEVEL=info",
-        ])
-
-    for i in range(1, cfg["RESULTS_Q5_QUANTITY"] + 1):
-        services[f"results_q5_{i}"] = node("results_q5", RABBIT_ENV + [
-            "Q5_QUEUE=q5_results",
-            "RESULTS_EXCHANGE=results",
-            "CONTROL_EXCHANGE=q5_control",
-            f"FILTER_QUANTITY={cfg['FILTER_Q5_QUANTITY']}",
-            f"RESULTS_QUANTITY={cfg['RESULTS_Q5_QUANTITY']}",
-            f"REPLICA_ID={i}",
         ])
 
     # startup chain: nodes -> gateways -> router -> clients. A gateway starts
