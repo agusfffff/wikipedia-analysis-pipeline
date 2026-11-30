@@ -1,40 +1,48 @@
 package join
 
 import (
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"log/slog"
-	"path/filepath"
 	"slices"
 	"strconv"
+	"tp-wikimedia/common/batchlog"
+	"tp-wikimedia/common/binio"
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/model"
 	"tp-wikimedia/common/shutdown"
-	"tp-wikimedia/common/stagesync"
 	"tp-wikimedia/common/state"
 )
 
 type ReducerConfig struct {
-	Id            int
-	MomHost       string
-	MomPort       int
-	ReducerPrefix string
-	SumAmount     int
-	JoinPrefix    string
-	JoinAmount    int
+	Id             int
+	MomHost        string
+	MomPort        int
+	ReducerPrefix  string
+	ParserQuantity int
+	JoinPrefix     string
+	JoinAmount     int
+	StateDir       string
 }
+
+// log of a client before its first snapshot
+// after that it snapshots when the log passes twice the last snapshot
+const snapshotMinBytes = 1 << 20
 
 type partial struct {
 	wordsCount map[string]uint32
-	dirty      uint32
 }
 
+// Reducer is one partition of Q4: it gets every batch k of Abstract (the
+// counts of the words of its partition) and saves it in batchlog.
+// once every parser replica sent its ParsedEOF and all of the batches arrived,
+// it sends its local top 20 to the join of the client.
+// the counts are rebuilt from the last snapshot and the log after it.
 type Reducer struct {
 	id             int
-	tracker        *stagesync.Tracker
-	partialsStore  *state.ClientStore[map[string]uint32]
-	aborted        *state.ExpiringSet
+	log            *batchlog.SnapshotLog
 	inputExchange  middleware.Middleware
 	joinExchange   middleware.Middleware
 	joinPrefix     string
@@ -42,43 +50,35 @@ type Reducer struct {
 	clientPartials map[string]*partial
 }
 
-func NewReducer(config ReducerConfig, inputExchange, joinExchange middleware.Middleware) *Reducer {
-	dir := state.ResolveDir("top20_reducer", config.Id)
-	tracker, err := stagesync.NewPersistent(config.Id, config.SumAmount, filepath.Join(dir, "tracker"), stagesync.DefaultFlushEvery)
-	if err != nil {
-		slog.Error("failed to load stagesync state, starting fresh", "err", err)
-		tracker = stagesync.New(config.Id, config.SumAmount)
+func NewReducer(config ReducerConfig, inputExchange, joinExchange middleware.Middleware) (*Reducer, error) {
+	dir := config.StateDir
+	if dir == "" {
+		dir = state.ResolveDir("top20_reducer", config.Id)
 	}
-	partialsStore := state.NewClientStore[map[string]uint32](filepath.Join(dir, "partials"), state.EncodeMapStringUint32, state.DecodeMapStringUint32)
-	clientPartials := make(map[string]*partial)
-	if loaded, err := partialsStore.LoadAll(); err == nil {
-		for cid, wc := range loaded {
-			clientPartials[cid] = &partial{wordsCount: wc}
-		}
-		if len(clientPartials) > 0 {
-			slog.Info("recovered top20_reducer partials from disk", "clients", len(clientPartials))
-		}
+	parserQuantity := config.ParserQuantity
+	if parserQuantity <= 0 {
+		parserQuantity = 1
 	}
-	aborted, err := state.NewExpiringSet(filepath.Join(dir, "aborted_clients.bin"), state.DefaultEntryTTL)
-	if err != nil {
-		aborted, _ = state.NewExpiringSet("", state.DefaultEntryTTL)
-	}
-	return &Reducer{
+
+	reducer := &Reducer{
 		id:             config.Id,
-		tracker:        tracker,
-		partialsStore:  partialsStore,
-		aborted:        aborted,
 		inputExchange:  inputExchange,
 		joinExchange:   joinExchange,
 		joinPrefix:     config.JoinPrefix,
 		joinAmount:     config.JoinAmount,
-		clientPartials: clientPartials,
+		clientPartials: make(map[string]*partial),
 	}
+
+	log, err := batchlog.OpenWithSnapshots(dir, parserQuantity, 1, reducer.restore, reducer.addCounts)
+	if err != nil {
+		return nil, fmt.Errorf("opening batchlog: %w", err)
+	}
+	reducer.log = log
+	return reducer, nil
 }
 
 func (reducer *Reducer) Run() error {
 	defer reducer.closeAll()
-	defer reducer.flushState()
 	shutdown.StopConsumingOnSignal(reducer.inputExchange)
 	return reducer.inputExchange.StartConsuming(func(msg middleware.Message, ack, nack func()) {
 		reducer.handleMessage(msg, ack, nack)
@@ -86,57 +86,143 @@ func (reducer *Reducer) Run() error {
 }
 
 func (reducer *Reducer) handleMessage(msg middleware.Message, ack func(), nack func()) {
-	if inner.MessageType(&msg) == inner.MsgClientAbort {
-		clientId, err := inner.DeserializeClientAbort(&msg)
-		if err != nil {
-			slog.Error("While deserializing ClientAbort", "err", err)
-			ack()
-			return
-		}
-		if err := reducer.abortClient(clientId); err != nil {
-			slog.Error("While aborting client", "client", clientId, "err", err)
-			nack()
-			return
-		}
+	err := reducer.process(msg)
+	switch {
+	case err == nil:
 		ack()
-		return
-	}
-
-	clientId, replicaId, wordPair, isEOF, expected, err := inner.DeserializeSumQ4Batch(&msg)
-	if err != nil {
-		slog.Error("While deserializing sum q4 batch", "err", err)
+	case errors.Is(err, inner.ErrMalformed):
+		slog.Error("malformed message, dropping", "err", err)
 		ack()
-		return
-	}
-	if reducer.aborted != nil && reducer.aborted.Has(clientId) {
-		ack()
-		return
-	}
-	slog.Debug("batch received", "client", clientId, "origin", replicaId, "wordPair", wordPair)
-
-	if isEOF {
-		// each sum replica sends its own EOF, so its id deduplicates redeliveries
-		err = reducer.closeIfDone(clientId, reducer.tracker.RecordUpstreamEOF(clientId, strconv.Itoa(replicaId), expected))
-	} else {
-		err = reducer.handleDataMessage(clientId, wordPair)
-	}
-	if err != nil {
-		slog.Error("While handling sum q4 batch", "client", clientId, "err", err)
+	default:
+		slog.Error("processing message, will be requeued", "err", err)
 		nack()
-		return
 	}
-	ack()
 }
 
-// this partition has a single reducer, so its own report is the only one:
-// merging it tells if every sum EOF and every batch they announced arrived
-func (reducer *Reducer) closeIfDone(clientId string, res stagesync.Result) error {
-	if res.Broadcast == nil {
+func (reducer *Reducer) process(msg middleware.Message) error {
+	if len(msg.Body) == 0 {
+		return fmt.Errorf("%w: empty", inner.ErrMalformed)
+	}
+
+	switch msg.Body[0] {
+	case inner.MsgSumQ4Batch:
+		return reducer.handleDataMessage(msg)
+	case inner.MsgParsedEOF:
+		return reducer.handleParsedEOF(msg)
+	case inner.MsgClientAbort:
+		clientId, err := inner.DeserializeClientAbort(&msg)
+		if err != nil {
+			return fmt.Errorf("%w: deserializing ClientAbort: %w", inner.ErrMalformed, err)
+		}
+		return reducer.abortClient(clientId)
+	default:
+		slog.Warn("unknown message type, dropping", "type", msg.Body[0])
 		return nil
 	}
-	own := *res.Broadcast
-	if !reducer.tracker.HandleReport(clientId, own).Closed {
-		slog.Debug("waiting for more data", "client", clientId, "report", own)
+}
+
+// batch k from sum_q4 and log its effect
+func (reducer *Reducer) handleDataMessage(msg middleware.Message) error {
+	clientId, replicaId, k, wordPair, isEOF, _, err := inner.DeserializeSumQ4BatchWithSeq(&msg)
+	if err != nil {
+		return fmt.Errorf("%w: deserializing sum q4 batch: %w", inner.ErrMalformed, err)
+	}
+
+	if isEOF {
+		slog.Warn("legacy batch EOF ignored, waiting for ParsedEOF", "client", clientId)
+		return nil
+	}
+
+	slog.Debug("batch received", "client", clientId, "origin", replicaId, "k", k, "words", len(wordPair))
+
+	effect := encodeCounts(wordPair)
+	res, err := reducer.log.Batch(clientId, k, effect)
+	if err != nil {
+		return fmt.Errorf("saving batch %d of client %s: %w", k, clientId, err)
+	}
+	if !res.Duplicate {
+		reducer.addCounts(clientId, effect)
+	}
+	if res.Complete {
+		return reducer.closeIfDone(clientId, res)
+	}
+	return reducer.snapshotIfDue(clientId)
+}
+
+// saves the counts of the client and trims its log once the log passed
+// twice the last snapshot
+func (reducer *Reducer) snapshotIfDue(clientId string) error {
+	if !reducer.log.NeedsSnapshot(clientId, snapshotMinBytes) {
+		return nil
+	}
+	w := binio.NewWriter()
+	w.WriteMapStringUint32(reducer.getPartial(clientId).wordsCount)
+	if err := reducer.log.Snapshot(clientId, w.Bytes()); err != nil {
+		return fmt.Errorf("snapshot of client %s: %w", clientId, err)
+	}
+	slog.Info("client snapshot saved", "client", clientId, "words", len(reducer.getPartial(clientId).wordsCount), "bytes", len(w.Bytes()))
+	return nil
+}
+
+// the counts of a client from its snapshot, before the log after it is replayed
+func (reducer *Reducer) restore(clientId string, state []byte) {
+	r := binio.NewReader(state)
+	counts := r.ReadMapStringUint32()
+	if err := r.Err(); err != nil {
+		slog.Error("corrupt top20_reducer snapshot", "client", clientId, "err", err)
+		return
+	}
+	reducer.getPartial(clientId).wordsCount = counts
+}
+
+// how many abstract batches a parser replica sent
+func (reducer *Reducer) handleParsedEOF(msg middleware.Message) error {
+	clientId, parser, _, _, abstract, err := inner.DeserializeParsedEOF(&msg)
+	if err != nil {
+		return fmt.Errorf("%w: deserializing ParsedEOF: %w", inner.ErrMalformed, err)
+	}
+
+	slog.Info("ParsedEOF received", "client", clientId, "parser", parser, "abstract", abstract)
+
+	res, err := reducer.log.SentCount(clientId, strconv.Itoa(parser), abstract)
+	if err != nil {
+		return fmt.Errorf("saving ParsedEOF of client %s: %w", clientId, err)
+	}
+	return reducer.closeIfDone(clientId, res)
+}
+
+// encode effect of a batch: how many words then each word with its count
+func encodeCounts(wordPair []inner.WordCountPair) []byte {
+	w := binio.NewWriter()
+	w.WriteUint32(uint32(len(wordPair)))
+	for _, pair := range wordPair {
+		w.WriteString(pair.Word)
+		w.WriteUint32(pair.Count)
+	}
+	return w.Bytes()
+}
+
+// adds the counts of a saved batch to the client partial
+func (reducer *Reducer) addCounts(clientId string, effect []byte) {
+	p := reducer.getPartial(clientId)
+	r := binio.NewReader(effect)
+	for n := r.ReadUint32(); n > 0 && r.Err() == nil; n-- {
+		word := r.ReadString()
+		count := r.ReadUint32()
+		if r.Err() == nil {
+			p.wordsCount[word] += count
+		}
+	}
+	if err := r.Err(); err != nil {
+		slog.Error("corrupt top20_reducer effect, skipping the rest", "client", clientId, "err", err)
+	}
+}
+
+// all batches recv -> sends the local top 20 and drops the client
+// the top is the same on a retry and the join keeps one
+// per reducer (little cost)
+func (reducer *Reducer) closeIfDone(clientId string, res batchlog.Result) error {
+	if !res.Complete {
 		return nil
 	}
 
@@ -144,25 +230,26 @@ func (reducer *Reducer) closeIfDone(clientId string, res stagesync.Result) error
 		return err
 	}
 	slog.Info("client flushed", "client", clientId)
-	_ = reducer.partialsStore.Drop(clientId)
+
+	if err := reducer.log.Finish(clientId); err != nil {
+		return err
+	}
 	delete(reducer.clientPartials, clientId)
-	reducer.tracker.Finish(clientId)
 	return nil
 }
 
 func (reducer *Reducer) abortClient(clientId string) error {
-	if reducer.aborted != nil && !reducer.aborted.Add(clientId) {
-		return nil
-	}
 	slog.Info("aborting client in top20_reducer", "client", clientId)
+	if err := reducer.log.Finish(clientId); err != nil {
+		return err
+	}
 	delete(reducer.clientPartials, clientId)
-	_ = reducer.partialsStore.Drop(clientId)
-	reducer.tracker.Drop(clientId)
 
 	abortMsg, err := inner.SerializeClientAbort(clientId)
 	if err != nil {
 		return err
 	}
+
 	for j := 1; j <= reducer.joinAmount; j++ {
 		key := fmt.Sprintf("%s_%d", reducer.joinPrefix, j)
 		if err := reducer.joinExchange.SendWithKey(*abortMsg, key); err != nil {
@@ -215,39 +302,6 @@ func isSmaller(a model.Q4Result, bWord string, bCount uint32) bool {
 	return a.Word < bWord
 }
 
-func (reducer *Reducer) handleDataMessage(clientId string, wordPair []inner.WordCountPair) error {
-	if reducer.tracker.IsFinished(clientId) {
-		slog.Warn("Data for an already finished client", "client", clientId)
-		return nil
-	}
-
-	p := reducer.getPartial(clientId)
-	for _, pair := range wordPair {
-		p.wordsCount[pair.Word] += pair.Count
-	}
-	p.dirty++
-	if p.dirty >= stagesync.DefaultFlushEvery {
-		_ = reducer.partialsStore.Save(clientId, p.wordsCount)
-		p.dirty = 0
-	}
-	return reducer.closeIfDone(clientId, reducer.tracker.RecordData(clientId))
-}
-
-func (reducer *Reducer) flushState() {
-	for cid, p := range reducer.clientPartials {
-		if p.dirty == 0 {
-			continue
-		}
-		if err := reducer.partialsStore.Save(cid, p.wordsCount); err != nil {
-			slog.Error("while saving top20_reducer partial", "client", cid, "err", err)
-		}
-		p.dirty = 0
-	}
-	if err := reducer.tracker.Flush(); err != nil {
-		slog.Error("while flushing tracker state", "err", err)
-	}
-}
-
 func (reducer *Reducer) getPartial(clientId string) *partial {
 	p, ok := reducer.clientPartials[clientId]
 	if !ok {
@@ -258,6 +312,9 @@ func (reducer *Reducer) getPartial(clientId string) *partial {
 }
 
 func (reducer *Reducer) closeAll() {
+	if err := reducer.log.Close(); err != nil {
+		slog.Error("while closing batchlog", "err", err)
+	}
 	middlewares := []middleware.Middleware{reducer.inputExchange, reducer.joinExchange}
 
 	for _, m := range middlewares {

@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"sync"
 	"time"
+	"tp-wikimedia/common/shard"
 
 	"tp-wikimedia/common/messageprotocol/external"
 	"tp-wikimedia/common/messageprotocol/inner"
@@ -57,9 +58,9 @@ type DownloaderConfig struct {
 }
 
 // Downloader is stateless: for every batch the parser published for Q2 it
-// pushes one results message with the downloaded images, and the parser's
-// closure reports pass through to results_q2 untouched, so that node can
-// match the announced counts against the messages it received.
+// pushes one results message with the downloaded images, with the same k, to
+// the results_q2 replica of that k. the parser sends the ParsedEOF straight
+// to results_q2, so it does not go through here
 type Downloader struct {
 	id                int
 	userAgent         string
@@ -117,61 +118,73 @@ func (downloader *Downloader) Run() error {
 }
 
 func (downloader *Downloader) handleMessage(msg middleware.Message, ack func(), nack func()) {
-	if err := downloader.process(msg); err != nil {
+	err := downloader.process(msg)
+	switch {
+	case err == nil:
+		ack()
+	case errors.Is(err, inner.ErrMalformed):
+		slog.Error("malformed message, dropping", "err", err)
+		ack()
+	default:
 		slog.Error("processing message, will be requeued", "err", err)
 		nack()
-		return
 	}
-	ack()
 }
 
 // process dispatches an input message by its type: parsed article batches are
 // downloaded and republished as a single results message (one output message
 // per input message, so results_q2 can count them against the parser's
-// closure reports), which pass through untouched.
+// ParsedEOF). a ParsedEOF should not arrive here anymore: it is dropped
 func (downloader *Downloader) process(msg middleware.Message) error {
 	if len(msg.Body) == 0 {
-		return fmt.Errorf("empty message")
+		return fmt.Errorf("%w: empty", inner.ErrMalformed)
 	}
 
 	switch msg.Body[0] {
 	case inner.MsgParsedArticlesBatch:
-		clientId, origin, seqNum, articles, isEOF, err := inner.DeserializeParsedArticlesBatchWithSeq(&msg)
-		if err != nil {
-			return fmt.Errorf("deserializing parsed articles batch: %w", err)
-		}
-		if isEOF {
-			slog.Warn("legacy batch EOF ignored, waiting for ParsedEOF", "client", clientId)
-			return nil
-		}
-		slog.Debug("batch received", "client", clientId, "articles", len(articles))
-		return downloader.handleDataMessage(clientId, origin, seqNum, articles)
-
-	case inner.MsgParsedEOF:
-		clientId, replicaId, _, bio, _, err := inner.DeserializeParsedEOF(&msg)
-		if err != nil {
-			return fmt.Errorf("deserializing ParsedEOF: %w", err)
-		}
-		slog.Info("EOF received, forwarding", "client", clientId, "parser", replicaId, "bio", bio)
-		return downloader.resultsQueue.SendWithKey(msg, "1")
-
+		return downloader.handleBatch(msg)
 	case inner.MsgClientAbort:
-		clientId, err := inner.DeserializeClientAbort(&msg)
-		if err != nil {
-			return fmt.Errorf("deserializing ClientAbort: %w", err)
-		}
-		slog.Info("ClientAbort received, forwarding", "client", clientId)
-		for r := 1; r <= downloader.resultsQ2Quantity; r++ {
-			if err := downloader.resultsQueue.SendWithKey(msg, strconv.Itoa(r)); err != nil {
-				return err
-			}
-		}
-		return nil
-
+		return downloader.handleAbort(msg)
 	default:
 		slog.Warn("unknown message type, dropping", "type", msg.Body[0])
 		return nil
 	}
+}
+
+// batch k from the parser: one results message with its images, same k
+func (downloader *Downloader) handleBatch(msg middleware.Message) error {
+	clientId, origin, k, articles, isEOF, err := inner.DeserializeParsedArticlesBatchWithSeq(&msg)
+	if err != nil {
+		return fmt.Errorf("%w: deserializing parsed articles batch: %w", inner.ErrMalformed, err)
+	}
+
+	if isEOF {
+		slog.Warn("legacy batch EOF ignored, waiting for ParsedEOF", "client", clientId)
+		return nil
+	}
+
+	slog.Debug("batch received", "client", clientId, "articles", len(articles))
+	payload, err := downloader.encodeResults(clientId, articles)
+	if err != nil {
+		return err
+	}
+	return downloader.sendResult(clientId, origin, k, payload)
+}
+
+// every results_q2 replica may hold batches of the client, so all of them get the abort
+func (downloader *Downloader) handleAbort(msg middleware.Message) error {
+	clientId, err := inner.DeserializeClientAbort(&msg)
+	if err != nil {
+		return fmt.Errorf("%w: deserializing ClientAbort: %w", inner.ErrMalformed, err)
+	}
+
+	slog.Info("ClientAbort received, forwarding", "client", clientId)
+	for r := 1; r <= downloader.resultsQ2Quantity; r++ {
+		if err := downloader.resultsQueue.SendWithKey(msg, strconv.Itoa(r)); err != nil {
+			return fmt.Errorf("forwarding ClientAbort of client %s to results_q2 %d: %w", clientId, r, err)
+		}
+	}
+	return nil
 }
 
 // handle the pauses for a 429 from replicas: if a replica receives a 429,
@@ -183,42 +196,41 @@ func (downloader *Downloader) handleControlMessage(msg middleware.Message, ack f
 	ack()
 }
 
-// handleDataMessage downloads every article's image and publishes a single
-// results message for the batch, even when no image could be fetched: the
-// message count is what results_q2 matches against the parser's closure
-// reports. Articles whose image is missing or keeps failing are skipped from
-// the payload.
-func (downloader *Downloader) handleDataMessage(clientId string, origin int, seqNum uint32, articles []model.Article) error {
+// downloads every article's image into the Q2 results of the batch. articles
+// whose image is missing or keeps failing are left out, so it may be empty
+func (downloader *Downloader) encodeResults(clientId string, articles []model.Article) ([]byte, error) {
 	var payload bytes.Buffer
 	for _, article := range articles {
 		image, skip, err := downloader.resolveImage(clientId, article)
 		if err != nil {
-			return err
+			return nil, err
 		}
+
 		if skip {
 			continue
 		}
 
 		res := model.Q2Result{Name: article.Name, URL: article.URL, ImageBytes: image}
 		if err := external.WriteResultQ2(&payload, &res); err != nil {
-			return err
+			return nil, fmt.Errorf("encoding Q2 result: %w", err)
 		}
 	}
+	return payload.Bytes(), nil
+}
 
-	msg, err := inner.SerializeQueryResultWithSeq(clientId, model.Query2, origin, seqNum, false, payload.String())
+// result of batch k to the results_q2 replica of k, sent even when empty: the
+// message count is what results_q2 matches against the parser's ParsedEOF
+func (downloader *Downloader) sendResult(clientId string, origin int, k uint32, payload []byte) error {
+	msg, err := inner.SerializeQueryResultWithSeq(clientId, model.Query2, origin, k, false, string(payload))
 	if err != nil {
-		return err
+		return fmt.Errorf("serializing Q2 result message: %w", err)
 	}
-	target := 1
-	if seqNum > 0 && downloader.resultsQ2Quantity > 1 {
-		target = int((seqNum-1)%uint32(downloader.resultsQ2Quantity)) + 1
-	}
+	target := shard.Replica(k, downloader.resultsQ2Quantity)
 	return downloader.resultsQueue.SendWithKey(*msg, strconv.Itoa(target))
 }
 
-// resolveImage retrieves the image bytes for an article.
-// If MockImages is enabled, it returns a 1-byte synthetic image without making network requests.
-// Otherwise, it performs the real HTTP download from Wikimedia with retries and backoff.
+// resolveImage retrieves the image bytes for an article
+// if MockImages is enabled, it returns a synthetic image without making network requests
 func (downloader *Downloader) resolveImage(clientId string, article model.Article) ([]byte, bool, error) {
 	if downloader.mockImages {
 		if article.ImageURL == "" {
@@ -227,7 +239,6 @@ func (downloader *Downloader) resolveImage(clientId string, article model.Articl
 		return make([]byte, 1), false, nil
 	}
 
-	// Real Wikimedia HTTP download
 	image, err := downloader.fetchImage(article.ImageURL)
 	switch {
 	case errors.Is(err, errNoImageURL):
@@ -253,11 +264,13 @@ func (downloader *Downloader) fetchImage(imageURL string) ([]byte, error) {
 		if err == nil || errors.Is(err, errNoImageURL) || errors.Is(err, errImageNotFound) {
 			return image, err
 		}
+
 		if attempt+1 >= maxAttempts {
 			return nil, fmt.Errorf("%w after %d attempts: %v", errDownloadFailed, maxAttempts, err)
 		}
 
 		wait := backoff(attempt)
+
 		if limited, ok := errors.AsType[*rateLimitedError](err); ok {
 			if limited.retryAfter > 0 {
 				wait = limited.retryAfter
@@ -281,9 +294,11 @@ func (downloader *Downloader) download(imageURL string) ([]byte, error) {
 	if err != nil || u.Host == "" {
 		return nil, fmt.Errorf("%w: invalid url %q", errImageNotFound, imageURL)
 	}
+
 	if u.Scheme == "" {
 		u.Scheme = "https"
 	}
+
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return nil, fmt.Errorf("%w: invalid url %q", errImageNotFound, imageURL)
 	}
@@ -292,8 +307,8 @@ func (downloader *Downloader) download(imageURL string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", errImageNotFound, err)
 	}
-	req.Header.Set("User-Agent", downloader.userAgent)
 
+	req.Header.Set("User-Agent", downloader.userAgent)
 	resp, err := downloader.httpClient.Do(req)
 	if err != nil {
 		return nil, err
@@ -339,8 +354,7 @@ func (downloader *Downloader) pause(until time.Time) {
 	msg, err := inner.SerializeDownloadPause(downloader.id, until.UnixMilli())
 	if err == nil {
 		err = downloader.controlExchange.SendWithKey(*msg, ControlEOFKey)
-	}
-	if err != nil {
+	} else {
 		slog.Error("While sending download pause", "err", err)
 	}
 }

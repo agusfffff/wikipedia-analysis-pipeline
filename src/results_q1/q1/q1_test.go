@@ -3,7 +3,6 @@ package q1
 import (
 	"strings"
 	"testing"
-	"time"
 
 	"tp-wikimedia/common/messageprotocol/external"
 	"tp-wikimedia/common/messageprotocol/inner"
@@ -12,256 +11,264 @@ import (
 	"tp-wikimedia/common/model"
 )
 
-// startAccumulator runs a single-replica results_q1 with its control exchange
-// subscribed to itself, so published reports are echoed back like a real fanout.
-func startAccumulator(t *testing.T, input middleware.Middleware, output middleware.Middleware, control *middlewaretest.FakeMiddleware) {
+// a results_q1 replica 1 of 1 whose log lives in dir
+func newResultsQ1(t *testing.T, dir string, parsers int, output *middlewaretest.FakeMiddleware) *ResultsQ1 {
 	t.Helper()
-	control.Subscribe(control)
-	done := make(chan struct{})
-	go func() {
-		_ = New(input, output, control, 1, 1, 1).Run()
-		close(done)
-	}()
-	t.Cleanup(func() {
-		_ = input.StopConsuming()
-		<-done
-	})
+	resultsQ1, err := New(middlewaretest.New(), output, dir, 1, parsers, 1)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = resultsQ1.log.Close() })
+	return resultsQ1
 }
 
-func deliverBatch(t *testing.T, input *middlewaretest.FakeMiddleware, clientID string, articles []model.Article) {
+func batch(t *testing.T, client string, k uint32, urls ...string) middleware.Message {
 	t.Helper()
-	msg, err := inner.SerializeParsedArticlesBatch(clientID, articles, false)
+	articles := make([]model.Article, 0, len(urls))
+	for _, url := range urls {
+		articles = append(articles, model.Article{URL: url, DateModified: "2020-01-01"})
+	}
+	msg, err := inner.SerializeParsedArticlesBatchWithSeq(client, 1, k, articles, false)
 	if err != nil {
 		t.Fatalf("serializing batch: %v", err)
 	}
-	input.Deliver(*msg)
+	return *msg
 }
 
-// deliverParsedEOF delivers the closure report a parser replica publishes for
-// the client, announcing q1 batches published towards this stage.
-func deliverParsedEOF(t *testing.T, input *middlewaretest.FakeMiddleware, clientID string, replicaID int, q1 uint32) {
+// what parser replica sent to this replica
+func parsedEOF(t *testing.T, client string, parser int, q1 uint32) middleware.Message {
 	t.Helper()
-	msg, err := inner.SerializeParsedEOF(clientID, replicaID, q1, 0, 0)
+	msg, err := inner.SerializeParsedEOF(client, parser, q1, 0, 0)
 	if err != nil {
 		t.Fatalf("serializing ParsedEOF: %v", err)
 	}
-	input.Deliver(*msg)
+	return *msg
 }
 
-type decodedResult struct {
-	clientID string
-	queryID  model.QueryID
-	isEnd    bool
-	payload  string
-}
-
-func decodeQueryResults(t *testing.T, sent []middlewaretest.Sent) []decodedResult {
+func process(t *testing.T, resultsQ1 *ResultsQ1, msgs ...middleware.Message) {
 	t.Helper()
-	results := make([]decodedResult, 0, len(sent))
-	for _, s := range sent {
-		clientID, queryID, isEnd, payload, err := inner.DeserializeQueryResult(&s.Msg)
-		if err != nil {
-			t.Fatalf("deserializing query result: %v", err)
+	for _, msg := range msgs {
+		if err := resultsQ1.process(msg); err != nil {
+			t.Fatalf("process: %v", err)
 		}
-		results = append(results, decodedResult{clientID, queryID, isEnd, payload})
 	}
-	return results
 }
 
-func decodeQ1Payloads(t *testing.T, payload string) []model.Q1Result {
+type result struct {
+	client string
+	seq    uint32
+	urls   []string
+}
+
+// splits what the node published into results and query ends
+func published(t *testing.T, output *middlewaretest.FakeMiddleware) (results []result, ends int) {
 	t.Helper()
-	sr := strings.NewReader(payload)
-	var list []model.Q1Result
-	for sr.Len() > 0 {
-		mt, err := external.ReadMsgType(sr)
+	for _, s := range output.GetSent() {
+		_, _, isEnd, _, err := inner.DeserializeQueryResult(&s.Msg)
 		if err != nil {
-			t.Fatalf("reading payload msg type: %v", err)
+			t.Fatalf("deserializing result: %v", err)
 		}
-		if mt != external.MsgResultQ1 {
-			t.Fatalf("payload msg type = %v, want MsgResultQ1", mt)
+
+		if isEnd {
+			ends++
+			continue
 		}
-		got, err := external.ReadResultQ1(sr)
+		client, _, _, seq, _, payload, err := inner.DeserializeQueryResultWithSeq(&s.Msg)
 		if err != nil {
-			t.Fatalf("decoding Q1 payload: %v", err)
+			t.Fatalf("deserializing result: %v", err)
 		}
-		list = append(list, *got)
+
+		results = append(results, result{client: client, seq: seq, urls: urlsOf(t, payload)})
 	}
-	return list
+	return results, ends
 }
 
-func decodeQ1Payload(t *testing.T, payload string) *model.Q1Result {
+func urlsOf(t *testing.T, payload string) []string {
 	t.Helper()
-	list := decodeQ1Payloads(t, payload)
-	if len(list) == 0 {
-		t.Fatal("empty payload")
-	}
-	return &list[0]
-}
-
-func TestFlushesAccumulatedResultsOnEOF(t *testing.T) {
-	input := middlewaretest.New()
-	output := middlewaretest.New()
-	control := middlewaretest.New()
-	startAccumulator(t, input, output, control)
-
-	articles := []model.Article{
-		{URL: "https://en.wikipedia.org/wiki/A", DateModified: "2020-01-01"},
-		{URL: "https://en.wikipedia.org/wiki/B", DateModified: "2020-06-15"},
-	}
-	deliverBatch(t, input, "c1", articles)
-	deliverParsedEOF(t, input, "c1", 1, 1)
-
-	sent := middlewaretest.WaitForSent(t, output, 2)
-	results := decodeQueryResults(t, sent)
-
-	r := results[0]
-	if r.clientID != "c1" || r.queryID != model.Query1 || r.isEnd {
-		t.Errorf("result[0] = (client %q, query %d, isEnd %v), want (c1, Query1, false)", r.clientID, r.queryID, r.isEnd)
-	}
-	got := decodeQ1Payloads(t, r.payload)
-	if len(got) != len(articles) {
-		t.Fatalf("got %d articles in batch, want %d", len(got), len(articles))
-	}
-	for i, article := range articles {
-		if got[i].URL != article.URL || got[i].DateModified != article.DateModified {
-			t.Errorf("payload[%d] = %+v, want %+v", i, got[i], model.Q1Result{URL: article.URL, DateModified: article.DateModified})
+	r := strings.NewReader(payload)
+	var urls []string
+	for r.Len() > 0 {
+		if _, err := external.ReadMsgType(r); err != nil {
+			t.Fatalf("reading payload type: %v", err)
 		}
-	}
+		q1, err := external.ReadResultQ1(r)
+		if err != nil {
+			t.Fatalf("reading Q1 result: %v", err)
+		}
 
-	last := results[1]
-	if !last.isEnd || last.payload != "" {
-		t.Errorf("final message = (isEnd %v, payload %q), want (true, empty)", last.isEnd, last.payload)
+		urls = append(urls, q1.URL)
+	}
+	return urls
+}
+
+func TestPublishesOneResultPerBatchWithSameSeq(t *testing.T) {
+	output := middlewaretest.New()
+	resultsQ1 := newResultsQ1(t, t.TempDir(), 1, output)
+
+	process(t, resultsQ1, batch(t, "c1", 4, "A", "B"), parsedEOF(t, "c1", 1, 1))
+
+	results, ends := published(t, output)
+	if len(results) != 1 || results[0].seq != 4 || strings.Join(results[0].urls, ",") != "A,B" {
+		t.Fatalf("results = %+v, want one with seq 4 and A,B", results)
+	}
+	if ends != 1 {
+		t.Errorf("query ends = %d, want 1", ends)
 	}
 }
 
-func TestKeepsStateSeparatePerClient(t *testing.T) {
-	input := middlewaretest.New()
+func TestRepeatedBatchIsPublishedOnce(t *testing.T) {
 	output := middlewaretest.New()
-	control := middlewaretest.New()
-	startAccumulator(t, input, output, control)
+	resultsQ1 := newResultsQ1(t, t.TempDir(), 1, output)
 
-	deliverBatch(t, input, "c1", []model.Article{{URL: "https://wiki/A", DateModified: "2020-01-01"}})
-	deliverBatch(t, input, "c2", []model.Article{{URL: "https://wiki/B", DateModified: "2020-02-02"}})
-	deliverParsedEOF(t, input, "c1", 1, 1)
+	process(t, resultsQ1, batch(t, "c1", 1, "A"), batch(t, "c1", 1, "A"), batch(t, "c1", 2, "B"), parsedEOF(t, "c1", 1, 2))
 
-	sent := middlewaretest.WaitForSent(t, output, 2)
-	results := decodeQueryResults(t, sent)
-	if results[0].clientID != "c1" || results[0].isEnd {
-		t.Errorf("first flush message = (client %q, isEnd %v), want (c1, false)", results[0].clientID, results[0].isEnd)
-	}
-	got := decodeQ1Payload(t, results[0].payload)
-	if got.URL != "https://wiki/A" {
-		t.Errorf("flushed payload = %+v, want only c1's article", got)
-	}
-
-	deliverParsedEOF(t, input, "c2", 1, 1)
-	sent = middlewaretest.WaitForSent(t, output, 3)
-	results = decodeQueryResults(t, sent[2:])
-	if results[0].clientID != "c2" || results[0].isEnd {
-		t.Errorf("second flush message = (client %q, isEnd %v), want (c2, false)", results[0].clientID, results[0].isEnd)
-	}
-	got = decodeQ1Payload(t, results[0].payload)
-	if got.URL != "https://wiki/B" {
-		t.Errorf("flushed payload = %+v, want only c2's article", got)
+	results, _ := published(t, output)
+	if len(results) != 2 {
+		t.Fatalf("published %d results, want 2", len(results))
 	}
 }
 
-func TestDuplicateParsedEOFFlushesOnce(t *testing.T) {
-	input := middlewaretest.New()
+func TestParsedEOFBeforeBatchesDoesNotClose(t *testing.T) {
 	output := middlewaretest.New()
-	control := middlewaretest.New()
-	startAccumulator(t, input, output, control)
+	resultsQ1 := newResultsQ1(t, t.TempDir(), 1, output)
 
-	deliverBatch(t, input, "c1", []model.Article{{URL: "https://wiki/A", DateModified: "2020-01-01"}})
-	deliverParsedEOF(t, input, "c1", 1, 1)
-	middlewaretest.WaitForSent(t, output, 2)
-
-	// a redelivered ParsedEOF must not flush again
-	deliverParsedEOF(t, input, "c1", 1, 1)
-	time.Sleep(100 * time.Millisecond)
-	if sent := output.GetSent(); len(sent) != 2 {
-		t.Errorf("duplicate ParsedEOF published %d messages, want still 2", len(sent))
-	}
-}
-
-func TestDoesNotFlushBeforeEveryParserEOF(t *testing.T) {
-	// with two parser replicas, the client's results are split across both;
-	// flushing must wait for both closure reports
-	input := middlewaretest.New()
-	output := middlewaretest.New()
-	control := middlewaretest.New()
-	control.Subscribe(control)
-	done := make(chan struct{})
-	go func() {
-		_ = New(input, output, control, 1, 2, 1).Run()
-		close(done)
-	}()
-	t.Cleanup(func() {
-		_ = input.StopConsuming()
-		<-done
-	})
-
-	deliverBatch(t, input, "c1", []model.Article{{URL: "https://wiki/A", DateModified: "2020-01-01"}})
-	deliverParsedEOF(t, input, "c1", 1, 1)
-	time.Sleep(100 * time.Millisecond)
+	process(t, resultsQ1, parsedEOF(t, "c1", 1, 1))
 	if sent := output.GetSent(); len(sent) != 0 {
-		t.Fatalf("flushed with 1 of 2 parser EOFs, want no output")
+		t.Fatalf("published %d messages before the batch arrived, want 0", len(sent))
 	}
 
-	deliverParsedEOF(t, input, "c1", 2, 0)
-	sent := middlewaretest.WaitForSent(t, output, 2)
-	results := decodeQueryResults(t, sent)
-	if results[0].isEnd || len(results) != 2 {
-		t.Errorf("flush = %+v, want the accumulated result plus the end marker", results)
+	process(t, resultsQ1, batch(t, "c1", 1, "A"))
+	if results, ends := published(t, output); len(results) != 1 || ends != 1 {
+		t.Errorf("published %d results and %d ends, want 1 and 1", len(results), ends)
 	}
 }
 
-func TestFlushReturnsErrorWhenPublishFails(t *testing.T) {
-	input := middlewaretest.New()
+func TestWaitsForEveryParser(t *testing.T) {
 	output := middlewaretest.New()
-	control := middlewaretest.New()
-	acc := New(input, output, control, 1, 1, 1)
+	resultsQ1 := newResultsQ1(t, t.TempDir(), 2, output)
 
-	batchMsg, err := inner.SerializeParsedArticlesBatch("c1", []model.Article{{URL: "https://wiki/A", DateModified: "2020-01-01"}}, false)
-	if err != nil {
-		t.Fatalf("serializing batch: %v", err)
-	}
-	if err := acc.process(*batchMsg); err != nil {
-		t.Fatalf("processing batch: %v", err)
+	process(t, resultsQ1, batch(t, "c1", 1, "A"), parsedEOF(t, "c1", 1, 1))
+	if sent := output.GetSent(); len(sent) != 0 {
+		t.Fatalf("closed with 1 of 2 parsers, published %d messages", len(sent))
 	}
 
-	eofMsg, err := inner.SerializeParsedEOF("c1", 1, 1, 0, 0)
-	if err != nil {
-		t.Fatalf("serializing ParsedEOF: %v", err)
-	}
-	if err := acc.process(*eofMsg); err != nil {
-		t.Fatalf("processing ParsedEOF: %v", err)
-	}
-
-	// the fanout echoes the report back, completing the totals
-	reports := control.GetSent()
-	if len(reports) != 1 {
-		t.Fatalf("replica published %d reports, want 1", len(reports))
-	}
-	output.FailSends(1)
-	if err := acc.process(reports[0].Msg); err == nil {
-		t.Fatal("process succeeded, want error when the flush publish fails")
+	process(t, resultsQ1, parsedEOF(t, "c1", 2, 0))
+	if results, ends := published(t, output); len(results) != 1 || ends != 1 {
+		t.Errorf("published %d results and %d ends, want 1 and 1", len(results), ends)
 	}
 }
 
-func TestFlushRoutesResultsByClientID(t *testing.T) {
-	input := middlewaretest.New()
+func TestClientWithoutQ1BatchesStillEnds(t *testing.T) {
 	output := middlewaretest.New()
-	control := middlewaretest.New()
-	startAccumulator(t, input, output, control)
+	resultsQ1 := newResultsQ1(t, t.TempDir(), 1, output)
 
-	deliverBatch(t, input, "gateway_9:c7", []model.Article{{URL: "https://wiki/A", DateModified: "2020-01-01"}})
-	deliverParsedEOF(t, input, "gateway_9:c7", 1, 1)
+	process(t, resultsQ1, parsedEOF(t, "c1", 1, 0))
 
-	sent := middlewaretest.WaitForSent(t, output, 2)
-	for i, s := range sent {
-		if s.Key != "gateway_9:c7" {
-			t.Errorf("result[%d] published with key %q, want clientID gateway_9:c7", i, s.Key)
+	if results, ends := published(t, output); len(results) != 0 || ends != 1 {
+		t.Errorf("published %d results and %d ends, want 0 and 1", len(results), ends)
+	}
+}
+
+func TestRepeatedParsedEOFAfterClosingPublishesNothing(t *testing.T) {
+	output := middlewaretest.New()
+	resultsQ1 := newResultsQ1(t, t.TempDir(), 1, output)
+
+	process(t, resultsQ1, batch(t, "c1", 1, "A"), parsedEOF(t, "c1", 1, 1), parsedEOF(t, "c1", 1, 1))
+
+	if sent := output.GetSent(); len(sent) != 2 {
+		t.Errorf("published %d messages, want 2 (result + end)", len(sent))
+	}
+}
+
+func TestKeepsClientsApart(t *testing.T) {
+	output := middlewaretest.New()
+	resultsQ1 := newResultsQ1(t, t.TempDir(), 1, output)
+
+	process(t, resultsQ1, batch(t, "c1", 1, "A"), batch(t, "c2", 1, "B"), parsedEOF(t, "c1", 1, 1))
+
+	results, _ := published(t, output)
+	if len(results) != 1 || results[0].client != "c1" || results[0].urls[0] != "A" {
+		t.Errorf("results = %+v, want only c1 with A", results)
+	}
+}
+
+func TestResultsAreRoutedByClient(t *testing.T) {
+	output := middlewaretest.New()
+	resultsQ1 := newResultsQ1(t, t.TempDir(), 1, output)
+
+	process(t, resultsQ1, batch(t, "c7", 1, "A"), parsedEOF(t, "c7", 1, 1))
+
+	for _, s := range output.GetSent() {
+		if s.Key != "c7" {
+			t.Errorf("published with key %q, want c7", s.Key)
 		}
+	}
+}
+
+func TestBatchSurvivesARestart(t *testing.T) {
+	dir := t.TempDir()
+	first := newResultsQ1(t, dir, 1, middlewaretest.New())
+	process(t, first, batch(t, "c1", 1, "A"))
+	_ = first.log.Close()
+
+	output := middlewaretest.New()
+	second := newResultsQ1(t, dir, 1, output)
+	process(t, second, parsedEOF(t, "c1", 1, 1))
+
+	if results, _ := published(t, output); len(results) != 1 || results[0].urls[0] != "A" {
+		t.Errorf("results after restart = %+v, want A", results)
+	}
+}
+
+func TestFailedPublishIsRetriedWithoutRepeatingResults(t *testing.T) {
+	output := middlewaretest.New()
+	resultsQ1 := newResultsQ1(t, t.TempDir(), 1, output)
+	process(t, resultsQ1, batch(t, "c1", 1, "A"), batch(t, "c1", 2, "B"))
+
+	output.FailSendAt(2) // the result of k = 2
+
+	if err := resultsQ1.process(parsedEOF(t, "c1", 1, 2)); err == nil {
+		t.Fatal("process succeeded, want error so the message is requeued")
+	}
+
+	process(t, resultsQ1, parsedEOF(t, "c1", 1, 2)) // the redelivery
+
+	results, ends := published(t, output)
+	if len(results) != 2 || ends != 1 {
+		t.Errorf("published %d results and %d ends, want 2 and 1", len(results), ends)
+	}
+}
+
+func TestAbortDropsTheClient(t *testing.T) {
+	output := middlewaretest.New()
+	resultsQ1 := newResultsQ1(t, t.TempDir(), 1, output)
+	abort, err := inner.SerializeClientAbort("c1")
+	if err != nil {
+		t.Fatalf("serializing abort: %v", err)
+	}
+
+	process(t, resultsQ1, batch(t, "c1", 1, "A"), *abort, parsedEOF(t, "c1", 1, 1))
+
+	if sent := output.GetSent(); len(sent) != 0 {
+		t.Errorf("published %d messages for an aborted client, want 0", len(sent))
+	}
+}
+
+// a message that cannot be read: it is acked and dropped instead
+// of being requeued forever
+func TestMalformedMessageIsAckedAndDropped(t *testing.T) {
+	resultsQ1 := newResultsQ1(t, t.TempDir(), 1, middlewaretest.New())
+	truncatedBatch := middleware.Message{Body: string([]byte{inner.MsgParsedArticlesBatch, 0, 0})}
+	acked, nacked := false, false
+	ack := func() { acked = true }
+	nack := func() { nacked = true }
+
+	resultsQ1.handleMessage(truncatedBatch, ack, nack)
+
+	if !acked {
+		t.Error("malformed message was not acked")
+	}
+	if nacked {
+		t.Error("malformed message was requeued")
 	}
 }

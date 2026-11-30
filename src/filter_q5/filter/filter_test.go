@@ -1,31 +1,34 @@
 package filter
 
 import (
-	"path/filepath"
-	"sync"
+	"slices"
+	"strings"
 	"testing"
-	"time"
+
+	"tp-wikimedia/common/messageprotocol/external"
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/middleware/middlewaretest"
 )
 
-func pair(url string, wordCount uint32) inner.CountWordsPair {
-	return inner.CountWordsPair{URL: url, WordCount: wordCount}
+func article(url string, words uint32) inner.CountWordsPair {
+	return inner.CountWordsPair{URL: url, WordCount: words}
 }
 
-func countWordsBatch(t *testing.T, clientId string, items ...inner.CountWordsPair) middleware.Message {
+// what count_words sends for batch k: its 2021 articles
+func countWordsBatch(t *testing.T, clientId string, k uint32, items ...inner.CountWordsPair) middleware.Message {
 	t.Helper()
-	msg, err := inner.SerializeCountWordsBatch(clientId, 1, "2021", items, false, 0)
+	msg, err := inner.SerializeCountWordsBatchWithSeq(clientId, 1, k, "2021", items, false, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return *msg
 }
 
-func countWordsEOF(t *testing.T, clientId string, origin int, expected uint32) middleware.Message {
+// what parser replica sent to this replica
+func parsedEOF(t *testing.T, clientId string, parser int, abstract uint32) middleware.Message {
 	t.Helper()
-	msg, err := inner.SerializeCountWordsBatch(clientId, origin, "2021", nil, true, expected)
+	msg, err := inner.SerializeParsedEOF(clientId, parser, 0, 0, abstract)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,242 +44,267 @@ func average(t *testing.T, clientId string, avg float64) middleware.Message {
 	return *msg
 }
 
-func createFilter(t *testing.T, id int, countWordsAmount int, results *middlewaretest.FakeMiddleware) (*AvgFilter, *middlewaretest.FakeMiddleware, *middlewaretest.FakeMiddleware, *middlewaretest.FakeMiddleware) {
+func abort(t *testing.T, clientId string) middleware.Message {
 	t.Helper()
-	input := middlewaretest.New()
-	promedio := middlewaretest.New()
-	control := middlewaretest.New()
-	filter := NewFilter(FilterConfig{
-		Id:               id,
-		CountWordsAmount: countWordsAmount,
-	}, input, promedio, control, results)
-	return filter, input, promedio, control
+	msg, err := inner.SerializeClientAbort(clientId)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return *msg
 }
 
-// URL -> word count of every article sent to results_q5
-func resultsQ5(t *testing.T, sent []middlewaretest.Sent) map[string]uint32 {
+// replica 1 of 1, with 1 parser, whose state lives in dir
+func config(dir string) FilterConfig {
+	return FilterConfig{Id: 1, FilterQuantity: 1, ParserQuantity: 1, StateDir: dir}
+}
+
+func newFilter(t *testing.T, c FilterConfig, output middleware.Middleware) *AvgFilter {
 	t.Helper()
-	got := map[string]uint32{}
-	for i := range sent {
-		_, _, _, items, isEOF, _, err := inner.DeserializeCountWordsBatch(&sent[i].Msg)
-		if err != nil {
-			t.Fatalf("sent[%d]: %v", i, err)
+	filter, err := NewFilter(c, middlewaretest.New(), middlewaretest.New(), output)
+	if err != nil {
+		t.Fatalf("NewFilter: %v", err)
+	}
+	t.Cleanup(func() { _ = filter.log.Close() })
+	return filter
+}
+
+func process(t *testing.T, filter *AvgFilter, msgs ...middleware.Message) {
+	t.Helper()
+	for _, msg := range msgs {
+		if err := filter.process(msg); err != nil {
+			t.Fatalf("process: %v", err)
 		}
-		if isEOF {
+	}
+}
+
+type result struct {
+	key    string
+	client string
+	seq    uint32
+	urls   []string
+}
+
+// a query end: which replica ended and how many the gateway waits for
+type queryEnd struct {
+	replica, total int
+}
+
+// splits what the node published into results and query ends
+func published(t *testing.T, output *middlewaretest.FakeMiddleware) (results []result, ends []queryEnd) {
+	t.Helper()
+	for _, s := range output.GetSent() {
+		_, _, isEnd, _, err := inner.DeserializeQueryResult(&s.Msg)
+		if err != nil {
+			t.Fatalf("deserializing result: %v", err)
+		}
+
+		if isEnd {
+			replica, total, err := inner.DeserializeQueryEnd(&s.Msg)
+			if err != nil {
+				t.Fatalf("deserializing query end: %v", err)
+			}
+			ends = append(ends, queryEnd{replica, total})
 			continue
 		}
-		for _, item := range items {
-			got[item.URL] = item.WordCount
-		}
-	}
-	return got
-}
-
-// filter id -> batches announced in every EOF sent to results_q5
-func eofsQ5(t *testing.T, sent []middlewaretest.Sent) map[int][]uint32 {
-	t.Helper()
-	got := map[int][]uint32{}
-	for i := range sent {
-		_, origin, _, _, isEOF, expected, err := inner.DeserializeCountWordsBatch(&sent[i].Msg)
+		client, _, _, seq, _, payload, err := inner.DeserializeQueryResultWithSeq(&s.Msg)
 		if err != nil {
-			t.Fatalf("sent[%d]: %v", i, err)
+			t.Fatalf("deserializing result: %v", err)
 		}
-		if isEOF {
-			got[origin] = append(got[origin], expected)
-		}
+
+		results = append(results, result{key: s.Key, client: client, seq: seq, urls: urlsOf(t, payload)})
 	}
-	return got
+	return results, ends
 }
 
-func waitForEOFs(t *testing.T, results *middlewaretest.FakeMiddleware, count int) []middlewaretest.Sent {
+func urlsOf(t *testing.T, payload string) []string {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		sent := results.GetSent()
-		if len(eofsQ5(t, sent)) >= count {
-			return sent
+	r := strings.NewReader(payload)
+	var urls []string
+	for r.Len() > 0 {
+		if _, err := external.ReadMsgType(r); err != nil {
+			t.Fatalf("reading payload type: %v", err)
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timeout waiting for %d EOFs in results_q5, got %v", count, eofsQ5(t, sent))
+		q5, err := external.ReadResultQ5(r)
+		if err != nil {
+			t.Fatalf("reading Q5 result: %v", err)
 		}
-		time.Sleep(10 * time.Millisecond)
+
+		urls = append(urls, q5.URL)
+	}
+	return urls
+}
+
+func TestFilterSendsOnlyTheArticlesAboveTheAverage(t *testing.T) {
+	output := middlewaretest.New()
+	filter := newFilter(t, config(t.TempDir()), output)
+
+	process(t, filter, average(t, "client1", 10), countWordsBatch(t, "client1", 1, article("short", 5), article("long", 20)), parsedEOF(t, "client1", 1, 1))
+
+	results, _ := published(t, output)
+	if len(results) != 1 || !slices.Equal(results[0].urls, []string{"long"}) {
+		t.Errorf("results = %+v, want only long", results)
 	}
 }
 
-func runFilters(t *testing.T, filters []*AvgFilter, inputs []*middlewaretest.FakeMiddleware) {
-	t.Helper()
-	var wg sync.WaitGroup
-	for _, f := range filters {
-		wg.Add(1)
-		go func(f *AvgFilter) {
-			defer wg.Done()
-			if err := f.Run(); err != nil {
-				t.Errorf("run: %v", err)
+// each batch goes to the client with seq = k, so the gateway drops a repeated one
+func TestFilterPublishesEachBatchToTheClientWithSeqK(t *testing.T) {
+	output := middlewaretest.New()
+	filter := newFilter(t, config(t.TempDir()), output)
+
+	process(t, filter,
+		average(t, "client1", 10),
+		countWordsBatch(t, "client1", 1, article("a", 20)),
+		countWordsBatch(t, "client1", 2, article("b", 20)),
+		parsedEOF(t, "client1", 1, 2))
+
+	results, _ := published(t, output)
+	if len(results) != 2 || results[0].key != "client1" || results[0].client != "client1" || results[0].seq != 1 || results[1].seq != 2 {
+		t.Errorf("results = %+v, want k 1 and 2 to client1", results)
+	}
+}
+
+func TestFilterKeepsTheBatchesUntilTheAverageArrives(t *testing.T) {
+	output := middlewaretest.New()
+	filter := newFilter(t, config(t.TempDir()), output)
+
+	process(t, filter, countWordsBatch(t, "client1", 1, article("long", 20)), parsedEOF(t, "client1", 1, 1))
+	if results, ends := published(t, output); len(results) != 0 || len(ends) != 0 {
+		t.Fatalf("published %+v %+v before the average", results, ends)
+	}
+
+	process(t, filter, average(t, "client1", 10))
+	if results, ends := published(t, output); len(results) != 1 || results[0].seq != 1 || len(ends) != 1 {
+		t.Errorf("results = %+v, ends = %+v; want k 1 and the end after the average", results, ends)
+	}
+}
+
+func TestFilterSendsOnlyOnceTheClientIsComplete(t *testing.T) {
+	output := middlewaretest.New()
+	filter := newFilter(t, config(t.TempDir()), output)
+
+	process(t, filter, average(t, "client1", 10), countWordsBatch(t, "client1", 1, article("long", 20)))
+	if results, _ := published(t, output); len(results) != 0 {
+		t.Fatalf("published %+v before the client was complete", results)
+	}
+
+	process(t, filter, parsedEOF(t, "client1", 1, 1))
+	if results, _ := published(t, output); len(results) != 1 || results[0].seq != 1 {
+		t.Errorf("results = %+v, want k 1 once complete", results)
+	}
+}
+
+func TestFilterDoesNotSendABatchLeftEmpty(t *testing.T) {
+	output := middlewaretest.New()
+	filter := newFilter(t, config(t.TempDir()), output)
+
+	process(t, filter, average(t, "client1", 10), countWordsBatch(t, "client1", 1, article("short", 5)), parsedEOF(t, "client1", 1, 1))
+
+	if results, _ := published(t, output); len(results) != 0 {
+		t.Errorf("results = %+v, want none", results)
+	}
+}
+
+func TestFilterSendsARepeatedBatchOnce(t *testing.T) {
+	output := middlewaretest.New()
+	filter := newFilter(t, config(t.TempDir()), output)
+
+	process(t, filter, countWordsBatch(t, "client1", 1, article("long", 20)), countWordsBatch(t, "client1", 1, article("long", 20)), average(t, "client1", 10), parsedEOF(t, "client1", 1, 1))
+
+	if results, _ := published(t, output); len(results) != 1 {
+		t.Errorf("results = %+v, want one", results)
+	}
+}
+
+// the gateway ends Q5 once it got the end of every filter_q5 replica
+func TestFilterEndsTheQueryAfterItsResults(t *testing.T) {
+	output := middlewaretest.New()
+	c := config(t.TempDir())
+	c.Id, c.FilterQuantity = 2, 3
+	filter := newFilter(t, c, output)
+
+	process(t, filter, average(t, "client1", 10), countWordsBatch(t, "client1", 2, article("long", 20)), parsedEOF(t, "client1", 1, 1))
+
+	_, ends := published(t, output)
+	if len(ends) != 1 || ends[0] != (queryEnd{replica: 2, total: 3}) {
+		t.Fatalf("ends = %+v, want one end of replica 2 of 3", ends)
+	}
+	sent := output.GetSent()
+	last := sent[len(sent)-1]
+	if _, _, isEnd, _, _ := inner.DeserializeQueryResult(&last.Msg); !isEnd || last.Key != "client1" {
+		t.Errorf("last published = %+v, want the end to client1", last)
+	}
+}
+
+func TestFilterKeepsTheAverageAfterARestart(t *testing.T) {
+	dir := t.TempDir()
+	first := newFilter(t, config(dir), middlewaretest.New())
+	process(t, first, average(t, "client1", 10))
+	_ = first.log.Close()
+
+	output := middlewaretest.New()
+	second := newFilter(t, config(dir), output)
+	process(t, second, countWordsBatch(t, "client1", 1, article("long", 20)), parsedEOF(t, "client1", 1, 1))
+
+	if results, _ := published(t, output); len(results) != 1 {
+		t.Errorf("results = %+v, want k 1 with the saved average", results)
+	}
+}
+
+func TestFilterKeepsTheBatchesAfterARestart(t *testing.T) {
+	dir := t.TempDir()
+	first := newFilter(t, config(dir), middlewaretest.New())
+	process(t, first, countWordsBatch(t, "client1", 1, article("long", 20)))
+	_ = first.log.Close()
+
+	output := middlewaretest.New()
+	second := newFilter(t, config(dir), output)
+	process(t, second, average(t, "client1", 10), parsedEOF(t, "client1", 1, 1))
+
+	results, ends := published(t, output)
+	if len(results) != 1 || len(ends) != 1 {
+		t.Errorf("results = %+v, ends = %+v; want k 1 and the end", results, ends)
+	}
+}
+
+// the average of a finished client is not saved again
+func TestFilterIgnoresTheAverageOfAFinishedClient(t *testing.T) {
+	dir := t.TempDir()
+	filter := newFilter(t, config(dir), middlewaretest.New())
+	process(t, filter, abort(t, "client1"), average(t, "client1", 10))
+
+	if averages, _ := filter.averages.LoadAll(); len(averages) != 0 {
+		t.Errorf("averages = %v, want none", averages)
+	}
+}
+
+func TestFilterAbortDropsTheClient(t *testing.T) {
+	output := middlewaretest.New()
+	filter := newFilter(t, config(t.TempDir()), output)
+
+	process(t, filter, average(t, "client1", 10), countWordsBatch(t, "client1", 1, article("long", 20)), abort(t, "client1"), parsedEOF(t, "client1", 1, 1))
+
+	if sent := output.GetSent(); len(sent) != 0 {
+		t.Errorf("published %d messages for an aborted client, want 0", len(sent))
+	}
+}
+
+// a message that cannot be read never will: it is acked and dropped instead
+// of being requeued forever
+func TestFilterDropsMalformedMessages(t *testing.T) {
+	for name, body := range map[string]string{
+		"empty":             "",
+		"truncated batch":   string([]byte{inner.MsgCountWordsBatch, 0, 0}),
+		"truncated average": string([]byte{inner.MsgAverageBroadcast, 0, 0}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			filter := newFilter(t, config(t.TempDir()), middlewaretest.New())
+			acked, nacked := false, false
+
+			filter.handleMessage(middleware.Message{Body: body}, func() { acked = true }, func() { nacked = true })
+
+			if !acked || nacked {
+				t.Errorf("acked = %v, nacked = %v; want acked and not requeued", acked, nacked)
 			}
-		}(f)
-	}
-
-	t.Cleanup(func() {
-		for _, in := range inputs {
-			in.StopConsuming()
-		}
-		wg.Wait()
-	})
-}
-
-func TestFilterBuffersUntilAverageArrives(t *testing.T) {
-	results := middlewaretest.New()
-	filter, input, promedio, control := createFilter(t, 1, 1, results)
-	control.Subscribe(control)
-	runFilters(t, []*AvgFilter{filter}, []*middlewaretest.FakeMiddleware{input})
-
-	// the batches and EOF arrive before the average; they must be buffered and filtered with 10 once it arrives
-	input.Deliver(countWordsBatch(t, "c1", pair("a", 5), pair("b", 15), pair("c", 10)))
-	input.Deliver(countWordsBatch(t, "c1", pair("d", 30)))
-	input.Deliver(countWordsEOF(t, "c1", 1, 2))
-	time.Sleep(30 * time.Millisecond)
-	if len(results.GetSent()) != 0 {
-		t.Fatalf("expected no results before average arrives, got %d", len(results.GetSent()))
-	}
-
-	promedio.Deliver(average(t, "c1", 10))
-
-	sent := waitForEOFs(t, results, 1)
-	got := resultsQ5(t, sent)
-	if len(got) != 2 || got["b"] != 15 || got["d"] != 30 {
-		t.Errorf("expected only b and d above the average, got %v", got)
-	}
-}
-
-func Test2FiltersFinishWhenBatchAndEOFGoToDifferentReplicas(t *testing.T) {
-	results := middlewaretest.New()
-
-	filter, input, promedio, control := createFilter(t, 1, 1, results)
-	filter2, input2, promedio2, control2 := createFilter(t, 2, 1, results)
-	control.Subscribe(control)
-	control.Subscribe(control2)
-	control2.Subscribe(control)
-	control2.Subscribe(control2)
-	runFilters(t, []*AvgFilter{filter, filter2}, []*middlewaretest.FakeMiddleware{input, input2})
-
-	promedio.Deliver(average(t, "c1", 10))
-	promedio2.Deliver(average(t, "c1", 10))
-	time.Sleep(20 * time.Millisecond)
-	input.Deliver(countWordsBatch(t, "c1", pair("a", 20)))
-	input2.Deliver(countWordsEOF(t, "c1", 1, 1))
-
-	sent := waitForEOFs(t, results, 2)
-	got := resultsQ5(t, sent)
-	if len(got) != 1 || got["a"] != 20 {
-		t.Errorf("expected only a, got %v", got)
-	}
-}
-
-func TestFilterDoesNotFinishUntilAllBatchesArrive(t *testing.T) {
-	results := middlewaretest.New()
-	filter, input, promedio, control := createFilter(t, 1, 2, results)
-	control.Subscribe(control)
-	runFilters(t, []*AvgFilter{filter}, []*middlewaretest.FakeMiddleware{input})
-
-	// both count words sent their EOF but one of the 2 batches is still missing
-	promedio.Deliver(average(t, "c1", 10))
-	time.Sleep(20 * time.Millisecond)
-	input.Deliver(countWordsBatch(t, "c1", pair("a", 20)))
-	input.Deliver(countWordsEOF(t, "c1", 1, 1))
-	input.Deliver(countWordsEOF(t, "c1", 2, 1))
-
-	middlewaretest.WaitForSent(t, control, 2)
-	if len(eofsQ5(t, results.GetSent())) != 0 {
-		t.Fatal("expected no EOF before the missing batch arrives")
-	}
-
-	input.Deliver(countWordsBatch(t, "c1", pair("b", 30)))
-	sent := waitForEOFs(t, results, 1)
-
-	got := resultsQ5(t, sent)
-	if len(got) != 2 || got["a"] != 20 || got["b"] != 30 {
-		t.Errorf("expected a and b, got %v", got)
-	}
-}
-
-func Test2FiltersEachSendTheirEOFWithTheBatchesSent(t *testing.T) {
-	results := middlewaretest.New()
-
-	filter, input, promedio, control := createFilter(t, 1, 1, results)
-	filter2, input2, promedio2, control2 := createFilter(t, 2, 1, results)
-	control.Subscribe(control)
-	control.Subscribe(control2)
-	control2.Subscribe(control)
-	control2.Subscribe(control2)
-	runFilters(t, []*AvgFilter{filter, filter2}, []*middlewaretest.FakeMiddleware{input, input2})
-
-	promedio.Deliver(average(t, "c1", 10))
-	promedio2.Deliver(average(t, "c1", 10))
-	time.Sleep(20 * time.Millisecond)
-	input.Deliver(countWordsBatch(t, "c1", pair("a", 20)))
-	input2.Deliver(countWordsEOF(t, "c1", 1, 1))
-
-	sent := waitForEOFs(t, results, 2)
-	eofs := eofsQ5(t, sent)
-	if len(eofs) != 2 || len(eofs[1]) != 1 || eofs[1][0] != 1 || len(eofs[2]) != 1 || eofs[2][0] != 0 {
-		t.Errorf("expected one EOF per filter, 1 batch from filter 1 and 0 from filter 2, got %v", eofs)
-	}
-}
-
-func TestFilterRetriesEOFWhenSendFails(t *testing.T) {
-	results := middlewaretest.New()
-	filter, input, promedio, control := createFilter(t, 1, 1, results)
-	control.Subscribe(control)
-	runFilters(t, []*AvgFilter{filter}, []*middlewaretest.FakeMiddleware{input})
-
-	// no article is above the average, so the only send to results is the EOF
-	results.FailSends(1)
-	promedio.Deliver(average(t, "c1", 10))
-	time.Sleep(20 * time.Millisecond)
-	input.Deliver(countWordsBatch(t, "c1", pair("a", 5)))
-	input.Deliver(countWordsEOF(t, "c1", 1, 1))
-
-	sent := waitForEOFs(t, results, 1)
-	eofs := eofsQ5(t, sent)
-	if len(eofs[1]) != 1 || eofs[1][0] != 0 {
-		t.Errorf("expected one EOF with 0 batches after the failure, got %v", eofs)
-	}
-}
-
-func TestFilterAbortBeforeAverageDropsPendingAndPropagates(t *testing.T) {
-	stateDir := t.TempDir()
-	t.Setenv("STATE_DIR", stateDir)
-
-	results := middlewaretest.New()
-	filter, input, promedio, control := createFilter(t, 1, 1, results)
-	control.Subscribe(control)
-	runFilters(t, []*AvgFilter{filter}, []*middlewaretest.FakeMiddleware{input})
-
-	// Buffered 2021 batch before average arrives
-	input.Deliver(countWordsBatch(t, "c_abort", pair("a", 20)))
-	time.Sleep(40 * time.Millisecond)
-
-	// Abort arrives via promedioExchange
-	abortMsg, _ := inner.SerializeClientAbort("c_abort")
-	promedio.Deliver(*abortMsg)
-
-	sent := middlewaretest.WaitForSent(t, results, 1)
-	cid, err := inner.DeserializeClientAbort(&sent[0].Msg)
-	if err != nil || cid != "c_abort" {
-		t.Fatalf("expected ClientAbort forwarded to results_q5, got cid=%q err=%v", cid, err)
-	}
-
-	// Late average or batch must be discarded without recreating files
-	promedio.Deliver(average(t, "c_abort", 10))
-	input.Deliver(countWordsBatch(t, "c_abort", pair("b", 30)))
-	time.Sleep(50 * time.Millisecond)
-
-	if len(results.GetSent()) != 1 {
-		t.Fatalf("expected no results emitted after abort, got %d", len(results.GetSent()))
-	}
-	pendingFiles, _ := filepath.Glob(filepath.Join(stateDir, "filter_q5_1", "pending", "*"))
-	stateFiles, _ := filepath.Glob(filepath.Join(stateDir, "filter_q5_1", "*", "state_*.bin"))
-	if len(pendingFiles) != 0 || len(stateFiles) != 0 {
-		t.Fatalf("expected 0 pending/state files after abort, got pending=%v state=%v", pendingFiles, stateFiles)
+		})
 	}
 }

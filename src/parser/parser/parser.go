@@ -2,33 +2,34 @@ package parser
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 
+	"tp-wikimedia/common/batchlog"
+	"tp-wikimedia/common/binio"
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/model"
+	"tp-wikimedia/common/shard"
 	"tp-wikimedia/common/shutdown"
-	"tp-wikimedia/common/stagesync"
-	"tp-wikimedia/common/state"
 )
 
-// ControlEOFKey is the key every replica binds its control queue to, so each
-// report reaches all of them.
-const ControlEOFKey = "eof"
+// the gateway sends one EOF per client and parser replica, with a fixed origin
+const gatewayUpstreams = 1
 
 var bioSectionNames = map[string]bool{
 	"biography":  true,
 	"biographie": true,
 }
 
-// articleClass identifies one of the downstream query queues the parser
-// feeds directly: Q1 (pre-2021 English articles), Q2 (pre-2021 biographies)
-// and the abstracts consumed by the tokenizer (Q3/Q4/Q5).
+// articleClass identifies one of the downstream query queues:
+// - Q1 (pre-2021 English articles),
+// - Q2 (pre-2021 biographies)
+// - and the abstracts consumed by the tokenizer (Q3/Q4/Q5).
 type articleClass int
 
 const (
@@ -50,329 +51,327 @@ func (c articleClass) String() string {
 	return "unknown"
 }
 
-// classCounts tracks, per client, how many batches this replica published
-// towards each downstream query class.
-type classCounts struct {
-	Q1       uint32
-	Bio      uint32
+// sentCounts per destination
+// data of ParsedEOF: Q1 and Bio per replica of results_q1 and results_q2,
+// Abstract in total (Q3/Q4 partitions) and per replica of sum_q5 and filter_q5
+type sentCounts struct {
+	Q1       []uint32
+	Bio      []uint32
 	Abstract uint32
-	dirty    uint32
+	SumQ5    []uint32
+	FilterQ5 []uint32
 }
 
-func encodeClassCounts(w *state.Writer, c classCounts) {
-	w.WriteUint32(c.Q1)
-	w.WriteUint32(c.Bio)
-	w.WriteUint32(c.Abstract)
+// inputs of the final nodes
+// the parser sends them its ParsedEOF directly
+type Finals struct {
+	ResultsQ2     middleware.Middleware
+	WordsSharedQ3 Partitions
+	Top20Q4       Partitions
+	SumQ5         Replicas
+	FilterQ5      Replicas
 }
 
-func decodeClassCounts(r *state.Reader) classCounts {
-	return classCounts{
-		Q1:       r.ReadUint32(),
-		Bio:      r.ReadUint32(),
-		Abstract: r.ReadUint32(),
-	}
+// a final node split in replicas, each one gets the abstract batches k with
+// shard.Replica(k, Quantity) == its id (count_words routes them that way,
+// with or without data)
+type Replicas struct {
+	EOFExchange middleware.Middleware
+	Quantity    int
 }
 
-func (c *classCounts) add(class articleClass) {
-	switch class {
-	case classQ1:
-		c.Q1++
-	case classBio:
-		c.Bio++
-	case classAbstract:
-		c.Abstract++
-	}
-	c.dirty++
-}
-
-func (c *classCounts) get(class articleClass) uint32 {
-	switch class {
-	case classQ1:
-		return c.Q1
-	case classBio:
-		return c.Bio
-	case classAbstract:
-		return c.Abstract
-	}
-	return 0
+// a final node split in partitions, each one gets every abstract batch
+type Partitions struct {
+	EOFExchange middleware.Middleware
+	Keys        []string // routing key of each partition, the same its router uses
 }
 
 type Parser struct {
 	queues            [ClassCount]middleware.Middleware
-	control           middleware.Middleware
-	tracker           *stagesync.Tracker
-	countsStore       *state.ClientStore[classCounts]
-	aborted           *state.ExpiringSet
+	finals            Finals
+	log               *batchlog.Log
 	replicaID         int
 	resultsQ1Quantity int
-	mu                sync.Mutex
-	counts            map[string]*classCounts
+	resultsQ2Quantity int
+	counts            map[string]*sentCounts
 }
 
-// NewParser creates a Parser with default single-upstream and single-Q1-target settings.
-func NewParser(queues [ClassCount]middleware.Middleware, control middleware.Middleware, replicaID int) *Parser {
-	return NewParserWithQuantities(queues, control, replicaID, 1, 1)
-}
-
-// NewParserWithQuantities creates a Parser configured with the cluster's parser
-// replica count (upstreams for stagesync when each replica owns an exclusive queue)
-// and results_q1 replica count for deterministic Q1 routing.
-func NewParserWithQuantities(queues [ClassCount]middleware.Middleware, control middleware.Middleware, replicaID, parserQuantity, resultsQ1Quantity int) *Parser {
-	if parserQuantity <= 0 {
-		parserQuantity = 1
-	}
+func New(queues [ClassCount]middleware.Middleware, finals Finals, dir string, replicaID, parserQuantity, resultsQ1Quantity, resultsQ2Quantity int) (*Parser, error) {
 	if resultsQ1Quantity <= 0 {
 		resultsQ1Quantity = 1
 	}
-	dir := state.ResolveDir("parser", replicaID)
-	tracker, err := stagesync.NewPersistent(replicaID, parserQuantity, filepath.Join(dir, "tracker"), stagesync.DefaultFlushEvery)
-	if err != nil {
-		slog.Error("failed to load stagesync state, starting fresh", "err", err)
-		tracker = stagesync.New(replicaID, parserQuantity)
+	if resultsQ2Quantity <= 0 {
+		resultsQ2Quantity = 1
 	}
-	countsStore := state.NewClientStore[classCounts](filepath.Join(dir, "counts"), encodeClassCounts, decodeClassCounts)
-	counts := make(map[string]*classCounts)
-	if loaded, err := countsStore.LoadAll(); err == nil {
-		for cid, val := range loaded {
-			v := val
-			counts[cid] = &v
-		}
-		if len(counts) > 0 {
-			slog.Info("recovered parser counts from disk", "clients", len(counts))
-		}
+	if finals.SumQ5.Quantity <= 0 {
+		finals.SumQ5.Quantity = 1
 	}
-	aborted, err := state.NewExpiringSet(filepath.Join(dir, "aborted_clients.bin"), state.DefaultEntryTTL)
-	if err != nil {
-		slog.Error("failed to load aborted clients set, using in-memory", "err", err)
-		aborted, _ = state.NewExpiringSet("", state.DefaultEntryTTL)
+	if finals.FilterQ5.Quantity <= 0 {
+		finals.FilterQ5.Quantity = 1
 	}
-	return &Parser{
+	p := &Parser{
 		queues:            queues,
-		control:           control,
-		tracker:           tracker,
-		countsStore:       countsStore,
-		aborted:           aborted,
+		finals:            finals,
 		replicaID:         replicaID,
 		resultsQ1Quantity: resultsQ1Quantity,
-		counts:            counts,
+		resultsQ2Quantity: resultsQ2Quantity,
+		counts:            make(map[string]*sentCounts),
 	}
+
+	log, err := batchlog.Open(dir, gatewayUpstreams, parserQuantity, p.replay)
+
+	if err != nil {
+		return nil, fmt.Errorf("opening batchlog: %w", err)
+	}
+
+	p.log = log
+	return p, nil
 }
 
 func (p *Parser) Run(input middleware.Middleware) error {
-	defer p.flushState()
-	shutdown.StopConsumingOnSignal(input)
-	shutdown.StopConsumingOnSignal(p.control)
-
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		if err := p.control.StartConsuming(p.handleControlMessage); err != nil {
-			slog.Error("while consuming control exchange", "err", err)
+	defer func() {
+		if err := p.log.Close(); err != nil {
+			slog.Error("while closing batchlog", "err", err)
 		}
-	})
-
-	err := input.StartConsuming(p.handleMessage)
-
-	if stopErr := p.control.StopConsuming(); stopErr != nil {
-		slog.Error("while stopping control consumer", "err", stopErr)
-	}
-	wg.Wait()
-	return err
+	}()
+	shutdown.StopConsumingOnSignal(input)
+	return input.StartConsuming(p.handleMessage)
 }
 
 func (p *Parser) handleMessage(msg middleware.Message, ack func(), nack func()) {
-	if err := p.process(msg); err != nil {
+	err := p.process(msg)
+	switch {
+	case err == nil:
+		ack()
+	case errors.Is(err, inner.ErrMalformed):
+		slog.Error("malformed message, dropping", "err", err)
+		ack()
+	default:
 		slog.Error("processing message, will be requeued", "err", err)
 		nack()
-		return
 	}
-	ack()
 }
 
+// publish first and save after: so redelivery publishes again if something fails
 func (p *Parser) process(msg middleware.Message) error {
 	if inner.MessageType(&msg) == inner.MsgClientAbort {
 		clientID, err := inner.DeserializeClientAbort(&msg)
 		if err != nil {
-			return fmt.Errorf("deserializing ClientAbort: %w", err)
+			return fmt.Errorf("%w: deserializing ClientAbort: %w", inner.ErrMalformed, err)
 		}
+
 		return p.abortClient(clientID)
 	}
 
-	clientID, articles, isEOF, expected, sourceID, seqNum, err := inner.DeserializeArticlesBatchWithSeq(&msg)
+	clientID, articles, isEOF, expected, sourceID, k, err := inner.DeserializeArticlesBatchWithSeq(&msg)
 	if err != nil {
-		return fmt.Errorf("deserializing articles batch: %w", err)
+		return fmt.Errorf("%w: deserializing articles batch: %w", inner.ErrMalformed, err)
 	}
-	if p.aborted != nil && p.aborted.Has(clientID) {
-		return nil
-	}
+
+	var res batchlog.Result
 
 	if isEOF {
 		slog.Info("upstream EOF received", "client", clientID, "source", sourceID, "expected", expected)
-		res := p.tracker.RecordUpstreamEOF(clientID, sourceID, expected)
-		return p.act(clientID, res)
-	}
 
-	if err := p.publishGroups(clientID, seqNum, articles); err != nil {
-		return err
-	}
-	// count the batch only after its groups were published, so a closed client
-	// implies every replica already published everything it consumed
-	res := p.tracker.RecordData(clientID)
-	return p.act(clientID, res)
-}
+		res, err = p.log.SentCount(clientID, sourceID, expected)
+		if err != nil {
+			return fmt.Errorf("saving EOF of client %s: %w", clientID, err)
+		}
+	} else {
+		groups := groupByClass(articles)
 
-// publishGroups classifies the batch and publishes one message per non-empty
-// query class, each in its own goroutine so the queues are fed in parallel.
-func (p *Parser) publishGroups(clientID string, seqNum uint32, articles []model.Article) error {
-	groups := groupByClass(articles)
+		if err := p.publishGroups(clientID, k, groups); err != nil {
+			return err
+		}
 
-	// count before publishing so the counts are visible as soon as the
-	// messages could be consumed downstream
-	p.mu.Lock()
-	c, ok := p.counts[clientID]
-	if !ok {
-		c = &classCounts{}
-		p.counts[clientID] = c
-	}
-	for class := range ClassCount {
-		if len(groups[class]) > 0 {
-			c.add(class)
+		mask := maskOf(groups)
+
+		res, err = p.log.Batch(clientID, k, encodeEffect(k, mask))
+		if err != nil {
+			return fmt.Errorf("saving batch %d of client %s: %w", k, clientID, err)
+		}
+		if !res.Duplicate {
+			p.count(clientID, k, mask)
 		}
 	}
-	if c.dirty >= stagesync.DefaultFlushEvery {
-		_ = p.countsStore.Save(clientID, *c)
-		c.dirty = 0
-	}
-	p.mu.Unlock()
+	return p.closeIfComplete(clientID, res)
+}
 
-	var wg sync.WaitGroup
-	errs := make(chan error, ClassCount)
+// the effect of batch k: k and a bit per class that had data
+func encodeEffect(k uint32, mask byte) []byte {
+	w := binio.NewWriter()
+	w.WriteUint32(k)
+	w.WriteUint8(mask)
+	return w.Bytes()
+}
+
+// one bit per class that has articles: bit 0 Q1, bit 1 Bio, bit 2 Abstract
+func maskOf(groups [ClassCount][]model.Article) byte {
+	var mask byte
 	for class := range ClassCount {
-		group := groups[class]
+		if len(groups[class]) > 0 {
+			mask |= 1 << class
+		}
+	}
+	return mask
+}
+
+// rebuilds the counts from the log when the node starts
+func (p *Parser) replay(clientID string, effect []byte) {
+	r := binio.NewReader(effect)
+	k := r.ReadUint32()
+	mask := r.ReadUint8()
+	if err := r.Err(); err != nil {
+		slog.Error("corrupt parser effect, skipping", "client", clientID, "err", err)
+		return
+	}
+	p.count(clientID, k, mask)
+}
+
+// adds batch k to the counts of every destination that got data
+func (p *Parser) count(clientID string, k uint32, mask byte) {
+	m := p.sentCountsOf(clientID)
+	if mask&(1<<classQ1) != 0 {
+		m.Q1[shard.Replica(k, p.resultsQ1Quantity)-1]++
+	}
+	if mask&(1<<classBio) != 0 {
+		m.Bio[shard.Replica(k, p.resultsQ2Quantity)-1]++
+	}
+	if mask&(1<<classAbstract) != 0 {
+		m.Abstract++
+		m.SumQ5[shard.Replica(k, p.finals.SumQ5.Quantity)-1]++
+		m.FilterQ5[shard.Replica(k, p.finals.FilterQ5.Quantity)-1]++
+	}
+}
+
+func (p *Parser) sentCountsOf(clientID string) *sentCounts {
+	m, ok := p.counts[clientID]
+	if !ok {
+		m = &sentCounts{Q1: make([]uint32, p.resultsQ1Quantity), Bio: make([]uint32, p.resultsQ2Quantity), SumQ5: make([]uint32, p.finals.SumQ5.Quantity), FilterQ5: make([]uint32, p.finals.FilterQ5.Quantity)}
+		p.counts[clientID] = m
+	}
+	return m
+}
+
+// publishes every class that has data, in parallel: each send waits for its
+// confirm, so this way the batch waits for the slowest one, not for the sum
+func (p *Parser) publishGroups(clientID string, k uint32, groups [ClassCount][]model.Article) error {
+	var wg sync.WaitGroup
+	var errs [ClassCount]error
+
+	for class, group := range groups {
 		if len(group) == 0 {
 			continue
 		}
-		wg.Add(1)
-		go func(class articleClass, group []model.Article) {
-			defer wg.Done()
-			batch, err := inner.SerializeParsedArticlesBatchWithSeq(clientID, p.replicaID, seqNum, group, false)
-			if err != nil {
-				errs <- fmt.Errorf("serializing %s batch: %w", class, err)
-				return
-			}
-			if class == classQ1 {
-				target := 1
-				if p.resultsQ1Quantity > 1 && seqNum > 0 {
-					target = int((seqNum-1)%uint32(p.resultsQ1Quantity)) + 1
-				}
-				if err := p.queues[class].SendWithKey(*batch, strconv.Itoa(target)); err != nil {
-					errs <- fmt.Errorf("publishing %s batch: %w", class, err)
-				}
-				return
-			}
-			if err := p.queues[class].Send(*batch); err != nil {
-				errs <- fmt.Errorf("publishing %s batch: %w", class, err)
-			}
-		}(class, group)
+		wg.Go(func() {
+			errs[class] = p.publishClass(clientID, k, articleClass(class), group)
+		})
 	}
 	wg.Wait()
-	close(errs)
-	for err := range errs {
-		return err
-	}
+	return errors.Join(errs[:]...)
+}
 
-	slog.Debug("batch published", "client", clientID, "articles", len(articles))
+// sends batch k of one class to its queue
+func (p *Parser) publishClass(clientID string, k uint32, class articleClass, group []model.Article) error {
+	batch, err := inner.SerializeParsedArticlesBatchWithSeq(clientID, p.replicaID, k, group, false)
+	if err != nil {
+		return fmt.Errorf("serializing %s batch: %w", class, err)
+	}
+	if err := p.queues[class].SendWithKey(*batch, p.routingKey(class, k)); err != nil {
+		return fmt.Errorf("publishing %s batch: %w", class, err)
+	}
 	return nil
 }
 
-func (p *Parser) handleControlMessage(msg middleware.Message, ack func(), nack func()) {
-	clientID, replicaID, received, eofs, expected, err := inner.DeserializeStageEOF(&msg)
-	if err != nil {
-		slog.Error("while deserializing report", "err", err)
-		ack()
-		return
+func (p *Parser) routingKey(class articleClass, k uint32) string {
+	if class == classQ1 {
+		return strconv.Itoa(shard.Replica(k, p.resultsQ1Quantity))
 	}
-	slog.Debug("report received", "client", clientID, "origin", replicaID, "received", received, "eofs", eofs, "expected", expected)
-
-	res := p.tracker.HandleReport(clientID, stagesync.Report{ReplicaID: replicaID, Received: received, Eofs: eofs, Expected: expected})
-	if err := p.act(clientID, res); err != nil {
-		slog.Error("while handling report", "err", err)
-		nack()
-		return
-	}
-	ack()
+	return ""
 }
 
-// act publishes the report broadcast and, when the tracker closed the client,
-// this replica's closure message in every query queue: a ParsedEOF with the
-// replica id and the per-class batch counts, so every downstream stage can
-// tell the parser replicas apart when counting closure EOFs.
-func (p *Parser) act(clientID string, res stagesync.Result) error {
-	if res.Broadcast != nil {
-		if err := p.publishReport(clientID, res.Broadcast); err != nil {
+// once every k of the client arrived: a ParsedEOF to each query replica
+// with what it got from this replica
+func (p *Parser) closeIfComplete(clientID string, res batchlog.Result) error {
+	if !res.Complete {
+		return nil
+	}
+	m := p.sentCountsOf(clientID)
+	slog.Info("client complete, publishing ParsedEOF", "client", clientID, "q1", m.Q1, "bio", m.Bio, "abstract", m.Abstract, "sum_q5", m.SumQ5, "filter_q5", m.FilterQ5)
+
+	err := p.sendPerReplica(p.queues[classQ1], m.Q1, func(n uint32) (*middleware.Message, error) {
+		return inner.SerializeParsedEOF(clientID, p.replicaID, n, 0, 0)
+	})
+	if err != nil {
+		return fmt.Errorf("publishing q1 ParsedEOF: %w", err)
+	}
+	err = p.sendPerReplica(p.finals.ResultsQ2, m.Bio, func(n uint32) (*middleware.Message, error) {
+		return inner.SerializeParsedEOF(clientID, p.replicaID, 0, n, 0)
+	})
+	if err != nil {
+		return fmt.Errorf("publishing bio ParsedEOF: %w", err)
+	}
+	if err := p.sendToPartitions(p.finals.WordsSharedQ3, clientID, m.Abstract); err != nil {
+		return fmt.Errorf("publishing Q3 ParsedEOF: %w", err)
+	}
+	if err := p.sendToPartitions(p.finals.Top20Q4, clientID, m.Abstract); err != nil {
+		return fmt.Errorf("publishing Q4 ParsedEOF: %w", err)
+	}
+
+	err = p.sendPerReplica(p.finals.SumQ5.EOFExchange, m.SumQ5, func(n uint32) (*middleware.Message, error) {
+		return inner.SerializeParsedEOF(clientID, p.replicaID, 0, 0, n)
+	})
+	if err != nil {
+		return fmt.Errorf("publishing sum_q5 ParsedEOF: %w", err)
+	}
+	err = p.sendPerReplica(p.finals.FilterQ5.EOFExchange, m.FilterQ5, func(n uint32) (*middleware.Message, error) {
+		return inner.SerializeParsedEOF(clientID, p.replicaID, 0, 0, n)
+	})
+	if err != nil {
+		return fmt.Errorf("publishing filter_q5 ParsedEOF: %w", err)
+	}
+
+	if err := p.log.Finish(clientID); err != nil {
+		return err
+	}
+	delete(p.counts, clientID)
+	return nil
+}
+
+// one ParsedEOF per replica j of a final node, with what it got (counts[j-1]),
+// routed by j
+func (p *Parser) sendPerReplica(queue middleware.Middleware, counts []uint32, eof func(n uint32) (*middleware.Message, error)) error {
+	for j, n := range counts {
+		msg, err := eof(n)
+		if err != nil {
+			return err
+		}
+		if err := queue.SendWithKey(*msg, strconv.Itoa(j+1)); err != nil {
 			return err
 		}
 	}
-	if !res.Closed {
-		return nil
-	}
-
-	p.mu.Lock()
-	c := p.counts[clientID]
-	delete(p.counts, clientID)
-	p.mu.Unlock()
-	if c == nil {
-		c = &classCounts{}
-	}
-
-	slog.Info("client closed, publishing closure", "client", clientID, "q1", c.get(classQ1), "bio", c.get(classBio), "abstract", c.get(classAbstract))
-
-	closures := make([]func() error, 0, ClassCount)
-	for class := range ClassCount {
-		closures = append(closures, func() error {
-			msg, err := inner.SerializeParsedEOF(clientID, p.replicaID, c.Q1, c.Bio, c.Abstract)
-			if err != nil {
-				return fmt.Errorf("serializing %s closure: %w", class, err)
-			}
-			if err := p.queues[class].SendWithKey(*msg, "1"); err != nil {
-				return fmt.Errorf("publishing %s closure: %w", class, err)
-			}
-			return nil
-		})
-	}
-
-	var wg sync.WaitGroup
-	errs := make(chan error, len(closures))
-	for _, closure := range closures {
-		wg.Add(1)
-		go func(closure func() error) {
-			defer wg.Done()
-			if err := closure(); err != nil {
-				errs <- err
-			}
-		}(closure)
-	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		return err
-	}
-
-	_ = p.countsStore.Drop(clientID)
-	p.tracker.Finish(clientID)
 	return nil
 }
 
-func (p *Parser) abortClient(clientID string) error {
-	if p.aborted != nil && !p.aborted.Add(clientID) {
-		return nil
+// every partition gets the total
+func (p *Parser) sendToPartitions(parts Partitions, clientID string, abstract uint32) error {
+	msg, err := inner.SerializeParsedEOF(clientID, p.replicaID, 0, 0, abstract)
+	if err != nil {
+		return err
 	}
-	slog.Info("aborting client in parser", "client", clientID)
+	for _, key := range parts.Keys {
+		if err := parts.EOFExchange.SendWithKey(*msg, key); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
-	p.mu.Lock()
-	delete(p.counts, clientID)
-	_ = p.countsStore.Drop(clientID)
-	p.mu.Unlock()
-	p.tracker.Drop(clientID)
+// forwards the abort to every destination and finishes the client. forwarding
+// first: if it dies before Finish the redelivery forwards it again, and below
+// the tombstone drops the copy
+func (p *Parser) abortClient(clientID string) error {
+	slog.Info("aborting client in parser", "client", clientID)
 
 	abortMsg, err := inner.SerializeClientAbort(clientID)
 	if err != nil {
@@ -386,36 +385,18 @@ func (p *Parser) abortClient(clientID string) error {
 	if err := p.queues[classBio].SendWithKey(*abortMsg, "1"); err != nil {
 		return err
 	}
-	return p.queues[classAbstract].SendWithKey(*abortMsg, "1")
-}
-
-func (p *Parser) flushState() {
-	p.mu.Lock()
-	for cid, c := range p.counts {
-		if c.dirty == 0 {
-			continue
-		}
-		if err := p.countsStore.Save(cid, *c); err != nil {
-			slog.Error("while saving parser counts", "client", cid, "err", err)
-		}
-		c.dirty = 0
-	}
-	p.mu.Unlock()
-	if err := p.tracker.Flush(); err != nil {
-		slog.Error("while flushing tracker state", "err", err)
-	}
-}
-
-func (p *Parser) publishReport(clientID string, r *stagesync.Report) error {
-	msg, err := inner.SerializeStageEOF(clientID, r.ReplicaID, r.Received, r.Eofs, r.Expected)
-	if err != nil {
+	if err := p.queues[classAbstract].SendWithKey(*abortMsg, "1"); err != nil {
 		return err
 	}
-	return p.control.SendWithKey(*msg, ControlEOFKey)
+
+	if err := p.log.Finish(clientID); err != nil {
+		return err
+	}
+	delete(p.counts, clientID)
+	return nil
 }
 
-// classesOf returns every query class the article qualifies for; the parser
-// publishes it to each corresponding queue.
+// classesOf returns every query class the article qualifies for
 func classesOf(article model.Article) []articleClass {
 	pre2021 := modifiedBefore2021(article.DateModified)
 	var classes []articleClass
@@ -431,8 +412,7 @@ func classesOf(article model.Article) []articleClass {
 	return classes
 }
 
-// project returns a copy of the article with only the fields the given query
-// class consumes. Sections never leaves the parser: it only drives routing.
+// project returns a copy of the article with only the fields each query consumes
 func project(class articleClass, article model.Article) model.Article {
 	switch class {
 	case classQ1:

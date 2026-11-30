@@ -1,242 +1,218 @@
 package sum
 
 import (
-	"sync"
 	"testing"
+
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/middleware/middlewaretest"
 )
 
-func countWordsBatch(t *testing.T, clientId string, wordCounts ...uint32) middleware.Message {
+// what count_words sends for batch k: words and articles before 2021
+func countWordsSum(t *testing.T, clientId string, k uint32, words, articles int64) middleware.Message {
 	t.Helper()
-	var batchSum int64
-	for _, count := range wordCounts {
-		batchSum += int64(count)
-	}
-	msg, err := inner.SerializeCountWordsSum(clientId, 1, batchSum, int64(len(wordCounts)), false, 0)
+	msg, err := inner.SerializeCountWordsSumWithSeq(clientId, 1, k, words, articles, false, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return *msg
 }
 
-func countWordsEOF(t *testing.T, clientId string, expected uint32) middleware.Message {
+// what parser replica sent to this replica
+func parsedEOF(t *testing.T, clientId string, parser int, abstract uint32) middleware.Message {
 	t.Helper()
-	msg, err := inner.SerializeCountWordsSum(clientId, 1, 0, 0, true, expected)
+	msg, err := inner.SerializeParsedEOF(clientId, parser, 0, 0, abstract)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return *msg
 }
 
-func createSum(t *testing.T, id int, joinQuantity int, countWordsQuantity int, join *middlewaretest.FakeMiddleware) (*Sum, *middlewaretest.FakeMiddleware, *middlewaretest.FakeMiddleware) {
+func abort(t *testing.T, clientId string) middleware.Message {
 	t.Helper()
-	input := middlewaretest.New()
-	control := middlewaretest.New()
-	sum := NewSum(SumConfig{
-		Id:                 id,
-		SumPrefix:          "sum",
-		JoinQuantity:       joinQuantity,
-		JoinPrefix:         "agg",
-		CountWordsQuantity: countWordsQuantity,
-	}, input, control, join)
-	return sum, input, control
-}
-
-func Test2SumsReceiveBatchesAndSendToJoin(t *testing.T) {
-	join := middlewaretest.New()
-
-	sum, input, control := createSum(t, 1, 1, 1, join)
-
-	sum2, input2, control2 := createSum(t, 2, 1, 1, join)
-	control.Subscribe(control2)
-	control.Subscribe(control)
-	control2.Subscribe(control)
-	control2.Subscribe(control2)
-
-	var wg sync.WaitGroup
-	for _, s := range []*Sum{sum, sum2} {
-		wg.Add(1)
-		go func(s *Sum) {
-			defer wg.Done()
-			if err := s.Run(); err != nil {
-				t.Errorf("run: %v", err)
-			}
-		}(s)
-	}
-
-	t.Cleanup(func() {
-		input.StopConsuming()
-		input2.StopConsuming()
-		wg.Wait()
-	})
-
-	input.Deliver(countWordsBatch(t, "c1", 3, 5, 2))
-	input2.Deliver(countWordsBatch(t, "c1", 3, 4))
-
-	input.Deliver(countWordsEOF(t, "c1", 2))
-	middlewaretest.WaitForSent(t, control, 1)
-	middlewaretest.WaitForSent(t, control2, 1)
-
-	middlewaretest.WaitForSent(t, join, 2)
-	expected := []struct {
-		clientId string
-		sum      int
-		n        int
-	}{
-		{"c1", 17, 5},
-	}
-
-	join_sent := join.GetSent()
-	sumTotal := 0
-	nTotal := 0
-	clientId := ""
-	for i := range join_sent {
-		sent := join_sent[i]
-
-		Id, _, sum, n, err := inner.DeserializeSumQ5Partial(&sent.Msg)
-		if err != nil {
-			t.Fatalf("sent[%d]: %v", i, err)
-		}
-		sumTotal += int(sum)
-		nTotal += int(n)
-		clientId = Id
-	}
-
-	if sumTotal != expected[0].sum || nTotal != expected[0].n || clientId != expected[0].clientId {
-		t.Fatalf("Expected sum %d and n %d, got sum %d and n %d", expected[0].sum, expected[0].n, sumTotal, nTotal)
-	}
-}
-
-type clientTotal struct {
-	sum      int64
-	n        int64
-	replicas map[int]bool
-}
-
-func Test3SumsInterleaveClientEOFsAcross2Joins(t *testing.T) {
-	join := middlewaretest.New()
-
-	var sums []*Sum
-	var inputs, controls []*middlewaretest.FakeMiddleware
-	for id := 1; id <= 3; id++ {
-		sum, input, control := createSum(t, id, 2, 2, join)
-		sums = append(sums, sum)
-		inputs = append(inputs, input)
-		controls = append(controls, control)
-	}
-	for _, control := range controls {
-		for _, other := range controls {
-			control.Subscribe(other)
-		}
-	}
-
-	var wg sync.WaitGroup
-	for _, s := range sums {
-		wg.Add(1)
-		go func(s *Sum) {
-			defer wg.Done()
-			if err := s.Run(); err != nil {
-				t.Errorf("run: %v", err)
-			}
-		}(s)
-	}
-
-	t.Cleanup(func() {
-		for _, input := range inputs {
-			input.StopConsuming()
-		}
-		wg.Wait()
-	})
-
-	// c1: A sends 2 batches and B sends 1 -> sum 13, n 4
-	// c2: A sends 1 batch and B sends 2 -> sum 21, n 6
-	inputs[0].Deliver(countWordsBatch(t, "c1", 3, 5))
-	inputs[1].Deliver(countWordsEOF(t, "c1", 2))
-	inputs[2].Deliver(countWordsBatch(t, "c2", 6, 1, 3))
-	inputs[0].Deliver(countWordsEOF(t, "c2", 1))
-	inputs[1].Deliver(countWordsBatch(t, "c2", 2, 2))
-	inputs[2].Deliver(countWordsEOF(t, "c1", 1))
-	inputs[0].Deliver(countWordsBatch(t, "c2", 7))
-	inputs[1].Deliver(countWordsBatch(t, "c1", 4))
-	inputs[2].Deliver(countWordsBatch(t, "c1", 1))
-	inputs[1].Deliver(countWordsEOF(t, "c2", 2))
-
-	sent := middlewaretest.WaitForSent(t, join, 6)
-	if len(sent) != 6 {
-		t.Fatalf("expected 6 partials sent to joins, got %d", len(sent))
-	}
-
-	// routing by hash: c1 goes to agg_2 and c2 to agg_1
-	expectedKeys := map[string]string{"c1": "agg_2", "c2": "agg_1"}
-	totals := map[string]*clientTotal{}
-	for i, s := range sent {
-		clientId, replicaId, sum, n, err := inner.DeserializeSumQ5Partial(&s.Msg)
-		if err != nil {
-			t.Fatalf("sent[%d]: %v", i, err)
-		}
-		if s.Key != expectedKeys[clientId] {
-			t.Errorf("%s: expected key %s, got %s", clientId, expectedKeys[clientId], s.Key)
-		}
-
-		total, ok := totals[clientId]
-		if !ok {
-			total = &clientTotal{replicas: map[int]bool{}}
-			totals[clientId] = total
-		}
-		total.sum += sum
-		total.n += n
-		total.replicas[replicaId] = true
-	}
-
-	expected := map[string]clientTotal{
-		"c1": {sum: 13, n: 4},
-		"c2": {sum: 21, n: 6},
-	}
-	for clientId, want := range expected {
-		got, ok := totals[clientId]
-		if !ok {
-			t.Fatalf("%s: no partials sent", clientId)
-		}
-		if len(got.replicas) != 3 {
-			t.Errorf("%s: expected one partial from each of the 3 sums, got %v", clientId, got.replicas)
-		}
-		if got.sum != want.sum || got.n != want.n {
-			t.Errorf("%s: expected sum %d and n %d, got sum %d and n %d", clientId, want.sum, want.n, got.sum, got.n)
-		}
-	}
-}
-
-func TestSumRequeuesEOFWhenReportFailsAndCountsItOnce(t *testing.T) {
-	join := middlewaretest.New()
-	sum, input, control := createSum(t, 1, 1, 1, join)
-	control.Subscribe(control)
-	control.FailSends(1)
-
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		if err := sum.Run(); err != nil {
-			t.Errorf("run: %v", err)
-		}
-	}()
-
-	t.Cleanup(func() {
-		input.StopConsuming()
-		wg.Wait()
-	})
-
-	input.Deliver(countWordsBatch(t, "c1", 3, 5))
-	input.Deliver(countWordsEOF(t, "c1", 1))
-
-	sent := middlewaretest.WaitForSent(t, join, 1)
-	_, _, total, n, err := inner.DeserializeSumQ5Partial(&sent[0].Msg)
+	msg, err := inner.SerializeClientAbort(clientId)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if total != 8 || n != 2 {
-		t.Errorf("expected sum 8 and n 2, got sum %d and n %d", total, n)
+	return *msg
+}
+
+// replica 1 of 1, with 1 joiner, whose log lives in dir
+func config(dir string, parsers int) SumConfig {
+	return SumConfig{Id: 1, SumQuantity: 1, ParserQuantity: parsers, JoinQuantity: 1, JoinPrefix: "agg", StateDir: dir}
+}
+
+func newSum(t *testing.T, c SumConfig, join middleware.Middleware) *Sum {
+	t.Helper()
+	sum, err := NewSum(c, middlewaretest.New(), join)
+	if err != nil {
+		t.Fatalf("NewSum: %v", err)
+	}
+	t.Cleanup(func() { _ = sum.log.Close() })
+	return sum
+}
+
+func process(t *testing.T, sum *Sum, msgs ...middleware.Message) {
+	t.Helper()
+	for _, msg := range msgs {
+		if err := sum.process(msg); err != nil {
+			t.Fatalf("process: %v", err)
+		}
+	}
+}
+
+type sentPartial struct {
+	key      string
+	clientId string
+	replica  int
+	sum, n   int64
+}
+
+func partials(t *testing.T, join *middlewaretest.FakeMiddleware) []sentPartial {
+	t.Helper()
+	var got []sentPartial
+	for _, s := range join.GetSent() {
+		if inner.MessageType(&s.Msg) != inner.MsgSumQ5Partial {
+			continue
+		}
+		clientId, replica, sum, n, err := inner.DeserializeSumQ5Partial(&s.Msg)
+		if err != nil {
+			t.Fatalf("deserializing partial: %v", err)
+		}
+		got = append(got, sentPartial{s.Key, clientId, replica, sum, n})
+	}
+	return got
+}
+
+func TestSumSendsTheSumOfEveryBatch(t *testing.T) {
+	join := middlewaretest.New()
+	sum := newSum(t, config(t.TempDir(), 1), join)
+
+	process(t, sum, countWordsSum(t, "c1", 1, 10, 2), countWordsSum(t, "c1", 2, 5, 1), parsedEOF(t, "c1", 1, 2))
+
+	got := partials(t, join)
+	if len(got) != 1 || got[0] != (sentPartial{"agg_1", "c1", 1, 15, 3}) {
+		t.Errorf("partials = %+v, want c1 with sum 15 and n 3", got)
+	}
+}
+
+func TestSumWaitsForTheParsedEOFOfEveryParser(t *testing.T) {
+	join := middlewaretest.New()
+	sum := newSum(t, config(t.TempDir(), 2), join)
+
+	process(t, sum, countWordsSum(t, "c1", 1, 10, 2), parsedEOF(t, "c1", 1, 1))
+	if got := partials(t, join); len(got) != 0 {
+		t.Fatalf("sent %+v before parser 2's ParsedEOF", got)
+	}
+
+	process(t, sum, parsedEOF(t, "c1", 2, 0))
+	if got := partials(t, join); len(got) != 1 {
+		t.Errorf("partials = %+v, want one after both ParsedEOF", got)
+	}
+}
+
+func TestSumWaitsForBatchesThatArriveAfterTheEOF(t *testing.T) {
+	join := middlewaretest.New()
+	sum := newSum(t, config(t.TempDir(), 1), join)
+
+	process(t, sum, parsedEOF(t, "c1", 1, 1))
+	if got := partials(t, join); len(got) != 0 {
+		t.Fatalf("sent %+v before the batch", got)
+	}
+
+	process(t, sum, countWordsSum(t, "c1", 1, 10, 2))
+	if got := partials(t, join); len(got) != 1 || got[0].sum != 10 {
+		t.Errorf("partials = %+v, want sum 10", got)
+	}
+}
+
+func TestSumCountsARepeatedBatchOnce(t *testing.T) {
+	join := middlewaretest.New()
+	sum := newSum(t, config(t.TempDir(), 1), join)
+
+	process(t, sum, countWordsSum(t, "c1", 1, 10, 2), countWordsSum(t, "c1", 1, 10, 2), countWordsSum(t, "c1", 2, 5, 1), parsedEOF(t, "c1", 1, 2))
+
+	if got := partials(t, join); len(got) != 1 || got[0].sum != 15 || got[0].n != 3 {
+		t.Errorf("partials = %+v, want sum 15 and n 3", got)
+	}
+}
+
+// a batch redelivered after the client closed does not send the partial again
+func TestSumIgnoresMessagesOfAFinishedClient(t *testing.T) {
+	join := middlewaretest.New()
+	sum := newSum(t, config(t.TempDir(), 1), join)
+
+	process(t, sum, countWordsSum(t, "c1", 1, 10, 2), parsedEOF(t, "c1", 1, 1))
+	process(t, sum, countWordsSum(t, "c1", 1, 10, 2), parsedEOF(t, "c1", 1, 1))
+
+	if got := partials(t, join); len(got) != 1 {
+		t.Errorf("partials = %+v, want one", got)
+	}
+}
+
+// replica 2 of 2 gets batch 2 and 4: it closes with them
+func TestSumReplicaClosesWithItsOwnBatches(t *testing.T) {
+	join := middlewaretest.New()
+	c := config(t.TempDir(), 1)
+	c.Id, c.SumQuantity = 2, 2
+	sum := newSum(t, c, join)
+
+	process(t, sum, countWordsSum(t, "c1", 2, 10, 2), countWordsSum(t, "c1", 4, 5, 1), parsedEOF(t, "c1", 1, 2))
+
+	if got := partials(t, join); len(got) != 1 || got[0] != (sentPartial{"agg_1", "c1", 2, 15, 3}) {
+		t.Errorf("partials = %+v, want replica 2 with sum 15 and n 3", got)
+	}
+}
+
+func TestSumSurvivesARestart(t *testing.T) {
+	dir := t.TempDir()
+	first := newSum(t, config(dir, 1), middlewaretest.New())
+	process(t, first, countWordsSum(t, "c1", 1, 10, 2))
+	_ = first.log.Close()
+
+	join := middlewaretest.New()
+	second := newSum(t, config(dir, 1), join)
+	process(t, second, countWordsSum(t, "c1", 2, 5, 1), parsedEOF(t, "c1", 1, 2))
+
+	if got := partials(t, join); len(got) != 1 || got[0].sum != 15 || got[0].n != 3 {
+		t.Errorf("partials = %+v, want sum 15 and n 3 after the restart", got)
+	}
+}
+
+func TestSumAbortIsForwardedToEveryJoinAndDropsTheClient(t *testing.T) {
+	join := middlewaretest.New()
+	c := config(t.TempDir(), 1)
+	c.JoinQuantity = 2
+	sum := newSum(t, c, join)
+
+	process(t, sum, countWordsSum(t, "c1", 1, 10, 2), abort(t, "c1"), parsedEOF(t, "c1", 1, 1))
+
+	sent := join.GetSent()
+	if len(sent) != 2 || sent[0].Key != "agg_1" || sent[1].Key != "agg_2" {
+		t.Fatalf("sent = %+v, want the abort to agg_1 and agg_2", sent)
+	}
+	if got := partials(t, join); len(got) != 0 {
+		t.Errorf("partials = %+v, want none after the abort", got)
+	}
+}
+
+// a message that cannot be read: it is acked and dropped instead
+// of being requeued forever
+func TestSumDropsMalformedMessages(t *testing.T) {
+	for name, body := range map[string]string{
+		"empty":           "",
+		"truncated batch": string([]byte{inner.MsgCountWordsSum, 0, 0}),
+		"truncated EOF":   string([]byte{inner.MsgParsedEOF, 0, 0}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			sum := newSum(t, config(t.TempDir(), 1), middlewaretest.New())
+			acked, nacked := false, false
+
+			sum.handleMessage(middleware.Message{Body: body}, func() { acked = true }, func() { nacked = true })
+
+			if !acked || nacked {
+				t.Errorf("acked = %v, nacked = %v; want acked and not requeued", acked, nacked)
+			}
+		})
 	}
 }

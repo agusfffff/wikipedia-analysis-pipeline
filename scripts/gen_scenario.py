@@ -12,12 +12,12 @@ Cada variable define cuantas instancias de ese nodo se crean; todas las
 etapas stateful reciben ademas la cantidad de sus productores upstream para
 la coordinacion de EOF (stagesync):
   - results_q1 espera PARSER_QUANTITY closure reports
-  - results_q2 espera PARSER_QUANTITY closure reports (reenviados por el downloader)
-  - sum_q4/split_words/count_words esperan PARSER_QUANTITY EOFs (los tokenizers
-    reenvian uno por parser) y los top20_reducer esperan SUM_Q4_QUANTITY
+  - results_q2 espera PARSER_QUANTITY closure reports (el parser los manda directo)
+  - los top20_reducer esperan PARSER_QUANTITY ParsedEOF (el parser los manda directo)
   - top20_joiner espera PARTITIONS_R parciales y reparte por TOP20_JOINER_QUANTITY
-  - sum_q5 espera COUNT_WORDS_QUANTITY EOFs y reparte entre AVG_JOINER_QUANTITY joiners
+  - sum_q5 espera PARSER_QUANTITY ParsedEOF (el parser los manda directo) y reparte entre AVG_JOINER_QUANTITY joiners
   - avg_joiner espera SUM_Q5_QUANTITY parciales
+  - filter_q5 espera PARSER_QUANTITY ParsedEOF (el parser los manda directo) y el promedio, y manda los resultados al gateway
 """
 
 import os
@@ -31,7 +31,6 @@ DEFAULTS = {
     "PARSER_QUANTITY": 1,
     "RESULTS_Q1_QUANTITY": 1,
     "RESULTS_Q2_QUANTITY": 1,
-    "RESULTS_Q5_QUANTITY": 1,
     "TOKENIZER_QUANTITY": 1,
     "IMAGES_DOWNLOADER_QUANTITY": 1,
     "SPLIT_WORDS_QUANTITY": 1,
@@ -49,7 +48,7 @@ DEFAULTS = {
     "CHAOS_INTERVAL": "15s",
     "CHAOS_INITIAL_DELAY": "10s",
     "CHAOS_COOLDOWN": "30s",
-    "CHAOS_SIGNAL": "SIGTERM",
+    "CHAOS_SIGNAL": "SIGKILL",
     "CHAOS_TARGETS": "",
     "CHAOS_EXCLUDE": "rabbitmq,client,chaos_monkey,watchdog",
     "WD_RECONNECT_INTERVAL": "1s",
@@ -276,9 +275,18 @@ def build_services(cfg):
             "Q1_QUEUE=q1_results",
             "Q2_QUEUE=Bio",
             "Q3_QUEUE=Abstract",
-            "CONTROL_EXCHANGE=parser_control",
+            "Q2_RESULTS_QUEUE=q2_results",
             f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             f"RESULTS_Q1_QUANTITY={cfg['RESULTS_Q1_QUANTITY']}",
+            f"RESULTS_Q2_QUANTITY={cfg['RESULTS_Q2_QUANTITY']}",
+            "SPLIT_WORDS_EXCHANGE=split_words",
+            f"PARTITIONS_R={cfg['PARTITIONS_R']}",
+            "TOP20_PREFIX=top20",
+            f"TOP20_AMOUNT={cfg['PARTITIONS_R']}",
+            "QUEUE_2020=2020",
+            f"SUM_Q5_QUANTITY={cfg['SUM_Q5_QUANTITY']}",
+            "QUEUE_2021=2021",
+            f"FILTER_Q5_QUANTITY={cfg['FILTER_Q5_QUANTITY']}",
             f"REPLICA_ID={i}",
         ])
 
@@ -286,7 +294,6 @@ def build_services(cfg):
         services[f"results_q1_{i}"] = node("results_q1", RABBIT_ENV + [
             "Q1_QUEUE=q1_results",
             "RESULTS_EXCHANGE=results",
-            "CONTROL_EXCHANGE=q1_control",
             f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             f"RESULTS_QUANTITY={cfg['RESULTS_Q1_QUANTITY']}",
             f"REPLICA_ID={i}",
@@ -320,7 +327,6 @@ def build_services(cfg):
         services[f"results_q2_{i}"] = node("results_q2", RABBIT_ENV + [
             "Q2_RESULTS_QUEUE=q2_results",
             "RESULTS_EXCHANGE=results",
-            "CONTROL_EXCHANGE=q2_control",
             f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             f"RESULTS_QUANTITY={cfg['RESULTS_Q2_QUANTITY']}",
             f"REPLICA_ID={i}",
@@ -331,7 +337,6 @@ def build_services(cfg):
             "WORDS_EXCHANGE=Words",
             "SPLIT_WORDS_EXCHANGE=split_words",
             f"PARTITIONS_R={cfg['PARTITIONS_R']}",
-            f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             f"REPLICA_ID={i}",
         ])
 
@@ -342,7 +347,7 @@ def build_services(cfg):
             f"PARTITIONS_R={r}",
             f"QUEUE_NAME=q3_{j}",
             "SPLIT_WORDS_EXCHANGE=split_words",
-            f"SPLIT_WORDS_AMOUNT={cfg['SPLIT_WORDS_QUANTITY']}",
+            f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             "RESULTS_EXCHANGE=results",
         ])
 
@@ -350,8 +355,6 @@ def build_services(cfg):
         services[f"sum_q4_{i}"] = node("sum_q4", RABBIT_ENV + [
             "WORDS_EXCHANGE=Words",
             "WORDS_QUEUE=words.sum_q4",
-            "SUM_PREFIX=sum_q4",
-            f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             "TOP20_PREFIX=top20",
             f"TOP20_AMOUNT={r}",
             f"REPLICA_ID={i}",
@@ -362,7 +365,7 @@ def build_services(cfg):
         services[f"top20_reducer_{j}"] = node("top20_reducer", RABBIT_ENV + [
             f"REPLICA_ID={j + 1}",
             "TOP20_PREFIX=top20",
-            f"SUM_AMOUNT={cfg['SUM_Q4_QUANTITY']}",
+            f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             "JOIN_PREFIX=top20_join",
             f"JOIN_AMOUNT={cfg['TOP20_JOINER_QUANTITY']}",
             "LOG_LEVEL=info",
@@ -383,8 +386,6 @@ def build_services(cfg):
             "WORDS_QUEUE=words.count_words",
             "QUEUE_2020=2020",
             "QUEUE_2021=2021",
-            "COUNT_WORDS_PREFIX=count_words",
-            f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             f"SUM_Q5_QUANTITY={cfg['SUM_Q5_QUANTITY']}",
             f"FILTER_Q5_QUANTITY={cfg['FILTER_Q5_QUANTITY']}",
             f"REPLICA_ID={i}",
@@ -395,9 +396,9 @@ def build_services(cfg):
         services[f"sum_q5_{i}"] = node("sum_q5", RABBIT_ENV + [
             "QUEUE_2020=2020",
             "JOIN_PREFIX=agg",
-            "SUM_PREFIX=sum_q5",
+            f"SUM_QUANTITY={cfg['SUM_Q5_QUANTITY']}",
             f"JOIN_QUANTITY={cfg['AVG_JOINER_QUANTITY']}",
-            f"COUNT_WORDS_QUANTITY={cfg['COUNT_WORDS_QUANTITY']}",
+            f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             "LOG_LEVEL=info",
             f"REPLICA_ID={i}",
         ])
@@ -415,22 +416,11 @@ def build_services(cfg):
         services[f"filter_q5_{i}"] = node("filter_q5", RABBIT_ENV + [
             "QUEUE_2021=2021",
             "PROMEDIO_EXCHANGE=promedio",
-            "Q5_QUEUE=q5_results",
-            "FILTER_PREFIX=filter_q5",
-            f"COUNT_WORDS_AMOUNT={cfg['COUNT_WORDS_QUANTITY']}",
-            f"RESULTS_Q5_QUANTITY={cfg['RESULTS_Q5_QUANTITY']}",
+            "RESULTS_EXCHANGE=results",
+            f"FILTER_QUANTITY={cfg['FILTER_Q5_QUANTITY']}",
+            f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             f"REPLICA_ID={i}",
             "LOG_LEVEL=info",
-        ])
-
-    for i in range(1, cfg["RESULTS_Q5_QUANTITY"] + 1):
-        services[f"results_q5_{i}"] = node("results_q5", RABBIT_ENV + [
-            "Q5_QUEUE=q5_results",
-            "RESULTS_EXCHANGE=results",
-            "CONTROL_EXCHANGE=q5_control",
-            f"FILTER_QUANTITY={cfg['FILTER_Q5_QUANTITY']}",
-            f"RESULTS_QUANTITY={cfg['RESULTS_Q5_QUANTITY']}",
-            f"REPLICA_ID={i}",
         ])
 
     # startup chain: nodes -> gateways -> router -> clients. A gateway starts

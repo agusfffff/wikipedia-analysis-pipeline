@@ -1,6 +1,8 @@
 package join
 
 import (
+	"errors"
+	"fmt"
 	"log/slog"
 	"path/filepath"
 	"tp-wikimedia/common/messageprotocol/inner"
@@ -43,20 +45,26 @@ type Join struct {
 	filtersExchange middleware.Middleware
 	sumQuantity     int
 	partialsStore   *state.ClientStore[partial]
-	aborted         *state.ExpiringSet
+	finished        *state.ExpiringSet // average sent or aborted: a late partial is dropped
 	clientPartials  map[string]*partial
 }
 
 func NewJoin(config JoinConfig, inputExchange, filtersExchange middleware.Middleware) *Join {
 	dir := state.ResolveDir("avg_joiner", config.Id)
-	partialsStore := state.NewClientStore[partial](filepath.Join(dir, "partials"), encodePartial, decodePartial)
-	aborted, err := state.NewExpiringSet(filepath.Join(dir, "aborted_clients.bin"), state.DefaultEntryTTL)
+	partialsStore := state.NewClientStore(filepath.Join(dir, "partials"), encodePartial, decodePartial)
+	finished, err := state.NewExpiringSet(filepath.Join(dir, "finished_clients.bin"), state.DefaultEntryTTL)
 	if err != nil {
-		aborted, _ = state.NewExpiringSet("", state.DefaultEntryTTL)
+		finished, _ = state.NewExpiringSet("", state.DefaultEntryTTL)
 	}
+
 	clientPartials := make(map[string]*partial)
 	if loaded, err := partialsStore.LoadAll(); err == nil {
 		for cid, snap := range loaded {
+			// died before between the tombstone and dropping them
+			if finished.Has(cid) {
+				_ = partialsStore.Drop(cid)
+				continue
+			}
 			s := snap
 			if s.Replicas == nil {
 				s.Replicas = make(map[int]bool)
@@ -72,7 +80,7 @@ func NewJoin(config JoinConfig, inputExchange, filtersExchange middleware.Middle
 		filtersExchange: filtersExchange,
 		sumQuantity:     config.SumQuantity,
 		partialsStore:   partialsStore,
-		aborted:         aborted,
+		finished:        finished,
 		clientPartials:  clientPartials,
 	}
 }
@@ -86,64 +94,85 @@ func (join *Join) Run() error {
 }
 
 func (join *Join) handleMessage(msg middleware.Message, ack func(), nack func()) {
-	if inner.MessageType(&msg) == inner.MsgClientAbort {
-		clientId, err := inner.DeserializeClientAbort(&msg)
-		if err != nil {
-			slog.Error("While deserializing ClientAbort", "err", err)
-			ack()
-			return
-		}
-		if err := join.abortClient(clientId); err != nil {
-			slog.Error("While aborting client", "client", clientId, "err", err)
-			nack()
-			return
-		}
+	err := join.process(msg)
+	switch {
+	case err == nil:
 		ack()
-		return
+	case errors.Is(err, inner.ErrMalformed):
+		slog.Error("malformed message, dropping", "err", err)
+		ack()
+	default:
+		slog.Error("processing message, will be requeued", "err", err)
+		nack()
+	}
+}
+
+func (join *Join) process(msg middleware.Message) error {
+	if len(msg.Body) == 0 {
+		return fmt.Errorf("%w: empty", inner.ErrMalformed)
 	}
 
+	switch msg.Body[0] {
+	case inner.MsgSumQ5Partial:
+		return join.handlePartial(msg)
+	case inner.MsgClientAbort:
+		clientId, err := inner.DeserializeClientAbort(&msg)
+		if err != nil {
+			return fmt.Errorf("%w: deserializing ClientAbort: %w", inner.ErrMalformed, err)
+		}
+		return join.abortClient(clientId)
+	default:
+		slog.Warn("unknown message type, dropping", "type", msg.Body[0])
+		return nil
+	}
+}
+
+// the partial of a sum_q5 replica: once every replica sent its own, the
+// average goes to the filters
+func (join *Join) handlePartial(msg middleware.Message) error {
 	clientId, replicaId, sum, n, err := inner.DeserializeSumQ5Partial(&msg)
 	if err != nil {
-		slog.Error("While deserializing sum partial", "err", err)
-		ack()
-		return
+		return fmt.Errorf("%w: deserializing sum partial: %w", inner.ErrMalformed, err)
 	}
-	if join.aborted != nil && join.aborted.Has(clientId) {
-		ack()
-		return
+	if join.finished.Has(clientId) {
+		return nil
 	}
 	slog.Debug("partial received", "client", clientId, "origin", replicaId, "sum", sum, "n", n)
 
-	join.addPartial(clientId, replicaId, sum, n)
-
+	if err := join.addPartial(clientId, replicaId, sum, n); err != nil {
+		return fmt.Errorf("saving partial of client %s: %w", clientId, err)
+	}
 	if !join.partialsComplete(clientId) {
-		ack()
-		return
+		return nil
 	}
-
 	if err := join.sendToFilters(clientId); err != nil {
-		slog.Error("While sending average", "client", clientId, "err", err)
-		nack()
-		return
+		return fmt.Errorf("sending average of client %s: %w", clientId, err)
 	}
-	ack()
+	return nil
 }
 
-// a repeated partial from the same sum replica is ignored
-func (join *Join) addPartial(clientId string, replicaId int, sum int64, n int64) {
-	p, ok := join.clientPartials[clientId]
-	if !ok {
-		p = &partial{Replicas: make(map[int]bool)}
-		join.clientPartials[clientId] = p
-	}
-
-	if p.Replicas[replicaId] {
-		return
+// a repeated partial from the same sum replica is ignored. it is saved before
+// it counts: if saving fails the partial is requeued and counted when it comes again
+func (join *Join) addPartial(clientId string, replicaId int, sum int64, n int64) error {
+	p := partial{Replicas: make(map[int]bool)}
+	if current, ok := join.clientPartials[clientId]; ok {
+		if current.Replicas[replicaId] {
+			return nil
+		}
+		p.Sum, p.N = current.Sum, current.N
+		for r := range current.Replicas {
+			p.Replicas[r] = true
+		}
 	}
 	p.Replicas[replicaId] = true
 	p.Sum += sum
 	p.N += n
-	_ = join.partialsStore.Save(clientId, *p)
+
+	if err := join.partialsStore.Save(clientId, p); err != nil {
+		return err
+	}
+	join.clientPartials[clientId] = &p
+	return nil
 }
 
 // true when every sum replica sent its partial -> each one sends one per client
@@ -169,25 +198,24 @@ func (join *Join) sendToFilters(clientId string) error {
 	if err := join.filtersExchange.Send(*message); err != nil {
 		return err
 	}
+	if err := join.finished.AddPersisted(clientId); err != nil {
+		return err
+	}
 
 	_ = join.partialsStore.Drop(clientId)
 	delete(join.clientPartials, clientId)
 	return nil
 }
 
+// filter_q5 gets the abort from count_words: here the client is only dropped
 func (join *Join) abortClient(clientId string) error {
-	if join.aborted != nil && !join.aborted.Add(clientId) {
-		return nil
-	}
 	slog.Info("aborting client in avg_joiner", "client", clientId)
-	delete(join.clientPartials, clientId)
-	_ = join.partialsStore.Drop(clientId)
-
-	abortMsg, err := inner.SerializeClientAbort(clientId)
-	if err != nil {
+	if err := join.finished.AddPersisted(clientId); err != nil {
 		return err
 	}
-	return join.filtersExchange.Send(*abortMsg)
+	_ = join.partialsStore.Drop(clientId)
+	delete(join.clientPartials, clientId)
+	return nil
 }
 
 func (join *Join) closeAll() {

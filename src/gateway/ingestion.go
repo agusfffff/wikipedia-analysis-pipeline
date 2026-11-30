@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"strconv"
+	"tp-wikimedia/common/shard"
 
 	"tp-wikimedia/common/messageprotocol/external"
 	"tp-wikimedia/common/messageprotocol/inner"
@@ -109,13 +110,8 @@ func (h *IngestionHandler) HandleClientIngestion(session *ClientSession, already
 				if nParsers <= 0 {
 					nParsers = 1
 				}
-				base := totalSent / uint32(nParsers)
-				rem := totalSent % uint32(nParsers)
 				for r := 1; r <= nParsers; r++ {
-					expectedForR := base
-					if uint32(r) <= rem {
-						expectedForR++
-					}
+					expectedForR := shard.CountFor(totalSent, nParsers, r)
 					eofMsg, err := inner.SerializeArticlesEOF(session.ID, eofSource, expectedForR)
 					if err != nil {
 						session.EndBatch()
@@ -171,10 +167,7 @@ func (h *IngestionHandler) ProcessBatchWithSeq(session *ClientSession, rawArticl
 		return fmt.Errorf("error serializing article batch for client %s: %w", session.ID, err)
 	}
 
-	target := 1
-	if h.parserQuantity > 1 && batchSeq > 0 {
-		target = int((batchSeq-1)%uint32(h.parserQuantity)) + 1
-	}
+	target := shard.Replica(batchSeq, h.parserQuantity)
 	if err := h.publisher.SendWithKey(*innerMsg, strconv.Itoa(target)); err != nil {
 		progress.Leave()
 		return fmt.Errorf("error publishing article batch for client %s: %w", session.ID, err)

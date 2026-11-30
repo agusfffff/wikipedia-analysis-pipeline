@@ -124,22 +124,7 @@ func (q *queueMiddleware) StopConsuming() error {
 }
 
 func (q *queueMiddleware) Send(msg Message) error {
-	ctx, cancel := context.WithTimeout(context.Background(), publishTimeout)
-	defer cancel()
-
-	err := q.channel.PublishWithContext(ctx,
-		"",
-		q.queue,
-		false,
-		false,
-		amqp.Publishing{
-			ContentType: "text/plain",
-			Body:        []byte(msg.Body),
-		})
-	if err != nil {
-		return classifyError(err)
-	}
-	return nil
+	return publishConfirmed(q.channel, "", q.queue, msg)
 }
 
 // SendWithKey implements [middleware.Middleware]. A queue has no routing, so the key is ignored.
@@ -280,22 +265,7 @@ func (e *exchangeMiddleware) Send(msg Message) error {
 }
 
 func (e *exchangeMiddleware) SendWithKey(msg Message, routingKey string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), publishTimeout)
-	defer cancel()
-
-	err := e.channel.PublishWithContext(ctx,
-		e.exchange,
-		routingKey,
-		false,
-		false,
-		amqp.Publishing{
-			ContentType: "text/plain",
-			Body:        []byte(msg.Body),
-		})
-	if err != nil {
-		return classifyError(err)
-	}
-	return nil
+	return publishConfirmed(e.channel, e.exchange, routingKey, msg)
 }
 
 func (e *exchangeMiddleware) StartConsuming(callbackFunc func(msg Message, ack func(), nack func())) error {
@@ -460,22 +430,7 @@ func (f *fanoutExchangeMiddleware) Send(msg Message) error {
 }
 
 func (f *fanoutExchangeMiddleware) SendWithKey(msg Message, _ string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), publishTimeout)
-	defer cancel()
-
-	err := f.channel.PublishWithContext(ctx,
-		f.exchange,
-		"",
-		false,
-		false,
-		amqp.Publishing{
-			ContentType: "text/plain",
-			Body:        []byte(msg.Body),
-		})
-	if err != nil {
-		return classifyError(err)
-	}
-	return nil
+	return publishConfirmed(f.channel, f.exchange, "", msg)
 }
 
 func (f *fanoutExchangeMiddleware) StartConsuming(callbackFunc func(msg Message, ack func(), nack func())) error {
@@ -617,22 +572,7 @@ func (t *topicExchangeMiddleware) Send(msg Message) error {
 }
 
 func (t *topicExchangeMiddleware) SendWithKey(msg Message, routingKey string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), publishTimeout)
-	defer cancel()
-
-	err := t.channel.PublishWithContext(ctx,
-		t.exchange,
-		routingKey,
-		false,
-		false,
-		amqp.Publishing{
-			ContentType: "text/plain",
-			Body:        []byte(msg.Body),
-		})
-	if err != nil {
-		return classifyError(err)
-	}
-	return nil
+	return publishConfirmed(t.channel, t.exchange, routingKey, msg)
 }
 
 func (t *topicExchangeMiddleware) StartConsuming(_ func(msg Message, ack func(), nack func())) error {
@@ -841,6 +781,34 @@ func closeChAndConn(channel *amqp.Channel, conn *amqp.Connection) error {
 	return nil
 }
 
+// returns only once the broker has accepted msg, so callers
+// can ack their input knowing the output is not lost if the process dies
+func publishConfirmed(ch *amqp.Channel, exchange string, routingKey string, msg Message) error {
+	ctx, cancel := context.WithTimeout(context.Background(), publishTimeout)
+	defer cancel()
+
+	confirm, err := ch.PublishWithDeferredConfirmWithContext(ctx,
+		exchange,
+		routingKey,
+		false,
+		false,
+		amqp.Publishing{
+			ContentType: "text/plain",
+			Body:        []byte(msg.Body),
+		})
+	if err != nil {
+		return classifyError(err)
+	}
+	acked, err := confirm.WaitContext(ctx)
+	if err != nil {
+		return classifyError(err)
+	}
+	if !acked {
+		return ErrMessageMiddlewareMessage
+	}
+	return nil
+}
+
 func classifyError(err error) error {
 	if errors.Is(err, amqp.ErrClosed) {
 		return ErrMessageMiddlewareDisconnected
@@ -874,6 +842,11 @@ func dialAndConnectCh(hostname string, port int) (*amqp.Connection, *amqp.Channe
 
 	ch, err := conn.Channel()
 	if err != nil {
+		_ = conn.Close()
+		return nil, nil, ErrCreateMiddlewareChannel
+	}
+	if err := ch.Confirm(false); err != nil {
+		_ = ch.Close()
 		_ = conn.Close()
 		return nil, nil, ErrCreateMiddlewareChannel
 	}

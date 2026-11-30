@@ -1,6 +1,8 @@
 package join
 
 import (
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"tp-wikimedia/common/messageprotocol/inner"
@@ -142,5 +144,148 @@ func TestJoinRequeuesPartialWhenSendFailsAndSendsAverageOnce(t *testing.T) {
 	}
 	if clientId != "c1" || average != 6 {
 		t.Errorf("expected c1=6, got %s=%v", clientId, average)
+	}
+}
+
+// processes msgs one by one, as the consumer does
+func handle(t *testing.T, join *Join, msgs ...middleware.Message) {
+	t.Helper()
+	for _, msg := range msgs {
+		nacked := false
+		join.handleMessage(msg, func() {}, func() { nacked = true })
+		if nacked {
+			t.Fatalf("message nacked")
+		}
+	}
+}
+
+func newJoin(sumQuantity int, filters middleware.Middleware) *Join {
+	return NewJoin(JoinConfig{Id: 1, JoinPrefix: "agg", PromedioExchange: "promedio", SumQuantity: sumQuantity}, middlewaretest.New(), filters)
+}
+
+// a sum_q5 replica that died after sending its partial sends it again: the
+// client already got its average, so nothing is kept for it
+func TestJoinIgnoresAPartialAfterSendingTheAverage(t *testing.T) {
+	t.Setenv("STATE_DIR", t.TempDir())
+	filters := middlewaretest.New()
+	join := newJoin(2, filters)
+
+	handle(t, join, q5Partial(t, "c1", 1, 10, 2), q5Partial(t, "c1", 2, 20, 3), q5Partial(t, "c1", 1, 10, 2))
+
+	if sent := filters.GetSent(); len(sent) != 1 {
+		t.Errorf("sent %d averages, want 1", len(sent))
+	}
+	if _, ok := join.clientPartials["c1"]; ok {
+		t.Error("c1 kept in memory after its average")
+	}
+	if saved, _ := join.partialsStore.LoadAll(); len(saved) != 0 {
+		t.Errorf("saved partials = %v, want none", saved)
+	}
+}
+
+// with one sum_q5 replica the repeated partial would complete the client again
+func TestJoinSendsTheAverageOnceWithOneSum(t *testing.T) {
+	t.Setenv("STATE_DIR", t.TempDir())
+	filters := middlewaretest.New()
+	join := newJoin(1, filters)
+
+	handle(t, join, q5Partial(t, "c1", 1, 10, 2), q5Partial(t, "c1", 1, 10, 2))
+
+	if sent := filters.GetSent(); len(sent) != 1 {
+		t.Errorf("sent %d averages, want 1", len(sent))
+	}
+}
+
+// the finished clients survive a restart
+func TestJoinIgnoresAPartialOfAFinishedClientAfterARestart(t *testing.T) {
+	t.Setenv("STATE_DIR", t.TempDir())
+	handle(t, newJoin(2, middlewaretest.New()), q5Partial(t, "c1", 1, 10, 2), q5Partial(t, "c1", 2, 20, 3))
+
+	filters := middlewaretest.New()
+	join := newJoin(2, filters)
+	handle(t, join, q5Partial(t, "c1", 1, 10, 2))
+
+	if sent := filters.GetSent(); len(sent) != 0 {
+		t.Errorf("sent %d averages after the restart, want 0", len(sent))
+	}
+	if saved, _ := join.partialsStore.LoadAll(); len(saved) != 0 {
+		t.Errorf("saved partials = %v, want none", saved)
+	}
+}
+
+func abort(t *testing.T, clientId string) middleware.Message {
+	t.Helper()
+	msg, err := inner.SerializeClientAbort(clientId)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return *msg
+}
+
+// filter_q5 gets the abort straight from count_words: here it only drops the
+// client, and a partial that comes after is not kept
+func TestJoinAbortDropsTheClientWithoutForwardingIt(t *testing.T) {
+	t.Setenv("STATE_DIR", t.TempDir())
+	filters := middlewaretest.New()
+	join := newJoin(2, filters)
+
+	handle(t, join, q5Partial(t, "c1", 1, 10, 2), abort(t, "c1"), q5Partial(t, "c1", 2, 20, 3))
+
+	if sent := filters.GetSent(); len(sent) != 0 {
+		t.Errorf("sent %d messages to the filters, want 0", len(sent))
+	}
+	if saved, _ := join.partialsStore.LoadAll(); len(saved) != 0 {
+		t.Errorf("saved partials = %v, want none", saved)
+	}
+}
+
+// died after the tombstone but before dropping the partials: the next start
+// drops them instead of keeping them forever
+func TestJoinDropsThePartialsLeftByAFinishedClientOnStart(t *testing.T) {
+	t.Setenv("STATE_DIR", t.TempDir())
+	first := newJoin(2, middlewaretest.New())
+	handle(t, first, q5Partial(t, "c1", 1, 10, 2))
+	if err := first.finished.AddPersisted("c1"); err != nil {
+		t.Fatal(err)
+	}
+
+	join := newJoin(2, middlewaretest.New())
+
+	if _, ok := join.clientPartials["c1"]; ok {
+		t.Error("c1 loaded although it is finished")
+	}
+	if saved, _ := join.partialsStore.LoadAll(); len(saved) != 0 {
+		t.Errorf("saved partials = %v, want none", saved)
+	}
+}
+
+// a partial that could not be saved is requeued, and saved when it comes again
+func TestJoinRequeuesAPartialItCouldNotSave(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("STATE_DIR", base)
+	// a file where the partials dir goes: saving fails
+	blocker := filepath.Join(base, "avg_joiner_1", "partials")
+	if err := os.MkdirAll(filepath.Dir(blocker), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(blocker, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	join := newJoin(2, middlewaretest.New())
+
+	acked, nacked := false, false
+	join.handleMessage(q5Partial(t, "c1", 1, 10, 2), func() { acked = true }, func() { nacked = true })
+	if acked || !nacked {
+		t.Fatalf("acked = %v, nacked = %v; want requeued", acked, nacked)
+	}
+
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	handle(t, join, q5Partial(t, "c1", 1, 10, 2))
+
+	saved, _ := join.partialsStore.LoadAll()
+	if p, ok := saved["c1"]; !ok || !p.Replicas[1] || p.Sum != 10 || p.N != 2 {
+		t.Errorf("saved partials = %v, want c1 with replica 1, sum 10 and n 2", saved)
 	}
 }

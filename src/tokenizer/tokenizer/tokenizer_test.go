@@ -66,7 +66,25 @@ func TestPublishesOneWordsBatchPerInputBatch(t *testing.T) {
 	}
 }
 
-func TestPropagatesParsedEOF(t *testing.T) {
+func TestPublishesEmptyWordsBatchForEmptyInputBatch(t *testing.T) {
+	input := middlewaretest.New()
+	output := middlewaretest.New()
+	tk := New(1, input, output)
+
+	acked, nacked := false, false
+	tk.handleMessage(parsedArticlesBatchMessage(t, "client-1"), func() { acked = true }, func() { nacked = true })
+
+	if !acked || nacked {
+		t.Fatalf("ack = %v, nack = %v, want ack only", acked, nacked)
+	}
+	sent := middlewaretest.WaitForSent(t, output, 1)
+	clientID, _, items, _, _, err := inner.DeserializeWordsBatch(&sent[0].Msg)
+	if err != nil || clientID != "client-1" || len(items) != 0 {
+		t.Errorf("got (%q, %d items, err %v), want (client-1, 0, nil)", clientID, len(items), err)
+	}
+}
+
+func TestDropsParsedEOF(t *testing.T) {
 	input := middlewaretest.New()
 	output := middlewaretest.New()
 	tk := New(1, input, output)
@@ -74,42 +92,6 @@ func TestPropagatesParsedEOF(t *testing.T) {
 	msg, err := inner.SerializeParsedEOF("client-1", 7, 3, 2, 42)
 	if err != nil {
 		t.Fatalf("serialize parsed EOF: %v", err)
-	}
-
-	acked, nacked := false, false
-	tk.handleMessage(*msg, func() { acked = true }, func() { nacked = true })
-
-	if !acked || nacked {
-		t.Fatalf("ack = %v, nack = %v, want ack only", acked, nacked)
-	}
-
-	sent := middlewaretest.WaitForSent(t, output, 1)
-	clientID, origin, items, isEOF, expected, err := inner.DeserializeWordsBatch(&sent[0].Msg)
-	if err != nil {
-		t.Fatalf("deserialize words batch: %v", err)
-	}
-	if clientID != "client-1" || !isEOF {
-		t.Errorf("client = %q, isEOF = %v, want client-1, true", clientID, isEOF)
-	}
-	if origin != 7 {
-		t.Errorf("origin = %d, want 7 (the parser replica id)", origin)
-	}
-	if expected != 42 {
-		t.Errorf("expected = %d, want 42 (the parser's abstract batch count)", expected)
-	}
-	if len(items) != 0 {
-		t.Errorf("items = %d, want 0", len(items))
-	}
-}
-
-func TestIgnoresLegacyBatchEOF(t *testing.T) {
-	input := middlewaretest.New()
-	output := middlewaretest.New()
-	tk := New(1, input, output)
-
-	msg, err := inner.SerializeParsedArticlesBatch("client-1", nil, true)
-	if err != nil {
-		t.Fatalf("serialize parsed articles batch: %v", err)
 	}
 
 	acked, nacked := false, false
@@ -206,5 +188,27 @@ func TestPropagatesParserOriginAndSeqNum(t *testing.T) {
 	cid, origin, seqNum, items, isEOF, _, err := inner.DeserializeWordsBatchWithSeq(&sent[0].Msg)
 	if err != nil || cid != "c1" || origin != 2 || seqNum != 91 || isEOF || len(items) != 1 {
 		t.Fatalf("got (%q, origin=%d, seq=%d, eof=%v, items=%d, err=%v)", cid, origin, seqNum, isEOF, len(items), err)
+	}
+}
+
+func TestForwardsAbortToEveryReplicaOfEveryTarget(t *testing.T) {
+	first, second := middlewaretest.New(), middlewaretest.New()
+	tk := NewWithTargets(1, middlewaretest.New(), []OutputTarget{{Middleware: first, Quantity: 2}, {Middleware: second, Quantity: 1}})
+	abort, err := inner.SerializeClientAbort("client-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	acked, nacked := false, false
+	tk.handleMessage(*abort, func() { acked = true }, func() { nacked = true })
+
+	if !acked || nacked {
+		t.Fatalf("ack = %v, nack = %v, want ack only", acked, nacked)
+	}
+	if sent := first.GetSent(); len(sent) != 2 || sent[0].Key != "1" || sent[1].Key != "2" {
+		t.Errorf("first target got %v, want the abort to replicas 1 and 2", sent)
+	}
+	if sent := second.GetSent(); len(sent) != 1 || sent[0].Key != "1" {
+		t.Errorf("second target got %v, want the abort to replica 1", sent)
 	}
 }
