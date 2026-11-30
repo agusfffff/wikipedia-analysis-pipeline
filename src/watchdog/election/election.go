@@ -29,13 +29,12 @@ const (
 
 const channelCapacity = 16
 
-// ErrControlsClosed signals that the control stream feeding the election
-// dried up (the mesh shut down) while the context was still alive.
+// ErrControlsClosed signals the control stream dried up (mesh shut down)
+// while the context was still alive.
 var ErrControlsClosed = errors.New("control stream closed")
 
 // ControlSender delivers one control message to a peer, reporting whether it
-// was accepted. PeerMesh implements it: sends fail while the peer is
-// disconnected and never block the caller.
+// was accepted. It never blocks the caller.
 type ControlSender interface {
 	Send(context.Context, int, protocol.Control) bool
 }
@@ -51,11 +50,10 @@ const (
 )
 
 // Election runs the bully protocol over the persistent TCP peer mesh. A
-// single owner goroutine (the Run loop) holds every mutable piece of election
-// state and the phase is the only representation of it; Leader is an atomic
-// snapshot for external readers. Inbound controls arrive on the channel
-// passed to Run (the mesh's Controls) and outbound sends go through the
-// ControlSender, so this type never touches the network directly.
+// single owner goroutine (the Run loop) holds every mutable piece of state;
+// Leader is an atomic snapshot for external readers. Inbound controls arrive
+// on the channel passed to Run and outbound sends go through the
+// ControlSender, so this type never touches the network.
 type Election struct {
 	id     int
 	peers  map[int]string
@@ -99,10 +97,9 @@ func (e *Election) LeaderChanges() <-chan LeaderChange {
 	return e.leaderChanges
 }
 
-// NotifyPeerEvent reports a peer connectivity transition (mesh.ConnectivityDown or
-// mesh.ConnectivityUp) to the owner loop. The send is cancellable through ctx,
-// reports false once the election has stopped and never drops the event on a
-// full queue: it blocks until delivered or cancelled.
+// NotifyPeerEvent reports a peer connectivity transition to the owner loop.
+// The send blocks until delivered or ctx is done: events are never dropped
+// on a full queue.
 func (e *Election) NotifyPeerEvent(ctx context.Context, event mesh.ConnectivityEvent) bool {
 	select {
 	case <-e.done:
@@ -167,16 +164,14 @@ type electionState struct {
 	timer *time.Timer
 	phase timerPhase
 
-	// ctx is the Run context, captured once by the owner loop so outbound
-	// sends and leader-change publishes abort with the election.
 	ctx context.Context
 
 	lastReason string
 
-	// down marks the peers the mesh reported down. A control message from a
-	// marked peer is rejected: since mesh.ConnectivityDown is emitted once per
-	// outage, accepting it again would tie the cluster to a dead leader. The
-	// marker is cleared on mesh.ConnectivityUp.
+	// down marks the peers the mesh reported down. A control from a marked
+	// peer is rejected: ConnectivityDown fires once per outage, so accepting
+	// it again would tie the cluster to a dead leader. Cleared on
+	// ConnectivityUp.
 	down map[int]bool
 
 	// lastLeader remembers the last non-null coordinator, so the change
@@ -184,11 +179,10 @@ type electionState struct {
 	lastLeader int
 
 	// leaderConfirmedAt is the last time the standing coordinator was
-	// confirmed: on acceptLeader/becomeLeader and on every COORDINATOR
-	// received from it. A coordinator learned second-hand and never
-	// re-confirmed within cfg.Timeout is stale and gets challenged instead
-	// of re-announced — re-announcing it forever would livelock the cluster
-	// once it is dead.
+	// confirmed (on accepting or becoming leader, and on every COORDINATOR
+	// from it). A coordinator not re-confirmed within cfg.Timeout was learned
+	// second-hand and is stale: it gets challenged instead of re-announced,
+	// or a dead one would livelock the cluster.
 	leaderConfirmedAt time.Time
 }
 
@@ -201,9 +195,7 @@ func (s *electionState) electionActive() bool {
 }
 
 // leaderFresh reports whether the standing coordinator was confirmed within
-// the confirmation window (cfg.Timeout). A coordinator never confirmed, or
-// not confirmed recently, is stale: this node only learned of it second-hand
-// and must not re-announce it — it challenges it instead.
+// the confirmation window (cfg.Timeout).
 func (s *electionState) leaderFresh() bool {
 	return !s.leaderConfirmedAt.IsZero() && time.Since(s.leaderConfirmedAt) < s.e.cfg.Timeout
 }
@@ -217,8 +209,8 @@ func (s *electionState) handlePeerEvent(ev mesh.ConnectivityEvent) {
 	}
 }
 
-// enterObserver starts the anti-flap observation period: no election is
-// launched until the period expires or a COORDINATOR arrives.
+// enterObserver starts the anti-flap observation period: no election until
+// the period expires or a COORDINATOR arrives.
 func (s *electionState) enterObserver() {
 	if s.e.cfg.ObserverPeriod <= 0 {
 		s.startElection(reasonStartup)
@@ -289,7 +281,6 @@ func (s *electionState) restartElection() {
 	s.startElection(s.lastReason)
 }
 
-// becomeLeader proclaims self coordinator and announces it to every peer.
 func (s *electionState) becomeLeader() {
 	s.stopTimer()
 	s.leaderConfirmedAt = time.Now()
@@ -319,17 +310,11 @@ func (s *electionState) handleControl(msg protocol.Control) {
 }
 
 // handleElection answers a lower candidate with OK and, outside observer
-// mode and with no active election, resolves the candidacy. An ELECTION from
-// a peer marked down is rejected: it would be dead and its message stale.
-// With a known coordinator confirmed within the confirmation window, the
-// lower node's election is obsolete: the standing coordinator is re-announced
-// instead of launching an own election, because the higher-ID node would
-// proclaim itself and steal leadership on a stale ELECTION (anti-flap). A
-// stale coordinator — learned second-hand and never re-confirmed — is
-// challenged instead: re-announcing it forever would livelock the cluster
-// once it is dead. One's own leadership is exempt: a node needs no external
-// confirmation of its own liveness, and challenging itself would emit a
-// spurious {self,self} leader change and bounce the watchdog's term.
+// mode and with no active election, resolves the candidacy. A fresh known
+// leader is re-announced instead of launching an own election (anti-flap);
+// a stale one — learned second-hand and never re-confirmed — is challenged,
+// or a dead coordinator would livelock the cluster. Self-leadership is
+// exempt from the staleness challenge.
 func (s *electionState) handleElection(fromID int) {
 	if s.down[fromID] || fromID > s.e.id {
 		return
@@ -355,9 +340,9 @@ func (s *electionState) handleElection(fromID int) {
 	s.startElection(reasonElectionRecv)
 }
 
-// handleOK accepts the first OK from a higher peer during an election: the
-// OK timer stops and a COORDINATOR timer starts. Duplicate OKs, OKs from a
-// peer marked down or OKs outside an election never restart timers.
+// handleOK accepts the first OK from a higher peer during an election and
+// switches the timer to waiting for its COORDINATOR; anything else
+// (duplicates, down peers, no active election) is ignored.
 func (s *electionState) handleOK(fromID int) {
 	if s.down[fromID] || fromID <= s.e.id || s.phase != phaseWaitOK {
 		return
@@ -367,16 +352,12 @@ func (s *electionState) handleOK(fromID int) {
 	s.scheduleTimer(s.e.cfg.Timeout, phaseWaitCoordinator)
 }
 
-// handleCoordinator applies an announcement from fromID. A COORDINATOR from
-// a peer reported down is always rejected. Otherwise, during observer mode
-// it is accepted even from a lower ID; outside it, a higher ID displaces the
-// leader, an equal one only confirms (refreshing the confirmation window),
-// and a lower one does not displace a freshly confirmed leader — the standing
-// coordinator is re-announced to fromID so anti-flap is preserved without
-// stealing leadership. A stale leader is displaced instead: re-announcing it
-// would livelock the cluster once it is dead. One's own leadership is exempt:
-// a live leader never yields to a lower ID just because its own confirmation
-// window expired.
+// handleCoordinator applies a coordinator announcement. A COORDINATOR from a
+// peer reported down is always rejected. In observer mode it is accepted even
+// from a lower ID; outside it a higher ID displaces the leader, an equal one
+// only confirms (refreshing the window), and a lower one re-announces a
+// fresh standing leader instead of displacing it. A stale leader is
+// displaced instead; self-leadership never yields on its own window expiring.
 func (s *electionState) handleCoordinator(fromID int) {
 	if s.down[fromID] {
 		return
@@ -408,10 +389,10 @@ func (s *electionState) acceptLeader(fromID int) {
 	s.setLeader(fromID)
 }
 
-// handleCoordinatorDown marks the peer as down and, if it was the leader,
-// clears the leader and re-elects (unless observing or with an active
-// election). The peer is always marked: mesh.ConnectivityDown is emitted on every
-// outage, not only the leader's.
+// handleCoordinatorDown marks the peer down and, when it was the leader,
+// clears the leader and re-elects (unless observing or mid-election). The
+// marker is always set: ConnectivityDown fires for every outage, not only
+// the leader's.
 func (s *electionState) handleCoordinatorDown(peerID int) {
 	s.down[peerID] = true
 	if peerID != s.e.Leader() {
@@ -424,8 +405,8 @@ func (s *electionState) handleCoordinatorDown(peerID int) {
 	s.startElection(reasonCoordinatorDown)
 }
 
-// handlePeerUp clears the down marker and, if self is the leader, re-sends
-// COORDINATOR to the rejoined peer so it learns the coordinator during its
+// handlePeerUp clears the down marker and, if self leads, re-sends
+// COORDINATOR so the rejoined peer learns the coordinator during its
 // observer period.
 func (s *electionState) handlePeerUp(peerID int) {
 	delete(s.down, peerID)
@@ -438,11 +419,9 @@ func (s *electionState) handlePeerUp(peerID int) {
 		eventAttr, "WD_COORDINATOR_ANNOUNCED", "leader_id", s.e.id)
 }
 
-// setLeader publishes a new coordinator. Clearing the leader (0) never
-// emits a change, but remembers the outgoing coordinator so the next
-// change reports it as OldLeader; a new coordinator is delivered blocking
-// with a cancellable send, so a change is never lost behind a slow
-// consumer.
+// setLeader publishes a new coordinator. Clearing (0) never emits a change
+// but remembers the outgoing leader as the next OldLeader; changes are
+// delivered blocking under ctx, so none is lost behind a slow consumer.
 func (s *electionState) setLeader(newLeader int) {
 	oldLeader := s.e.Leader()
 	if oldLeader == newLeader {
@@ -468,13 +447,10 @@ func (s *electionState) knownPeer(peerID int) bool {
 	return ok
 }
 
-// sendControl hands one control message to the sender under the election
-// context; delivery failures (disconnected peer) are the mesh's log to keep.
 func (s *electionState) sendControl(toID int, msg protocol.Control) {
 	s.e.sender.Send(s.ctx, toID, msg)
 }
 
-// otherPeers returns every known peer except self, sorted for stable sends.
 func (e *Election) otherPeers() []int {
 	ids := make([]int, 0, len(e.peers))
 	for id := range e.peers {
@@ -486,7 +462,6 @@ func (e *Election) otherPeers() []int {
 	return ids
 }
 
-// higherPeers returns the known peers with an ID greater than self.
 func (e *Election) higherPeers() []int {
 	var ids []int
 	for _, id := range e.otherPeers() {

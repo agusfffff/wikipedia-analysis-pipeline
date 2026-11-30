@@ -112,8 +112,7 @@ func parseNodes(raw string) ([]monitor.NodeTarget, error) {
 }
 
 // parseNodeWindows parses WD_NODE_WINDOWS: comma-separated node=duration
-// entries that override the stalled window for specific nodes by id. An
-// empty value means no overrides.
+// entries overriding the stalled window for specific nodes.
 func parseNodeWindows(raw string) (map[string]time.Duration, error) {
 	windows := make(map[string]time.Duration)
 	if raw == "" {
@@ -244,9 +243,8 @@ func loadConfig() (watchdog.Config, error) {
 		Mesh: mesh.MeshConfig{
 			ReconnectInterval: reconnectInterval,
 			KeepAlive:         keepAlive,
-			// WD_ELECTION_TIMEOUT is also the dial+handshake deadline of
-			// the peer mesh (spec §4.2), so the election timeout feeds the
-			// mesh handshake timeout instead of the internal fallback.
+			// WD_ELECTION_TIMEOUT is also the mesh dial+handshake deadline
+			// (spec §4.2), so it feeds the mesh handshake timeout.
 			HandshakeTimeout: electionTimeout,
 		},
 		Election: election.ElectionConfig{

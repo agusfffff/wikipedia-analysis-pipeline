@@ -29,9 +29,9 @@ const (
 )
 
 // ExecutorEvent drives the ActionExecutor. External producers send
-// RestartRequested and RecoveryObserved; the executor reingests GraceExpired,
-// BackoffExpired and CooldownExpired through the same channel, stamped with
-// the CycleID of the timer that produced them.
+// RestartRequested and RecoveryObserved; the executor reingests its timer
+// expirations through the same channel, stamped with the producing timer's
+// CycleID.
 type ExecutorEvent struct {
 	Kind       ExecutorEventKind
 	TargetID   string
@@ -72,7 +72,6 @@ type ContainerController interface {
 	StartContainer(context.Context, string) error
 }
 
-// restartSignal is the only signal the executor uses to restart a container.
 const (
 	eventAttr     = "event"
 	restartSignal = "SIGKILL"
@@ -201,9 +200,9 @@ func (r *executorState) handleRestartRequested(ev ExecutorEvent, st *executorTar
 }
 
 func (r *executorState) handleRecoveryObserved(ev ExecutorEvent, st *executorTargetState) {
-	// A strictly-lower generation is stale. An equal generation is accepted: it
-	// can only come from the same live process (a killed process cannot pong),
-	// so the pending state is a false positive and any retry timer must be
+	// A strictly-lower generation is stale. An equal generation is accepted:
+	// it can only come from the same live process (a killed one cannot pong),
+	// so the pending state is a false positive and its retry timer must be
 	// cancelled.
 	if ev.Generation < st.generation {
 		r.executor.logger.Debug("executor ignoring recovery from superseded generation", "target", ev.TargetID, "generation", ev.Generation)
@@ -275,9 +274,9 @@ func (r *executorState) handleBackoffExpired(ev ExecutorEvent, st *executorTarge
 	r.restart(ev.TargetID, st)
 }
 
-// handleCooldownExpired retries a restart request that was coalesced during
-// the cooldown window. Recovery cancels the pending timer, so reaching this
-// handler means the target is still down or stalled.
+// handleCooldownExpired retries a restart request coalesced during the
+// cooldown window. Reaching it means no recovery cancelled the timer, so the
+// target is still down or stalled.
 func (r *executorState) handleCooldownExpired(ev ExecutorEvent, st *executorTargetState) {
 	if ev.CycleID != st.cycleID || st.restarting {
 		return

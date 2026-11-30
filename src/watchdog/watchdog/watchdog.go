@@ -21,12 +21,11 @@ import (
 
 const eventAttr = "event"
 
-// Watchdog orchestrates the persistent TCP peer mesh and the bully election
-// over the control socket opened by Run (or supplied pre-bound by tests
-// through run). A single event loop forwards mesh connectivity events into
-// the election while a dedicated goroutine drains leader changes, so all
-// cross-component wiring lives in one place. Leadership terms (monitor plus
-// executor per self-leadership period) are delegated to the LeaderSupervisor.
+// Watchdog orchestrates the persistent TCP peer mesh and the bully election.
+// A single event loop forwards mesh connectivity events into the election
+// while a dedicated goroutine drains leader changes; leadership terms
+// (monitor plus executor per self-leadership period) are delegated to the
+// LeaderSupervisor.
 type Watchdog struct {
 	cfg        Config
 	generation uint64
@@ -34,8 +33,7 @@ type Watchdog struct {
 	containers executor.ContainerController
 
 	leadership *leadership.LeaderSupervisor
-	// election is stored on run so Leader can answer from the election, the
-	// single source of truth for the current coordinator.
+	// election is the single source of truth for the current coordinator.
 	election atomic.Pointer[election.Election]
 }
 
@@ -63,7 +61,7 @@ func (w *Watchdog) Leader() int {
 }
 
 // Run clears a stale readiness file, opens the control socket, marks the
-// node ready and delegates to run, removing the readiness file on exit.
+// node ready and removes the file on exit.
 func (w *Watchdog) Run(ctx context.Context) error {
 	if err := os.Remove(ready.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		w.logger.Warn("while clearing stale ready file", "err", err)
@@ -86,7 +84,7 @@ func (w *Watchdog) Run(ctx context.Context) error {
 }
 
 // run starts both components on the given pre-bound control socket and
-// consumes their events until one fails or ctx is cancelled. It returns nil
+// consumes their events until one fails or ctx is cancelled, returning nil
 // on a clean shutdown and the component error on a fatal failure.
 func (w *Watchdog) run(ctx context.Context, control net.Listener) error {
 	ctx, cancel := context.WithCancel(ctx)
@@ -126,8 +124,8 @@ func (w *Watchdog) run(ctx context.Context, control net.Listener) error {
 	}
 	runErr, fatal := w.consumeEvents(ctx, cancel, loop, tracker)
 
-	// Join the leadership term (if any) so a stopped watchdog never keeps
-	// pinging or restarting behind the caller's back.
+	// Join the leadership term so a stopped watchdog never keeps pinging or
+	// restarting behind the caller's back.
 	w.leadership.StopTerm()
 
 	wg.Wait()
@@ -138,28 +136,21 @@ func (w *Watchdog) run(ctx context.Context, control net.Listener) error {
 	return nil
 }
 
-// eventLoop bundles the streams the watchdog event loop drains, so the
-// wiring built by run arrives as one value.
+// eventLoop bundles the streams the watchdog event loop drains.
 type eventLoop struct {
-	// events carries mesh connectivity transitions; changes carries election
-	// leader transitions.
 	events  <-chan mesh.ConnectivityEvent
 	changes <-chan election.LeaderChange
-	// notify feeds a connectivity event back into the election.
-	notify func(context.Context, mesh.ConnectivityEvent) bool
-	// errs receives one error per component and is closed once all returned.
-	errs <-chan error
+	notify  func(context.Context, mesh.ConnectivityEvent) bool
+	errs    <-chan error
 }
 
 // consumeEvents forwards mesh connectivity events into the election and
 // drains component errors until every stream dries up or ctx is cancelled.
-// Leader changes are drained by a dedicated goroutine joined to this loop:
-// the election owner publishes changes with a blocking send and this loop
-// forwards events with a blocking send, so coupling both in one select would
-// be a circular wait whenever both queues fill up. It returns the first
-// component error and whether it was fatal: a component ending while the
-// parent context is still alive failed on its own, while one ending after
-// parent cancellation is a graceful shutdown.
+// Leader changes get a dedicated goroutine: the election publishes changes
+// with a blocking send and this loop forwards events with a blocking send,
+// so coupling both in one select would deadlock when both queues fill up.
+// A component ending while ctx is alive failed on its own; one ending after
+// cancellation is a graceful shutdown.
 func (w *Watchdog) consumeEvents(ctx context.Context, cancel context.CancelFunc, loop eventLoop, tracker *leadership.Tracker) (error, bool) {
 	changesDone := make(chan struct{})
 	go func() {
@@ -201,11 +192,9 @@ func (w *Watchdog) consumeEvents(ctx context.Context, cancel context.CancelFunc,
 	return runErr, fatal
 }
 
-// handlePeerEvent forwards every connectivity transition into the election
-// so it can fence coordinators from down peers and re-announce to rejoined
-// ones, and keeps the snapshot used when this node becomes leader. Only
-// while leading (a term exists) it also forwards watchdog restart/recovery
-// events into the current leadership term.
+// handlePeerEvent forwards every connectivity transition into the election,
+// keeps the tracker snapshot, and — only while leading — forwards watchdog
+// restart/recovery events into the current term.
 func (w *Watchdog) handlePeerEvent(ctx context.Context, ev mesh.ConnectivityEvent,
 	notify func(context.Context, mesh.ConnectivityEvent) bool, tracker *leadership.Tracker) {
 	var fwd executor.ExecutorEvent

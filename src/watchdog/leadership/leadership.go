@@ -1,8 +1,8 @@
 // Package leadership owns the self-leadership lifecycle of a watchdog: it
-// reacts to leader changes by starting or tearing down leadership terms
-// (each with its own node monitor and action executor), forwards
-// watchdog-level restart/recovery events into the current term, and tracks
-// the last known connectivity of every peer for logs and handoff.
+// starts or tears down leadership terms (each with its own node monitor and
+// action executor) on leader changes, forwards watchdog-level restart and
+// recovery events into the current term, and tracks the last known
+// connectivity of every peer for logs and handoff.
 package leadership
 
 import (
@@ -20,11 +20,9 @@ const eventAttr = "event"
 
 const leadershipChannelCapacity = 64
 
-// leadershipTerm bundles everything owned by one self-leadership period: its
-// own context, the executor event channel shared by the monitor and the
-// executor, and a WaitGroup joining both. A new term is created on every
-// assumption, so events from an old term can never reach a new one: their
-// channels, monitor socket and executor state are all fresh.
+// leadershipTerm bundles everything owned by one self-leadership period. A
+// new term per assumption keeps old-term events from reaching a new one:
+// fresh channels, monitor and executor.
 type leadershipTerm struct {
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -32,13 +30,10 @@ type leadershipTerm struct {
 	wg     sync.WaitGroup
 }
 
-// LeaderSupervisor owns the self-leadership lifecycle: it reacts to leader
-// changes by starting or tearing down terms (each with its own monitor and
-// executor), forwards watchdog-level restart/recovery events into the
-// current term, and reports fatal term errors so the watchdog can fail as a
-// whole. Followers run no term and never restart anything. The mutex only
-// guards the term pointer: the leader-change drainer writes it while the
-// event loop reads it to forward peer events.
+// LeaderSupervisor reacts to leader changes by starting or tearing down
+// terms (monitor plus executor), forwards watchdog-level events into the
+// current term and reports fatal term errors. Followers run no term and
+// never restart anything. The mutex only guards the term pointer.
 type LeaderSupervisor struct {
 	id          int
 	monitorCfg  monitor.MonitorConfig
@@ -46,8 +41,6 @@ type LeaderSupervisor struct {
 	logger      *slog.Logger
 	containers  executor.ContainerController
 
-	// fatalErrs receives the first fatal monitor/executor error of the
-	// current term; the watchdog event loop selects on it.
 	fatalErrs chan error
 
 	mu   sync.Mutex
@@ -72,9 +65,8 @@ func (s *LeaderSupervisor) FatalErrs() <-chan error {
 	return s.fatalErrs
 }
 
-// HandleChange transitions the leadership term: assuming self leadership
-// starts a fresh term (context, executor channel, monitor and executor)
-// after cancelling and joining any previous one, so two terms never overlap;
+// HandleChange transitions the leadership term: self leadership starts a
+// fresh term after joining any previous one, so two terms never overlap;
 // any other leader tears the local term down.
 func (s *LeaderSupervisor) HandleChange(ctx context.Context, change election.LeaderChange, tracker *Tracker) {
 	if change.NewLeader == s.id {
@@ -96,7 +88,7 @@ func (s *LeaderSupervisor) HandleChange(ctx context.Context, change election.Lea
 
 // Forward delivers one watchdog-level event to the current term. Followers
 // have no term and drop the event; a term being torn down never blocks the
-// caller, the send aborts with its context.
+// caller.
 func (s *LeaderSupervisor) Forward(ev executor.ExecutorEvent) {
 	s.mu.Lock()
 	term := s.term
@@ -109,8 +101,8 @@ func (s *LeaderSupervisor) Forward(ev executor.ExecutorEvent) {
 
 // startTerm creates the term for a new self-leadership period and launches
 // its monitor and executor. Peers already known down are enqueued right
-// away: the monitor only reports transitions, and their ConnectivityDown
-// predates this term, so assumption is the only place that can restart them.
+// away: the monitor only reports transitions, so assumption is the only
+// place that can restart them.
 func (s *LeaderSupervisor) startTerm(ctx context.Context, tracker *Tracker) {
 	s.StopTerm()
 
@@ -132,9 +124,9 @@ func (s *LeaderSupervisor) startTerm(ctx context.Context, tracker *Tracker) {
 	actionExecutor := executor.NewActionExecutor(s.executorCfg, s.containers, term.events, s.logger)
 	run := func(fn func(context.Context) error) {
 		defer term.wg.Done()
-		// Errors caused by the term's own cancellation (leadership lost
-		// or watchdog shutdown) are expected; only a failure while the
-		// context is still alive is fatal to the watchdog.
+		// Errors from the term's own cancellation (leadership lost or
+		// shutdown) are expected; only a failure while the context is
+		// still alive is fatal to the watchdog.
 		if err := fn(termCtx); err != nil && termCtx.Err() == nil {
 			select {
 			case s.fatalErrs <- err:
@@ -159,7 +151,7 @@ func (s *LeaderSupervisor) startTerm(ctx context.Context, tracker *Tracker) {
 }
 
 // StopTerm cancels the current term and joins it, so no monitor or executor
-// of the old term outlives the transition into a new one. It is a no-op for
+// of the old term outlives the transition into a new one. No-op for
 // followers.
 func (s *LeaderSupervisor) StopTerm() {
 	s.mu.Lock()

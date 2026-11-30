@@ -11,8 +11,7 @@ import (
 // Type identifies the watchdog wire message kind.
 type Type byte
 
-// PingType and PongType identify the UDP node liveness messages (NodePing
-// and NodePong) on the watchdog wire.
+// Message types on the watchdog wire.
 const (
 	PingType Type = iota + 1
 	PongType
@@ -65,7 +64,6 @@ func validType(t Type) bool {
 	return t >= PingType && t <= HelloType
 }
 
-// EncodeControl serializes a Control as magic, type and from_id.
 func EncodeControl(c Control) []byte {
 	w := binio.NewWriter()
 	w.WriteUint8(MsgWatchdogByte)
@@ -74,7 +72,6 @@ func EncodeControl(c Control) []byte {
 	return w.Bytes()
 }
 
-// DecodeControl parses a datagram produced by EncodeControl.
 func DecodeControl(data []byte) (Control, error) {
 	t, r, err := newHeaderReader(data, 0)
 	if err != nil {
@@ -87,7 +84,6 @@ func DecodeControl(data []byte) (Control, error) {
 	return c, checkFullyConsumed(r)
 }
 
-// EncodeHello serializes a Hello as magic, type and big-endian fields.
 func EncodeHello(h Hello) []byte {
 	w := binio.NewWriter()
 	w.WriteUint8(MsgWatchdogByte)
@@ -97,7 +93,6 @@ func EncodeHello(h Hello) []byte {
 	return w.Bytes()
 }
 
-// DecodeHello parses a datagram produced by EncodeHello.
 func DecodeHello(data []byte) (Hello, error) {
 	_, r, err := newHeaderReader(data, HelloType)
 	if err != nil {
@@ -107,7 +102,6 @@ func DecodeHello(data []byte) (Hello, error) {
 	return h, checkFullyConsumed(r)
 }
 
-// EncodeNodePing serializes a NodePing as magic, PingType and big-endian fields.
 func EncodeNodePing(p NodePing) []byte {
 	w := binio.NewWriter()
 	w.WriteUint8(MsgWatchdogByte)
@@ -116,7 +110,6 @@ func EncodeNodePing(p NodePing) []byte {
 	return w.Bytes()
 }
 
-// DecodeNodePing parses a datagram produced by EncodeNodePing.
 func DecodeNodePing(data []byte) (NodePing, error) {
 	_, r, err := newHeaderReader(data, PingType)
 	if err != nil {
@@ -126,7 +119,6 @@ func DecodeNodePing(data []byte) (NodePing, error) {
 	return p, checkFullyConsumed(r)
 }
 
-// EncodeNodePong serializes a NodePong as magic, PongType and big-endian fields.
 func EncodeNodePong(p NodePong) []byte {
 	w := binio.NewWriter()
 	w.WriteUint8(MsgWatchdogByte)
@@ -140,8 +132,7 @@ func EncodeNodePong(p NodePong) []byte {
 	return w.Bytes()
 }
 
-// DecodeNodePong parses a datagram produced by EncodeNodePong, validating
-// that the NodeID length is between 1 and MaxNodeID bytes.
+// DecodeNodePong also validates that the NodeID length is 1..MaxNodeID bytes.
 func DecodeNodePong(data []byte) (NodePong, error) {
 	_, r, err := newHeaderReader(data, PongType)
 	if err != nil {
@@ -180,7 +171,6 @@ func validControlType(t Type) bool {
 	return t >= ElectionType && t <= CoordinatorType
 }
 
-// TypeOf returns the message type of a watchdog datagram.
 func TypeOf(data []byte) (Type, error) {
 	t, _, err := newHeaderReader(data, 0)
 	if err != nil {
@@ -193,8 +183,7 @@ func TypeOf(data []byte) (Type, error) {
 }
 
 // newHeaderReader validates the magic byte and, when wantType is non-zero,
-// the expected message type, leaving the reader positioned on the payload.
-// It returns the datagram's type byte.
+// the expected type, leaving the reader positioned on the payload.
 func newHeaderReader(data []byte, wantType Type) (Type, *binio.Reader, error) {
 	r := binio.NewReader(data)
 	if err := r.ExpectByte(MsgWatchdogByte); err != nil {
@@ -210,7 +199,6 @@ func newHeaderReader(data []byte, wantType Type) (Type, *binio.Reader, error) {
 	return gotType, r, nil
 }
 
-// WriteFrame writes a uint32 big-endian length prefix followed by the payload.
 func WriteFrame(w io.Writer, payload []byte) error {
 	frame := make([]byte, 4+len(payload))
 	binary.BigEndian.PutUint32(frame[:4], uint32(len(payload)))

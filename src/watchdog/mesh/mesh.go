@@ -78,11 +78,9 @@ func (s *peerSession) shutdown() {
 	})
 }
 
-// run owns the session's I/O: it starts the writer goroutine and runs the
-// reader in the caller, returning once both stopped. deliver queues one
-// inbound message and teardown retires the session; both belong to the mesh,
-// which is the only place that decides whether this session is still the
-// peer's current one.
+// run starts the writer goroutine and runs the reader in the caller,
+// returning once both stopped. deliver and teardown belong to the mesh,
+// which alone decides whether this session is still the peer's current one.
 func (s *peerSession) run(deliver func(protocol.Control) bool, teardown func(*peerSession)) {
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -137,10 +135,9 @@ type peerTrack struct {
 
 // PeerMesh keeps one full-duplex TCP session per peer pair. The lower ID
 // always dials and retries on a ticker; both sides exchange a HELLO with
-// their identity and generation before the session is usable. Every session
-// runs one reader and one writer goroutine, and only the current session of
-// a peer may emit events, so a stale close never brings the live session
-// down.
+// identity and generation before the session is usable. Only the current
+// session of a peer may emit events, so a stale close never brings the live
+// session down.
 type PeerMesh struct {
 	id         int
 	generation uint64
@@ -202,11 +199,11 @@ func (m *PeerMesh) Events() <-chan ConnectivityEvent {
 	return m.events
 }
 
-// Send queues one control message for peerID and reports whether it was
-// accepted. It reports false while the peer is disconnected or when ctx is
-// done. A full writer queue means the peer cannot keep up: Send closes that
-// session (emitting ConnectivityDown) and reports false, instead of blocking
-// the caller or dropping the control silently.
+// Send queues one control message for peerID, reporting false while the
+// peer is disconnected or when ctx is done. A full writer queue means the
+// peer cannot keep up: Send tears the session down (emitting
+// ConnectivityDown) and reports false, instead of blocking the caller or
+// dropping the control silently.
 func (m *PeerMesh) Send(ctx context.Context, peerID int, msg protocol.Control) bool {
 	s := m.sessionFor(peerID)
 	if s == nil {
@@ -227,8 +224,8 @@ func (m *PeerMesh) Send(ctx context.Context, peerID int, msg protocol.Control) b
 	default:
 	}
 	// Full queue: the writer goroutine cannot keep up, so this session is
-	// effectively dead. teardown only emits when s is still the current
-	// session, so stale sends stay quiet; enqueueEventLocked never blocks.
+	// effectively dead. teardown only emits while s is still the current
+	// session, so stale sends stay quiet.
 	m.teardown(s)
 	return false
 }
@@ -341,10 +338,10 @@ func (m *PeerMesh) connect(peerID int, addr string) {
 	m.activate(conn, peerID, remote.Generation)
 }
 
-// handshake exchanges HELLO frames with the peer at the other end of conn.
-// wantPeer >= 0 (outbound dial) requires the remote to be exactly that
-// peer; wantPeer < 0 (inbound accept) requires a known lower ID, since the
-// lower ID of a pair is the one that dials.
+// handshake exchanges HELLO frames over conn. wantPeer >= 0 (outbound dial)
+// requires the remote to be exactly that peer; wantPeer < 0 (inbound accept)
+// requires a known lower ID, since the lower ID of a pair is the one that
+// dials.
 func (m *PeerMesh) handshake(conn net.Conn, wantPeer int) (protocol.Hello, error) {
 	stopCancel := context.AfterFunc(m.ctx, func() { conn.Close() })
 	defer stopCancel()
@@ -430,10 +427,8 @@ func (m *PeerMesh) activate(conn net.Conn, peerID int, generation uint64) {
 }
 
 // install registers s as the live session for its peer, displacing the
-// current one when it belongs to an older process or the same process
-// reconnecting. It reports false when the mesh is closing or the incoming
-// session is a stale duplicate from an older generation, in which case the
-// caller closes s.
+// current one. It reports false when the mesh is closing or the session is
+// a stale duplicate from an older generation.
 func (m *PeerMesh) install(s *peerSession) bool {
 	m.mu.Lock()
 	if m.closed {
@@ -447,8 +442,7 @@ func (m *PeerMesh) install(s *peerSession) bool {
 	}
 	// An equal generation is the same process reconnecting (e.g. after a
 	// TCP flap) and must displace the possibly half-open current session;
-	// only a strictly-lower generation is a stale duplicate from an older
-	// process and stays rejected.
+	// only a strictly-lower generation is a stale duplicate.
 	if tr.session != nil && s.generation < tr.curGen {
 		m.mu.Unlock()
 		return false
@@ -541,7 +535,6 @@ func (m *PeerMesh) emitLoop() {
 	}
 }
 
-// deliverControl queues one inbound message, giving up on shutdown.
 func (m *PeerMesh) deliverControl(msg protocol.Control) bool {
 	return chanutil.SendOrDone(m.ctx, m.controls, msg)
 }

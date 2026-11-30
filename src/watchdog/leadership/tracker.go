@@ -9,18 +9,16 @@ import (
 	"sync"
 )
 
-// peerState is the last known connectivity of one peer, with the generation
-// of the session involved, so a leadership term can restart a peer with the
-// same generation bookkeeping the live event stream uses.
+// peerState is the last known connectivity of one peer, with the session
+// generation.
 type peerState struct {
 	state      string
 	generation uint64
 	container  string
 }
 
-// Tracker records the last known connectivity state of every peer for logs
-// and for leadership handoff. The watchdog event loop and the leader-change
-// drainer access it concurrently, so it guards the map with a mutex.
+// Tracker records the last known connectivity of every peer for logs and
+// leadership handoff.
 type Tracker struct {
 	mu     sync.Mutex
 	states map[int]peerState
@@ -72,18 +70,18 @@ func (t *Tracker) Generation(peerID int) uint64 {
 	return t.states[peerID].generation
 }
 
-// PeerDownSnapshot is a consistent single-lock view of one not-up peer.
+// PeerDownSnapshot is a consistent view of one not-up peer.
 type PeerDownSnapshot struct {
 	ID         int
 	Container  string
 	Generation uint64
 }
 
-// DownPeerSnapshots returns one snapshot per peer not currently up (either
-// down or never connected since startup), sorted by ID for deterministic
-// restarts on leadership assumption. Container and generation are read under
-// the same lock hold, so a concurrent recovery cannot pair a down state with
-// the generation of the new session.
+// DownPeerSnapshots returns one snapshot per peer not currently up (down or
+// never connected), sorted by ID for deterministic restarts on leadership
+// assumption. State and generation are read under one lock hold, so a
+// concurrent recovery cannot pair a down state with a new session's
+// generation.
 func (t *Tracker) DownPeerSnapshots() []PeerDownSnapshot {
 	t.mu.Lock()
 	defer t.mu.Unlock()

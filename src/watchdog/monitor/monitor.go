@@ -62,12 +62,10 @@ const (
 	nodeDown
 )
 
-// NodeMonitor pings every configured node from one pinger goroutine per
-// node, each with its own connected UDP socket: a silent node never delays a
-// healthy one and no shared demultiplexing is needed. Valid pongs feed
-// progress samples to the monitor loop, which emits stalled restarts under
-// the in-flight rule: messages entered but never completed for a whole
-// window.
+// NodeMonitor pings every configured node from one pinger goroutine each
+// (a silent node never delays a healthy one) and applies the stalled rule
+// to the progress samples they report: messages entered but never completed
+// for a whole window.
 type NodeMonitor struct {
 	cfg    MonitorConfig
 	events chan<- executor.ExecutorEvent
@@ -123,8 +121,7 @@ type nodePinger struct {
 	seq        uint64
 }
 
-// runPinger is the persistent per-node goroutine: on every tick it sends one
-// ping through the node's connected socket and waits for its pong, owning
+// runPinger is the persistent per-node goroutine: one ping per tick, owning
 // the node state machine and emitting logs and executor events. All state
 // lives in this goroutine.
 func (m *NodeMonitor) runPinger(ctx context.Context, target NodeTarget, samples chan<- progress.Sample) {
@@ -146,9 +143,9 @@ func (m *NodeMonitor) runPinger(ctx context.Context, target NodeTarget, samples 
 		case <-ticker.C:
 		}
 		if p.state == nodeDown {
-			// The node is down: drop the connected socket so this tick's
-			// dial re-resolves DNS, in case a restarted container received
-			// a different IP address. No-op when the socket is already nil.
+			// Down: drop the socket so this tick's dial re-resolves DNS —
+			// a restarted container may have a new IP. No-op when the
+			// socket is already nil.
 			p.closeConn()
 		}
 		if p.conn == nil {
@@ -174,9 +171,9 @@ func (p *nodePinger) closeConn() {
 	}
 }
 
-// dial opens the pinger's connected UDP socket and arranges for it to close
-// on cancellation, so an in-flight read never outlives the pinger. It
-// reports false on failure; the caller counts the miss and retries next tick.
+// dial opens the pinger's connected UDP socket, arranging for it to close
+// on cancellation. It reports false on failure; the caller counts the miss
+// and retries next tick.
 func (p *nodePinger) dial() bool {
 	addr, err := net.ResolveUDPAddr("udp4", p.target.Addr)
 	if err != nil {
@@ -256,8 +253,6 @@ func (p *nodePinger) handleMiss() {
 	}
 	if p.state == nodeSuspected && p.misses >= p.monitor.cfg.MissedPings {
 		p.state = nodeDown
-		// Drop the connected UDP socket so the next tick re-resolves DNS
-		// in case a restarted container received a different IP address.
 		p.closeConn()
 		p.monitor.logger.Warn("node down", eventAttr, "WD_NODE_DOWN", "node", p.target.ID, "role", p.target.Role, "misses", p.misses)
 		p.sendEvent(executor.ExecutorEvent{Kind: executor.RestartRequested, TargetID: p.target.ID, TargetKind: executor.TargetNode, Reason: "down", Generation: p.generation})
@@ -275,10 +270,8 @@ func (p *nodePinger) handlePong(pong protocol.NodePong) {
 		p.monitor.logger.Debug("node responding again", "node", p.target.ID, "role", p.target.Role)
 	}
 	// A generation bump means the process was replaced and is answering
-	// again. Even when the pinger never reached nodeDown (a stalled
-	// restart of a healthy node that comes back within a few pings), the
-	// executor must learn the recovery or its grace timer re-kills the
-	// target in a loop.
+	// again. Even when the pinger never reached nodeDown, the executor must
+	// learn the recovery or its grace timer re-kills the target in a loop.
 	if recovered || (pong.Generation > p.generation && p.generation != 0) {
 		p.monitor.logger.Info("node recovered", eventAttr, "WD_NODE_UP", "node", p.target.ID, "role", p.target.Role, "generation", pong.Generation)
 		p.sendEvent(executor.ExecutorEvent{Kind: executor.RecoveryObserved, TargetID: p.target.ID, TargetKind: executor.TargetNode, Generation: pong.Generation})
@@ -287,8 +280,8 @@ func (p *nodePinger) handlePong(pong protocol.NodePong) {
 	chanutil.SendOrDone(p.ctx, p.samples, progress.Sample{NodeID: p.target.ID, Role: p.target.Role, Count: pong.ProcessedCount, InFlight: pong.InFlight, Generation: pong.Generation})
 }
 
-// runLoop consumes progress samples and periodically applies the stalled
-// rule with the monitor's monotonic clock. It returns ctx.Err().
+// runLoop consumes progress samples and applies the stalled rule with the
+// monitor's monotonic clock.
 func (m *NodeMonitor) runLoop(ctx context.Context, samples <-chan progress.Sample) error {
 	stalledEnabled := m.cfg.NoProgressWindow > 0
 	var tracker *progress.Tracker
@@ -320,8 +313,7 @@ func (m *NodeMonitor) runLoop(ctx context.Context, samples <-chan progress.Sampl
 }
 
 // emitStalled reports every stalled detection once; the tracker suppresses
-// re-reports for a full window while pinging continues, and the executor
-// coalesces repeated requests.
+// re-reports for a full window and the executor coalesces repeated requests.
 func (m *NodeMonitor) emitStalled(ctx context.Context, tracker *progress.Tracker) {
 	now := time.Now()
 	for _, st := range tracker.Stalled(now) {

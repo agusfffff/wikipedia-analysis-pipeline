@@ -16,9 +16,6 @@ type Target struct {
 	Window time.Duration
 }
 
-// Sample distills a valid node pong into progress evidence for the
-// stalled rule: a node is stalled when it holds in-flight messages that
-// never complete for a whole window.
 type Sample struct {
 	NodeID     string
 	Role       string
@@ -27,7 +24,6 @@ type Sample struct {
 	Generation uint64
 }
 
-// nodeProgress is the stalled-detection baseline of one node.
 type nodeProgress struct {
 	role         string
 	window       time.Duration
@@ -40,7 +36,6 @@ type nodeProgress struct {
 	haveReport   bool
 }
 
-// StalledNode is one stalled detection ready to be reported.
 type StalledNode struct {
 	ID         string
 	Role       string
@@ -72,8 +67,8 @@ func NewTracker(targets []Target, window time.Duration) *Tracker {
 	return t
 }
 
-// Observe folds one sample taken at now. A generation change resets the node
-// baseline, so stalled detection only measures the current process.
+// Observe folds one sample taken at now; a generation change resets the node
+// baseline so stalled detection only measures the current process.
 func (t *Tracker) Observe(s Sample, now time.Time) {
 	np := t.nodes[s.NodeID]
 	if np == nil {
@@ -97,11 +92,10 @@ func (t *Tracker) Observe(s Sample, now time.Time) {
 	np.inFlight = s.InFlight
 }
 
-// Stalled returns every node that holds in-flight messages and showed no
-// progress for the whole window: neither a count increase nor an observed
-// drain to zero in-flight. A node with no in-flight messages is idle, not
-// stalled, no matter how long ago it last processed; an unobserved node is
-// never reported.
+// Stalled returns every node holding in-flight messages with no progress for
+// the whole window: neither a count increase nor a drain to zero in-flight.
+// A node with no in-flight messages is idle, never stalled; an unobserved
+// node is never reported.
 func (t *Tracker) Stalled(now time.Time) []StalledNode {
 	var out []StalledNode
 	for id, np := range t.nodes {
@@ -120,7 +114,7 @@ func (t *Tracker) Stalled(now time.Time) []StalledNode {
 }
 
 // Reset records a stall report so the node is not re-reported before a full
-// window elapsed.
+// window elapses.
 func (t *Tracker) Reset(id string, now time.Time) {
 	if np := t.nodes[id]; np != nil {
 		np.lastReport = now
