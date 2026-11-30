@@ -757,3 +757,25 @@ func TestLowerCoordinatorReannouncesLeaderWithoutStealing(t *testing.T) {
 		t.Fatalf("node 3 leader = %d, want 2 (must not steal leadership)", got)
 	}
 }
+
+func TestElectionRunClosesLeaderChangesOnInvalidConfig(t *testing.T) {
+	// Timeout 0 fails validate; Run must return an error and still close
+	// its outbound channels.
+	e := NewElection(1, map[int]string{1: "n1", 2: "n2"}, nil,
+		ElectionConfig{Timeout: 0}, testutil.DiscardLogger())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := e.Run(ctx, make(chan protocol.Control)); err == nil {
+		t.Fatal("Run() = nil, want config validation error")
+	}
+
+	select {
+	case _, ok := <-e.LeaderChanges():
+		if ok {
+			t.Fatal("leader changes channel still open after Run returned")
+		}
+	case <-time.After(elTestDeadline):
+		t.Fatal("leader changes channel never closed after Run returned")
+	}
+}

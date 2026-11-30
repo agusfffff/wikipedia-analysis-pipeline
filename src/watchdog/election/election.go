@@ -120,6 +120,10 @@ func (e *Election) NotifyPeerEvent(ctx context.Context, event mesh.ConnectivityE
 }
 
 func (e *Election) Run(ctx context.Context, controls <-chan protocol.Control) error {
+	defer func() {
+		close(e.leaderChanges)
+		close(e.done)
+	}()
 	if err := e.cfg.validate(); err != nil {
 		return err
 	}
@@ -132,8 +136,6 @@ func (e *Election) Run(ctx context.Context, controls <-chan protocol.Control) er
 	err := state.run(ctx, controls)
 
 	state.stopTimer()
-	close(e.leaderChanges)
-	close(e.done)
 	return err
 }
 

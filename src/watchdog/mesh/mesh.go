@@ -235,6 +235,9 @@ func (m *PeerMesh) Send(ctx context.Context, peerID int, msg protocol.Control) b
 
 func (m *PeerMesh) Run(ctx context.Context) error {
 	if err := m.cfg.validate(); err != nil {
+		// No goroutines have started yet, so no sender can race this close.
+		close(m.controls)
+		close(m.events)
 		return err
 	}
 	m.ctx = ctx

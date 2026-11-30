@@ -526,3 +526,29 @@ func TestMeshRejectsUnknownPeer(t *testing.T) {
 	expectRejectClose(t, c)
 	expectNoMeshEvent(t, n.m.Events())
 }
+
+func TestMeshRunClosesEventsOnInvalidConfig(t *testing.T) {
+	// NewPeerMesh defaults zero-value fields, so a negative value is needed
+	// to make the config fail validate.
+	cfg := MeshConfig{
+		ReconnectInterval: -time.Second,
+		KeepAlive:         50 * time.Millisecond,
+		HandshakeTimeout:  500 * time.Millisecond,
+	}
+	m := NewPeerMesh(1, 1, nil, listenTCP(t), cfg, testutil.DiscardLogger())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := m.Run(ctx); err == nil {
+		t.Fatal("Run() = nil, want config validation error")
+	}
+
+	select {
+	case _, ok := <-m.Events():
+		if ok {
+			t.Fatal("events channel still open after Run returned")
+		}
+	case <-time.After(meshTestDeadline):
+		t.Fatal("events channel never closed after Run returned")
+	}
+}
