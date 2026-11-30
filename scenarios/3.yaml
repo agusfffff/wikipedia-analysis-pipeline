@@ -181,6 +181,10 @@ services:
       - PARTITIONS_R=2
       - TOP20_PREFIX=top20
       - TOP20_AMOUNT=2
+      - QUEUE_2020=2020
+      - SUM_Q5_QUANTITY=1
+      - QUEUE_2021=2021
+      - FILTER_Q5_QUANTITY=1
       - Q3_QUEUE=Abstract
       - REPLICA_ID=1
     depends_on:
@@ -210,6 +214,10 @@ services:
       - PARTITIONS_R=2
       - TOP20_PREFIX=top20
       - TOP20_AMOUNT=2
+      - QUEUE_2020=2020
+      - SUM_Q5_QUANTITY=1
+      - QUEUE_2021=2021
+      - FILTER_Q5_QUANTITY=1
       - Q3_QUEUE=Abstract
       - REPLICA_ID=2
     depends_on:
@@ -562,9 +570,9 @@ services:
       - RABBIT_PORT=5672
       - QUEUE_2020=2020
       - JOIN_PREFIX=agg
-      - SUM_PREFIX=sum_q5
+      - SUM_QUANTITY=1
       - JOIN_QUANTITY=1
-      - COUNT_WORDS_QUANTITY=1
+      - PARSER_QUANTITY=2
       - LOG_LEVEL=info
       - REPLICA_ID=1
     depends_on:

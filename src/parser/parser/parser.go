@@ -52,11 +52,14 @@ func (c articleClass) String() string {
 }
 
 // sentCounts per destination
-// data of ParsedEOF: Q1 and Bio per replica of results_q1 and results_q2
+// data of ParsedEOF: Q1 and Bio per replica of results_q1 and results_q2,
+// Abstract in total (Q3/Q4 partitions) and per replica of sum_q5 and filter_q5
 type sentCounts struct {
 	Q1       []uint32
 	Bio      []uint32
 	Abstract uint32
+	SumQ5    []uint32
+	FilterQ5 []uint32
 }
 
 // inputs of the final nodes
@@ -65,6 +68,16 @@ type Finals struct {
 	ResultsQ2     middleware.Middleware
 	WordsSharedQ3 Partitions
 	Top20Q4       Partitions
+	SumQ5         Replicas
+	FilterQ5      Replicas
+}
+
+// a final node split in replicas, each one gets the abstract batches k with
+// shard.Replica(k, Quantity) == its id (count_words routes them that way,
+// with or without data)
+type Replicas struct {
+	EOFExchange middleware.Middleware
+	Quantity    int
 }
 
 // a final node split in partitions, each one gets every abstract batch
@@ -89,6 +102,12 @@ func New(queues [ClassCount]middleware.Middleware, finals Finals, dir string, re
 	}
 	if resultsQ2Quantity <= 0 {
 		resultsQ2Quantity = 1
+	}
+	if finals.SumQ5.Quantity <= 0 {
+		finals.SumQ5.Quantity = 1
+	}
+	if finals.FilterQ5.Quantity <= 0 {
+		finals.FilterQ5.Quantity = 1
 	}
 	p := &Parser{
 		queues:            queues,
@@ -220,13 +239,15 @@ func (p *Parser) count(clientID string, k uint32, mask byte) {
 	}
 	if mask&(1<<classAbstract) != 0 {
 		m.Abstract++
+		m.SumQ5[shard.Replica(k, p.finals.SumQ5.Quantity)-1]++
+		m.FilterQ5[shard.Replica(k, p.finals.FilterQ5.Quantity)-1]++
 	}
 }
 
 func (p *Parser) sentCountsOf(clientID string) *sentCounts {
 	m, ok := p.counts[clientID]
 	if !ok {
-		m = &sentCounts{Q1: make([]uint32, p.resultsQ1Quantity), Bio: make([]uint32, p.resultsQ2Quantity)}
+		m = &sentCounts{Q1: make([]uint32, p.resultsQ1Quantity), Bio: make([]uint32, p.resultsQ2Quantity), SumQ5: make([]uint32, p.finals.SumQ5.Quantity), FilterQ5: make([]uint32, p.finals.FilterQ5.Quantity)}
 		p.counts[clientID] = m
 	}
 	return m
@@ -276,7 +297,7 @@ func (p *Parser) closeIfComplete(clientID string, res batchlog.Result) error {
 		return nil
 	}
 	m := p.sentCountsOf(clientID)
-	slog.Info("client complete, publishing ParsedEOF", "client", clientID, "q1", m.Q1, "bio", m.Bio, "abstract", m.Abstract)
+	slog.Info("client complete, publishing ParsedEOF", "client", clientID, "q1", m.Q1, "bio", m.Bio, "abstract", m.Abstract, "sum_q5", m.SumQ5, "filter_q5", m.FilterQ5)
 
 	err := p.sendPerReplica(p.queues[classQ1], m.Q1, func(n uint32) (*middleware.Message, error) {
 		return inner.SerializeParsedEOF(clientID, p.replicaID, n, 0, 0)
@@ -297,14 +318,17 @@ func (p *Parser) closeIfComplete(clientID string, res batchlog.Result) error {
 		return fmt.Errorf("publishing Q4 ParsedEOF: %w", err)
 	}
 
-	// TODO(paso 3): Q5 keeps the old closure until its final nodes
-	// move to batchlog
-	old, err := inner.SerializeParsedEOF(clientID, p.replicaID, sum(m.Q1), sum(m.Bio), m.Abstract)
+	err = p.sendPerReplica(p.finals.SumQ5.EOFExchange, m.SumQ5, func(n uint32) (*middleware.Message, error) {
+		return inner.SerializeParsedEOF(clientID, p.replicaID, 0, 0, n)
+	})
 	if err != nil {
-		return fmt.Errorf("serializing ParsedEOF: %w", err)
+		return fmt.Errorf("publishing sum_q5 ParsedEOF: %w", err)
 	}
-	if err := p.queues[classAbstract].SendWithKey(*old, "1"); err != nil {
-		return fmt.Errorf("publishing abstract ParsedEOF: %w", err)
+	err = p.sendPerReplica(p.finals.FilterQ5.EOFExchange, m.FilterQ5, func(n uint32) (*middleware.Message, error) {
+		return inner.SerializeParsedEOF(clientID, p.replicaID, 0, 0, n)
+	})
+	if err != nil {
+		return fmt.Errorf("publishing filter_q5 ParsedEOF: %w", err)
 	}
 
 	if err := p.log.Finish(clientID); err != nil {
@@ -341,14 +365,6 @@ func (p *Parser) sendToPartitions(parts Partitions, clientID string, abstract ui
 		}
 	}
 	return nil
-}
-
-func sum(counts []uint32) uint32 {
-	var total uint32
-	for _, n := range counts {
-		total += n
-	}
-	return total
 }
 
 // forwards the abort to every destination and finishes the client. forwarding

@@ -15,7 +15,7 @@ la coordinacion de EOF (stagesync):
   - results_q2 espera PARSER_QUANTITY closure reports (el parser los manda directo)
   - los top20_reducer esperan PARSER_QUANTITY ParsedEOF (el parser los manda directo)
   - top20_joiner espera PARTITIONS_R parciales y reparte por TOP20_JOINER_QUANTITY
-  - sum_q5 espera COUNT_WORDS_QUANTITY EOFs y reparte entre AVG_JOINER_QUANTITY joiners
+  - sum_q5 espera PARSER_QUANTITY ParsedEOF (el parser los manda directo) y reparte entre AVG_JOINER_QUANTITY joiners
   - avg_joiner espera SUM_Q5_QUANTITY parciales
 """
 
@@ -225,6 +225,10 @@ def build_services(cfg):
             f"PARTITIONS_R={cfg['PARTITIONS_R']}",
             "TOP20_PREFIX=top20",
             f"TOP20_AMOUNT={cfg['PARTITIONS_R']}",
+            "QUEUE_2020=2020",
+            f"SUM_Q5_QUANTITY={cfg['SUM_Q5_QUANTITY']}",
+            "QUEUE_2021=2021",
+            f"FILTER_Q5_QUANTITY={cfg['FILTER_Q5_QUANTITY']}",
             f"REPLICA_ID={i}",
         ])
 
@@ -334,9 +338,9 @@ def build_services(cfg):
         services[f"sum_q5_{i}"] = node("sum_q5", RABBIT_ENV + [
             "QUEUE_2020=2020",
             "JOIN_PREFIX=agg",
-            "SUM_PREFIX=sum_q5",
+            f"SUM_QUANTITY={cfg['SUM_Q5_QUANTITY']}",
             f"JOIN_QUANTITY={cfg['AVG_JOINER_QUANTITY']}",
-            f"COUNT_WORDS_QUANTITY={cfg['COUNT_WORDS_QUANTITY']}",
+            f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             "LOG_LEVEL=info",
             f"REPLICA_ID={i}",
         ])

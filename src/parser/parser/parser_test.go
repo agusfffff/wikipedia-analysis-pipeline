@@ -103,14 +103,15 @@ var (
 	allClasses   = article("2020-01-01", "en", `[{"name":"Biography"}]`, "abs")
 )
 
-// q2results, wordsShared and top20: inputs of results_q2, words_shared and
-// top20_reducer, where the parser sends its ParsedEOF
+// q2results, wordsShared, top20, sumQ5 and filterQ5: inputs of results_q2,
+// words_shared, top20_reducer, sum_q5 and filter_q5, where the parser sends
+// its ParsedEOF
 type queues struct {
-	q1, bio, abstract, q2results, wordsShared, top20 *middlewaretest.FakeMiddleware
+	q1, bio, abstract, q2results, wordsShared, top20, sumQ5, filterQ5 *middlewaretest.FakeMiddleware
 }
 
 func newQueues() queues {
-	return queues{middlewaretest.New(), middlewaretest.New(), middlewaretest.New(), middlewaretest.New(), middlewaretest.New(), middlewaretest.New()}
+	return queues{middlewaretest.New(), middlewaretest.New(), middlewaretest.New(), middlewaretest.New(), middlewaretest.New(), middlewaretest.New(), middlewaretest.New(), middlewaretest.New()}
 }
 
 // parser replica 1 of 1 whose log lives in dir, with 1 results_q2 replica
@@ -124,7 +125,8 @@ func newParserWithQ2(t *testing.T, dir string, q queues, resultsQ1, resultsQ2 in
 	return newParserWithAll(t, dir, q, resultsQ1, resultsQ2, 1)
 }
 
-// partitions: how many Q3 (q3_0, q3_1...) and Q4 (top20_1, top20_2...) partitions
+// partitions: how many Q3 (q3_0, q3_1...) and Q4 (top20_1, top20_2...)
+// partitions, and sum_q5 and filter_q5 replicas
 func newParserWithAll(t *testing.T, dir string, q queues, resultsQ1, resultsQ2, partitions int) *Parser {
 	t.Helper()
 	var q3Keys, top20Keys []string
@@ -136,6 +138,8 @@ func newParserWithAll(t *testing.T, dir string, q queues, resultsQ1, resultsQ2, 
 		ResultsQ2:     q.q2results,
 		WordsSharedQ3: Partitions{EOFExchange: q.wordsShared, Keys: q3Keys},
 		Top20Q4:       Partitions{EOFExchange: q.top20, Keys: top20Keys},
+		SumQ5:         Replicas{EOFExchange: q.sumQ5, Quantity: partitions},
+		FilterQ5:      Replicas{EOFExchange: q.filterQ5, Quantity: partitions},
 	}
 	p, err := New([ClassCount]middleware.Middleware{q.q1, q.bio, q.abstract}, finals, dir, 1, 1, resultsQ1, resultsQ2)
 	if err != nil {
@@ -276,15 +280,41 @@ func TestBatchesWithoutQ1DoNotCount(t *testing.T) {
 	}
 }
 
-func TestSendsTheTotalsToAbstract(t *testing.T) {
+// k 1 and 3 go to sum_q5 replica 1, k 2 to replica 2 (as count_words routes them)
+func TestClosesWithWhatEachSumQ5ReplicaGot(t *testing.T) {
+	q := newQueues()
+	p := newParserWithAll(t, t.TempDir(), q, 1, 1, 2)
+
+	process(t, p, batch(t, "c1", 1, allClasses), batch(t, "c1", 2, onlyAbstract), batch(t, "c1", 3, onlyAbstract), gatewayEOF(t, "c1", 3))
+
+	eofs := parsedEOFs(t, q.sumQ5)
+	if len(eofs) != 2 || eofs[0] != (parsedEOF{"1", 0, 0, 2}) || eofs[1] != (parsedEOF{"2", 0, 0, 1}) {
+		t.Errorf("Q5 ParsedEOF = %+v, want replica 1 with 2 and replica 2 with 1", eofs)
+	}
+}
+
+// filter_q5 gets the same k as sum_q5 (count_words sends every k to both)
+func TestClosesWithWhatEachFilterQ5ReplicaGot(t *testing.T) {
+	q := newQueues()
+	p := newParserWithAll(t, t.TempDir(), q, 1, 1, 2)
+
+	process(t, p, batch(t, "c1", 1, allClasses), batch(t, "c1", 2, onlyAbstract), batch(t, "c1", 3, onlyAbstract), gatewayEOF(t, "c1", 3))
+
+	eofs := parsedEOFs(t, q.filterQ5)
+	if len(eofs) != 2 || eofs[0] != (parsedEOF{"1", 0, 0, 2}) || eofs[1] != (parsedEOF{"2", 0, 0, 1}) {
+		t.Errorf("filter_q5 ParsedEOF = %+v, want replica 1 with 2 and replica 2 with 1", eofs)
+	}
+}
+
+// the tokenizer drops it: the ParsedEOF goes straight to sum_q5 and filter_q5
+func TestAbstractGetsNoParsedEOF(t *testing.T) {
 	q := newQueues()
 	p := newParser(t, t.TempDir(), q, 1)
 
-	process(t, p, batch(t, "c1", 1, allClasses), batch(t, "c1", 2, onlyAbstract), gatewayEOF(t, "c1", 2))
+	process(t, p, batch(t, "c1", 1, onlyAbstract), gatewayEOF(t, "c1", 1))
 
-	want := parsedEOF{"1", 1, 1, 2}
-	if eofs := parsedEOFs(t, q.abstract); len(eofs) != 1 || eofs[0] != want {
-		t.Errorf("abstract ParsedEOF = %+v, want %+v", eofs, want)
+	if eofs := parsedEOFs(t, q.abstract); len(eofs) != 0 {
+		t.Errorf("abstract ParsedEOF = %+v, want none", eofs)
 	}
 }
 

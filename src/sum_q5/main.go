@@ -32,11 +32,6 @@ func loadConfig() (sum.SumConfig, error) {
 		return sum.SumConfig{}, errors.New("QUEUE_2020 environment variable is required")
 	}
 
-	sumPrefix := os.Getenv("SUM_PREFIX")
-	if sumPrefix == "" {
-		return sum.SumConfig{}, errors.New("SUM_PREFIX environment variable is required")
-	}
-
 	joinQuantity, err := strconv.Atoi(os.Getenv("JOIN_QUANTITY"))
 	if err != nil || joinQuantity <= 0 {
 		return sum.SumConfig{}, errors.New("JOIN_QUANTITY environment variable is required and must be a positive number")
@@ -47,46 +42,45 @@ func loadConfig() (sum.SumConfig, error) {
 		return sum.SumConfig{}, errors.New("JOIN_PREFIX environment variable is required")
 	}
 
-	countWordsQuantity, err := strconv.Atoi(os.Getenv("COUNT_WORDS_QUANTITY"))
-	if err != nil || countWordsQuantity <= 0 {
-		return sum.SumConfig{}, errors.New("COUNT_WORDS_QUANTITY environment variable is required and must be a positive number")
+	// replicas of sum_q5: this one gets the k with shard.Replica(k, SUM_QUANTITY) == REPLICA_ID
+	sumQuantity, err := strconv.Atoi(os.Getenv("SUM_QUANTITY"))
+	if err != nil || sumQuantity <= 0 {
+		return sum.SumConfig{}, errors.New("SUM_QUANTITY environment variable is required and must be a positive number")
+	}
+
+	// every parser replica sends this replica its ParsedEOF
+	parserQuantity, err := strconv.Atoi(os.Getenv("PARSER_QUANTITY"))
+	if err != nil || parserQuantity <= 0 {
+		return sum.SumConfig{}, errors.New("PARSER_QUANTITY environment variable is required and must be a positive number")
 	}
 
 	return sum.SumConfig{
-		Id:                 id,
-		MomHost:            momHost,
-		MomPort:            momPort,
-		InputQueue:         inputQueue,
-		SumPrefix:          sumPrefix,
-		JoinQuantity:       joinQuantity,
-		JoinPrefix:         joinPrefix,
-		CountWordsQuantity: countWordsQuantity,
+		Id:             id,
+		MomHost:        momHost,
+		MomPort:        momPort,
+		InputQueue:     inputQueue,
+		SumQuantity:    sumQuantity,
+		ParserQuantity: parserQuantity,
+		JoinQuantity:   joinQuantity,
+		JoinPrefix:     joinPrefix,
 	}, nil
 }
 
-func createMiddlewares(config sum.SumConfig) (middleware.Middleware, middleware.Middleware, middleware.Middleware, error) {
+func createMiddlewares(config sum.SumConfig) (middleware.Middleware, middleware.Middleware, error) {
 	connSettings := middleware.ConnSettings{Hostname: config.MomHost, Port: config.MomPort}
 
 	inputQueue, err := middleware.CreateExchangeMiddleware(config.InputQueue, []string{strconv.Itoa(config.Id)}, connSettings)
 	if err != nil {
-		return nil, nil, nil, err
-	}
-
-	controlKeys := []string{sum.ControlEOFKey, strconv.Itoa(config.Id)}
-	controlExchange, err := middleware.CreateExchangeMiddleware(config.SumPrefix+"_control", controlKeys, connSettings)
-	if err != nil {
-		inputQueue.Close()
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 
 	joinsExchange, err := middleware.CreateExchangeMiddleware(config.JoinPrefix, nil, connSettings)
 	if err != nil {
 		inputQueue.Close()
-		controlExchange.Close()
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 
-	return inputQueue, controlExchange, joinsExchange, nil
+	return inputQueue, joinsExchange, nil
 }
 
 func run() int {
@@ -101,13 +95,19 @@ func run() int {
 		return 1
 	}
 
-	inputQueue, controlExchange, joinsExchange, err := createMiddlewares(config)
+	inputQueue, joinsExchange, err := createMiddlewares(config)
 	if err != nil {
 		slog.Error("While creating middlewares", "err", err)
 		return 1
 	}
 
-	server := sum.NewSum(config, inputQueue, controlExchange, joinsExchange)
+	server, err := sum.NewSum(config, inputQueue, joinsExchange)
+	if err != nil {
+		slog.Error("While loading sum state", "err", err)
+		inputQueue.Close()
+		joinsExchange.Close()
+		return 1
+	}
 
 	slog.Info("node started")
 

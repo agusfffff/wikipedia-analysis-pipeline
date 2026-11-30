@@ -394,6 +394,10 @@ services:
       - PARTITIONS_R=2
       - TOP20_PREFIX=top20
       - TOP20_AMOUNT=2
+      - QUEUE_2020=2020
+      - SUM_Q5_QUANTITY=3
+      - QUEUE_2021=2021
+      - FILTER_Q5_QUANTITY=3
       - Q3_QUEUE=Abstract
       - PARSER_QUANTITY=3
       - RESULTS_Q1_QUANTITY=3
@@ -426,6 +430,10 @@ services:
       - PARTITIONS_R=2
       - TOP20_PREFIX=top20
       - TOP20_AMOUNT=2
+      - QUEUE_2020=2020
+      - SUM_Q5_QUANTITY=3
+      - QUEUE_2021=2021
+      - FILTER_Q5_QUANTITY=3
       - Q3_QUEUE=Abstract
       - PARSER_QUANTITY=3
       - RESULTS_Q1_QUANTITY=3
@@ -458,6 +466,10 @@ services:
       - PARTITIONS_R=2
       - TOP20_PREFIX=top20
       - TOP20_AMOUNT=2
+      - QUEUE_2020=2020
+      - SUM_Q5_QUANTITY=3
+      - QUEUE_2021=2021
+      - FILTER_Q5_QUANTITY=3
       - Q3_QUEUE=Abstract
       - PARSER_QUANTITY=3
       - RESULTS_Q1_QUANTITY=3
@@ -1201,9 +1213,9 @@ services:
       - STATE_DIR=/var/lib/tp-state
       - QUEUE_2020=2020
       - JOIN_PREFIX=agg
-      - SUM_PREFIX=sum_q5
+      - SUM_QUANTITY=3
       - JOIN_QUANTITY=3
-      - COUNT_WORDS_QUANTITY=3
+      - PARSER_QUANTITY=3
       - LOG_LEVEL=info
       - REPLICA_ID=1
     depends_on:
@@ -1227,9 +1239,9 @@ services:
       - STATE_DIR=/var/lib/tp-state
       - QUEUE_2020=2020
       - JOIN_PREFIX=agg
-      - SUM_PREFIX=sum_q5
+      - SUM_QUANTITY=3
       - JOIN_QUANTITY=3
-      - COUNT_WORDS_QUANTITY=3
+      - PARSER_QUANTITY=3
       - LOG_LEVEL=info
       - REPLICA_ID=2
     depends_on:
@@ -1253,9 +1265,9 @@ services:
       - STATE_DIR=/var/lib/tp-state
       - QUEUE_2020=2020
       - JOIN_PREFIX=agg
-      - SUM_PREFIX=sum_q5
+      - SUM_QUANTITY=3
       - JOIN_QUANTITY=3
-      - COUNT_WORDS_QUANTITY=3
+      - PARSER_QUANTITY=3
       - LOG_LEVEL=info
       - REPLICA_ID=3
     depends_on:

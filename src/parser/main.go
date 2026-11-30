@@ -31,6 +31,10 @@ type Config struct {
 	Q3Partitions      int
 	Top20Exch         string
 	Top20Partitions   int
+	Queue2020         string
+	SumQ5Quantity     int
+	Queue2021         string
+	FilterQ5Quantity  int
 }
 
 func loadConfig() (Config, error) {
@@ -102,6 +106,30 @@ func loadConfig() (Config, error) {
 		return Config{}, errors.New("TOP20_AMOUNT environment variable is required and must be a positive number")
 	}
 
+	// sum_q5's input exchange (count_words routes it by replica, from 1)
+	queue2020 := os.Getenv("QUEUE_2020")
+	if queue2020 == "" {
+		return Config{}, errors.New("QUEUE_2020 environment variable is required")
+	}
+
+	// the same SUM_Q5_QUANTITY count_words gets
+	sumQ5Quantity, err := strconv.Atoi(os.Getenv("SUM_Q5_QUANTITY"))
+	if err != nil || sumQ5Quantity <= 0 {
+		return Config{}, errors.New("SUM_Q5_QUANTITY environment variable is required and must be a positive number")
+	}
+
+	// filter_q5's input exchange (count_words routes it by replica, from 1)
+	queue2021 := os.Getenv("QUEUE_2021")
+	if queue2021 == "" {
+		return Config{}, errors.New("QUEUE_2021 environment variable is required")
+	}
+
+	// the same FILTER_Q5_QUANTITY count_words gets
+	filterQ5Quantity, err := strconv.Atoi(os.Getenv("FILTER_Q5_QUANTITY"))
+	if err != nil || filterQ5Quantity <= 0 {
+		return Config{}, errors.New("FILTER_Q5_QUANTITY environment variable is required and must be a positive number")
+	}
+
 	parserQty := 1
 	if v := os.Getenv("PARSER_QUANTITY"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
@@ -139,6 +167,10 @@ func loadConfig() (Config, error) {
 		Q3Partitions:      q3Partitions,
 		Top20Exch:         top20Exch,
 		Top20Partitions:   top20Partitions,
+		Queue2020:         queue2020,
+		SumQ5Quantity:     sumQ5Quantity,
+		Queue2021:         queue2021,
+		FilterQ5Quantity:  filterQ5Quantity,
 	}, nil
 }
 
@@ -222,11 +254,29 @@ func run() int {
 	}
 	defer top20.Close()
 
+	// sum_q5's input exchange, routed by replica (1..SUM_Q5_QUANTITY)
+	sumQ5, err := middleware.CreateExchangeMiddleware(config.Queue2020, nil, middleware.ConnSettings{Hostname: config.MomHost, Port: config.MomPort})
+	if err != nil {
+		slog.Error("While creating sum_q5 middleware", "err", err)
+		return 1
+	}
+	defer sumQ5.Close()
+
+	// filter_q5's input exchange, routed by replica (1..FILTER_Q5_QUANTITY)
+	filterQ5, err := middleware.CreateExchangeMiddleware(config.Queue2021, nil, middleware.ConnSettings{Hostname: config.MomHost, Port: config.MomPort})
+	if err != nil {
+		slog.Error("While creating filter_q5 middleware", "err", err)
+		return 1
+	}
+	defer filterQ5.Close()
+
 	finals := parser.Finals{
 		ResultsQ2: q2Results,
 		// split_words numbers its partitions from 0, sum_q4 from 1
 		WordsSharedQ3: parser.Partitions{EOFExchange: wordsShared, Keys: partitionKeys(config.Q3Prefix, 0, config.Q3Partitions)},
 		Top20Q4:       parser.Partitions{EOFExchange: top20, Keys: partitionKeys(config.Top20Exch, 1, config.Top20Partitions)},
+		SumQ5:         parser.Replicas{EOFExchange: sumQ5, Quantity: config.SumQ5Quantity},
+		FilterQ5:      parser.Replicas{EOFExchange: filterQ5, Quantity: config.FilterQ5Quantity},
 	}
 	p, err := parser.New(queues, finals, state.ResolveDir("parser", config.Id), config.Id, config.ParserQuantity, config.ResultsQ1Quantity, config.ResultsQ2Quantity)
 	if err != nil {
