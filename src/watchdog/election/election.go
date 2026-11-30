@@ -327,7 +327,9 @@ func (s *electionState) handleControl(msg protocol.Control) {
 // proclaim itself and steal leadership on a stale ELECTION (anti-flap). A
 // stale coordinator — learned second-hand and never re-confirmed — is
 // challenged instead: re-announcing it forever would livelock the cluster
-// once it is dead.
+// once it is dead. One's own leadership is exempt: a node needs no external
+// confirmation of its own liveness, and challenging itself would emit a
+// spurious {self,self} leader change and bounce the watchdog's term.
 func (s *electionState) handleElection(fromID int) {
 	if s.down[fromID] || fromID > s.e.id {
 		return
@@ -341,7 +343,7 @@ func (s *electionState) handleElection(fromID int) {
 		return
 	}
 	if leader := s.e.Leader(); leader != 0 {
-		if s.leaderFresh() {
+		if leader == s.e.id || s.leaderFresh() {
 			reannounce := protocol.Control{Type: protocol.CoordinatorType, FromID: uint32(leader)}
 			s.sendControl(fromID, reannounce)
 			s.e.logger.Info("coordinator re-announced to lower candidate",
@@ -372,7 +374,9 @@ func (s *electionState) handleOK(fromID int) {
 // and a lower one does not displace a freshly confirmed leader — the standing
 // coordinator is re-announced to fromID so anti-flap is preserved without
 // stealing leadership. A stale leader is displaced instead: re-announcing it
-// would livelock the cluster once it is dead.
+// would livelock the cluster once it is dead. One's own leadership is exempt:
+// a live leader never yields to a lower ID just because its own confirmation
+// window expired.
 func (s *electionState) handleCoordinator(fromID int) {
 	if s.down[fromID] {
 		return
@@ -385,7 +389,7 @@ func (s *electionState) handleCoordinator(fromID int) {
 		s.stopTimer()
 		s.leaderConfirmedAt = time.Now()
 	default:
-		if s.leaderFresh() {
+		if leader == s.e.id || s.leaderFresh() {
 			reannounce := protocol.Control{Type: protocol.CoordinatorType, FromID: uint32(leader)}
 			s.sendControl(fromID, reannounce)
 			s.e.logger.Info("coordinator re-announced to lower coordinator",

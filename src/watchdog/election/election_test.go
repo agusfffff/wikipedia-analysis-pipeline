@@ -822,6 +822,113 @@ func TestStaleLeaderChallengedByLowerCoordinator(t *testing.T) {
 	waitLeader(t, n2.e, 1)
 }
 
+// TestLiveLeaderReannouncesSelfPastConfirmationWindow verifica que un líder
+// vivo no se desafía a sí mismo por haber expirado su propia ventana de
+// confirmación: un nodo no necesita confirmación externa de su propia
+// vivacidad. Ante un ELECTION de un peer menor, re-anuncia su COORDINATOR
+// sin transitar por leader 0 (que emitiría un LeaderChange{self,self} y
+// re-iniciaría el término del watchdog).
+func TestLiveLeaderReannouncesSelfPastConfirmationWindow(t *testing.T) {
+	net := newFakeNetwork(1, 2, 3)
+	peers := map[int]string{1: "n1", 2: "n2", 3: "n3"}
+	n3 := startFakeElection(t, 3, peers, net, testutil.DiscardLogger())
+
+	// Node 3 is the highest ID: when its observer period expires it becomes
+	// leader with no higher peer to consult.
+	waitLeader(t, n3.e, 3)
+	change := nextLeaderChange(t, n3.e.LeaderChanges())
+	if change != (LeaderChange{OldLeader: 0, NewLeader: 3}) {
+		t.Fatalf("leader change = %+v, want {0 3}", change)
+	}
+
+	// Drain the startup COORDINATOR(3) broadcast to peers 1 and 2.
+	for _, id := range []int{1, 2} {
+		select {
+		case msg := <-net.controls[id]:
+			if msg != (protocol.Control{Type: protocol.CoordinatorType, FromID: 3}) {
+				t.Fatalf("node %d got %+v, want COORDINATOR(3)", id, msg)
+			}
+		case <-time.After(elTestDeadline):
+			t.Fatalf("node %d did not receive startup COORDINATOR(3)", id)
+		}
+	}
+
+	// The leader's own confirmation expires: nothing sends it a COORDINATOR.
+	time.Sleep(elTestTimeout + 100*time.Millisecond)
+
+	net.deliver(3, protocol.Control{Type: protocol.ElectionType, FromID: 1})
+
+	// It answers OK and calmly re-announces itself as coordinator.
+	select {
+	case msg := <-net.controls[1]:
+		if msg != (protocol.Control{Type: protocol.OKType, FromID: 3}) {
+			t.Fatalf("node 1 got %+v, want OK(3)", msg)
+		}
+	case <-time.After(elTestDeadline):
+		t.Fatal("node 1 did not receive OK(3)")
+	}
+	select {
+	case msg := <-net.controls[1]:
+		if msg != (protocol.Control{Type: protocol.CoordinatorType, FromID: 3}) {
+			t.Fatalf("node 1 got %+v, want COORDINATOR(3)", msg)
+		}
+	case <-time.After(elTestDeadline):
+		t.Fatal("node 1 did not receive re-announced COORDINATOR(3)")
+	}
+
+	// No {self,self} leader change: the standing leader is untouched.
+	expectNoLeaderChange(t, n3.e.LeaderChanges(), 2*elTestTimeout)
+	if got := n3.e.Leader(); got != 3 {
+		t.Fatalf("leader = %d, want 3 (live leader must not challenge itself)", got)
+	}
+}
+
+// TestLiveLeaderKeepsLeadershipAgainstLowerCoordinatorPastConfirmationWindow
+// verifica que un COORDINATOR de un peer menor no desplaza a un líder vivo
+// propio aunque su ventana de confirmación haya expirado: el líder re-anuncia
+// su COORDINATOR y conserva el liderazgo (invariante bully: el mayor ID vivo
+// no cede ante uno menor).
+func TestLiveLeaderKeepsLeadershipAgainstLowerCoordinatorPastConfirmationWindow(t *testing.T) {
+	net := newFakeNetwork(1, 2, 3)
+	peers := map[int]string{1: "n1", 2: "n2", 3: "n3"}
+	n3 := startFakeElection(t, 3, peers, net, testutil.DiscardLogger())
+
+	waitLeader(t, n3.e, 3)
+	change := nextLeaderChange(t, n3.e.LeaderChanges())
+	if change != (LeaderChange{OldLeader: 0, NewLeader: 3}) {
+		t.Fatalf("leader change = %+v, want {0 3}", change)
+	}
+
+	// Drain the startup COORDINATOR(3) broadcast to peers 1 and 2.
+	for _, id := range []int{1, 2} {
+		select {
+		case msg := <-net.controls[id]:
+			if msg != (protocol.Control{Type: protocol.CoordinatorType, FromID: 3}) {
+				t.Fatalf("node %d got %+v, want COORDINATOR(3)", id, msg)
+			}
+		case <-time.After(elTestDeadline):
+			t.Fatalf("node %d did not receive startup COORDINATOR(3)", id)
+		}
+	}
+
+	time.Sleep(elTestTimeout + 100*time.Millisecond)
+
+	net.deliver(3, protocol.Control{Type: protocol.CoordinatorType, FromID: 1})
+
+	select {
+	case msg := <-net.controls[1]:
+		if msg != (protocol.Control{Type: protocol.CoordinatorType, FromID: 3}) {
+			t.Fatalf("node 1 got %+v, want COORDINATOR(3)", msg)
+		}
+	case <-time.After(elTestDeadline):
+		t.Fatal("node 1 did not receive re-announced COORDINATOR(3)")
+	}
+	expectNoLeaderChange(t, n3.e.LeaderChanges(), 2*elTestTimeout)
+	if got := n3.e.Leader(); got != 3 {
+		t.Fatalf("leader = %d, want 3 (live leader must not yield to a lower ID)", got)
+	}
+}
+
 func TestElectionRunClosesLeaderChangesOnInvalidConfig(t *testing.T) {
 	// Timeout 0 fails validate; Run must return an error and still close
 	// its outbound channels.
