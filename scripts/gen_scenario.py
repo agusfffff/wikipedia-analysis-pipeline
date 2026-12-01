@@ -212,6 +212,7 @@ def watchdogs(cfg, monitored):
         service = node("watchdog", env, ports=None, depends_on_rabbit=False, healthcheck=True)
         service["container_name"] = f"watchdog_{i}"
         service["volumes"] = ["/var/run/docker.sock:/var/run/docker.sock"]
+        service["depends_on"] = {"router": {"condition": "service_healthy"}}
         services[f"watchdog_{i}"] = service
     return services
 
@@ -438,16 +439,23 @@ def build_services(cfg):
         services[name]["depends_on"] = {n: dict(healthy) for n in nodes}
     services["router"]["depends_on"] = {name: dict(healthy) for name in gateways}
     for i in range(1, cfg["CLIENT_QUANTITY"] + 1):
+        data_dir = cfg.get(f"CLIENT_{i}_DATA_DIR") or cfg["CLIENT_DATA_DIR"]
         client = node("client", [
             "ROUTER_HOST=router",
             "ROUTER_PORT=8000",
-            f"DATA_DIR={cfg['CLIENT_DATA_DIR']}",
+            f"DATA_DIR={data_dir}",
             "OUTPUT_DIR=/output",
             "BATCH_SIZE=500",
         ], ports=None, depends_on_rabbit=False, healthcheck=False)
         # each client gets its own output directory so their CSVs never collide
         client["container_name"] = f"client_{i}"
         client["volumes"] = ["./datasets:/data:ro", f"./output/client_{i}:/output:rw"]
+        client["depends_on"] = {
+            "router": dict(healthy),
+            "watchdog_1": dict(healthy),
+            "watchdog_2": dict(healthy),
+            "watchdog_3": dict(healthy),
+        }
         services[f"client_{i}"] = client
 
     if cfg["CHAOS_MONKEY_QUANTITY"] >= 1:
@@ -471,7 +479,12 @@ def build_services(cfg):
         )
         chaos["container_name"] = "chaos_monkey"
         chaos["volumes"] = ["/var/run/docker.sock:/var/run/docker.sock"]
-        chaos["depends_on"] = {"router": dict(healthy)}
+        chaos["depends_on"] = {
+            "router": dict(healthy),
+            "watchdog_1": dict(healthy),
+            "watchdog_2": dict(healthy),
+            "watchdog_3": dict(healthy),
+        }
         services["chaos_monkey"] = chaos
 
     # monitored targets: every worker plus the router, with stable container

@@ -1,6 +1,6 @@
 SCENARIO ?= 1
 
-.PHONY: all up up-infra up-clients up-clientes down logs build switch gen clean ps chaos-kill watch-failures
+.PHONY: all up up-infra up-clients up-clientes down logs build switch gen clean ps chaos-kill watch-failures demo-chaos demo-catastrophe demo-leader demo-client-drop demo-duplication demo-all
 
 all: build
 
@@ -53,6 +53,26 @@ chaos-kill:
 
 watch-failures:
 	@./scripts/watch_failures.sh $(SINCE)
+
+DEMO_ARGS ?=
+
+demo-chaos:
+	@./scripts/run_demo.sh chaos $(DEMO_ARGS)
+
+demo-catastrophe:
+	@./scripts/run_demo.sh catastrophe $(DEMO_ARGS)
+
+demo-leader:
+	@./scripts/run_demo.sh leader $(DEMO_ARGS)
+
+demo-client-drop:
+	@./scripts/run_demo.sh client-drop $(DEMO_ARGS)
+
+demo-duplication:
+	@./scripts/run_demo.sh duplication $(DEMO_ARGS)
+
+demo-all:
+	@./scripts/run_demo.sh all $(DEMO_ARGS)
 
 clean:
 	docker compose down -v --remove-orphans

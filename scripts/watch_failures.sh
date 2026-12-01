@@ -15,15 +15,18 @@ set -u
 
 SINCE="${1:-2m}"
 
-containers=$(docker ps --format '{{.Names}}' | grep -E '^(chaos_monkey|watchdog_)' || true)
+containers=$(docker ps -a --format '{{.Names}}' | grep -E '^(chaos_monkey|watchdog_)' || true)
 if [ -z "$containers" ]; then
-    echo "no chaos_monkey/watchdog containers are running" >&2
+    echo "no chaos_monkey/watchdog containers found" >&2
     exit 1
 fi
 
 pids=""
 cleanup() {
-    for p in $pids; do kill "$p" 2>/dev/null; done
+    for p in $pids; do
+        pkill -P "$p" 2>/dev/null || true
+        kill "$p" 2>/dev/null || true
+    done
     exit 0
 }
 trap cleanup INT TERM
@@ -77,16 +80,28 @@ format_events() {
     done
 }
 
+follow_container() {
+    local c="$1" filter="$2" since="$3"
+    while true; do
+        # Exit cleanly once the container is removed (e.g. docker compose down)
+        docker container inspect "$c" >/dev/null 2>&1 || return 0
+        # shellcheck disable=SC2086
+        docker logs -f --tail 1000 --since "$since" "$c" 2>&1 \
+            | grep --line-buffered -E "$filter" \
+            | format_events || true
+        # Re-attach after SIGKILL + watchdog restart without replaying old history
+        since="1s"
+        sleep 1
+    done
+}
+
 for c in $containers; do
     if [ "$c" = "${c#chaos_monkey}" ]; then
         filter="$READ_EVENTS"
     else
         filter='msg="killing container"'
     fi
-    # shellcheck disable=SC2086
-    docker logs -f --tail 1000 --since "$SINCE" "$c" 2>&1 \
-        | grep --line-buffered -E "$filter" \
-        | format_events &
+    follow_container "$c" "$filter" "$SINCE" &
     pids="$pids $!"
 done
 
