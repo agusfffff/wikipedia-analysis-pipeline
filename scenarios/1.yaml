@@ -574,7 +574,7 @@ services:
     environment:
       - ROUTER_HOST=router
       - ROUTER_PORT=8000
-      - DATA_DIR=/data/full
+      - DATA_DIR=/data/demo
       - OUTPUT_DIR=/output
       - BATCH_SIZE=500
     networks:

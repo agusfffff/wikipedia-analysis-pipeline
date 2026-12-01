@@ -1,6 +1,6 @@
 SCENARIO ?= 1
 
-.PHONY: all up up-infra up-clients down logs build switch gen clean ps chaos-kill watch-failures
+.PHONY: all up up-infra up-clients up-clientes down logs build switch gen clean ps chaos-kill watch-failures
 
 all: build
 
@@ -11,7 +11,14 @@ up-infra:
 	@docker compose config --services | grep -v '^client_' | xargs docker compose up -d
 
 up-clients:
-	docker compose up -d client_1 client_2 client_3
+	@services=$$(docker compose config --services | grep -E '^client_[0-9]+$$' || true); \
+	if [ -z "$$services" ]; then \
+		echo "No client services found in docker-compose.yaml" >&2; \
+		exit 1; \
+	fi; \
+	docker compose up -d $$services
+
+up-clientes: up-clients
 
 down:
 	docker compose down -v --remove-orphans

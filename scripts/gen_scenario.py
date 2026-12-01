@@ -27,30 +27,30 @@ import sys
 import yaml
 
 DEFAULTS = {
-    "GATEWAY_QUANTITY": 1,
-    "PARSER_QUANTITY": 1,
-    "RESULTS_Q1_QUANTITY": 1,
-    "RESULTS_Q2_QUANTITY": 1,
-    "TOKENIZER_QUANTITY": 1,
-    "IMAGES_DOWNLOADER_QUANTITY": 1,
-    "SPLIT_WORDS_QUANTITY": 1,
+    "GATEWAY_QUANTITY": 3,
+    "PARSER_QUANTITY": 3,
+    "RESULTS_Q1_QUANTITY": 3,
+    "RESULTS_Q2_QUANTITY": 3,
+    "TOKENIZER_QUANTITY": 3,
+    "IMAGES_DOWNLOADER_QUANTITY": 3,
+    "SPLIT_WORDS_QUANTITY": 3,
     "PARTITIONS_R": 2,
-    "SUM_Q4_QUANTITY": 1,
-    "TOP20_JOINER_QUANTITY": 1,
-    "COUNT_WORDS_QUANTITY": 1,
-    "SUM_Q5_QUANTITY": 1,
-    "AVG_JOINER_QUANTITY": 1,
-    "FILTER_Q5_QUANTITY": 1,
-    "CLIENT_QUANTITY": 1,
-    "CLIENT_DATA_DIR": "/data/full",
-    "MOCK_IMAGE_DOWNLOAD": "false",
-    "CHAOS_MONKEY_QUANTITY": 0,
-    "CHAOS_INTERVAL": "15s",
-    "CHAOS_INITIAL_DELAY": "10s",
-    "CHAOS_COOLDOWN": "30s",
+    "SUM_Q4_QUANTITY": 3,
+    "TOP20_JOINER_QUANTITY": 3,
+    "COUNT_WORDS_QUANTITY": 3,
+    "SUM_Q5_QUANTITY": 3,
+    "AVG_JOINER_QUANTITY": 3,
+    "FILTER_Q5_QUANTITY": 3,
+    "CLIENT_QUANTITY": 3,
+    "CLIENT_DATA_DIR": "/data/demo1",
+    "MOCK_IMAGE_DOWNLOAD": "true",
+    "CHAOS_MONKEY_QUANTITY": 1,
+    "CHAOS_INTERVAL": "1s",
+    "CHAOS_INITIAL_DELAY": "1s",
+    "CHAOS_COOLDOWN": "4s",
     "CHAOS_SIGNAL": "SIGKILL",
     "CHAOS_TARGETS": "",
-    "CHAOS_EXCLUDE": "rabbitmq,client,chaos_monkey,watchdog",
+    "CHAOS_EXCLUDE": "rabbitmq,client,chaos_monkey,watchdog,router,gateway",
     "WD_RECONNECT_INTERVAL": "1s",
     "WD_TCP_KEEPALIVE": "5s",
     "WD_ELECTION_TIMEOUT": "5s",
@@ -337,6 +337,7 @@ def build_services(cfg):
             "WORDS_EXCHANGE=Words",
             "SPLIT_WORDS_EXCHANGE=split_words",
             f"PARTITIONS_R={cfg['PARTITIONS_R']}",
+            f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             f"REPLICA_ID={i}",
         ])
 
@@ -357,6 +358,8 @@ def build_services(cfg):
             "WORDS_QUEUE=words.sum_q4",
             "TOP20_PREFIX=top20",
             f"TOP20_AMOUNT={r}",
+            "SUM_PREFIX=sum_q4",
+            f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             f"REPLICA_ID={i}",
             "LOG_LEVEL=info",
         ])
@@ -388,6 +391,8 @@ def build_services(cfg):
             "QUEUE_2021=2021",
             f"SUM_Q5_QUANTITY={cfg['SUM_Q5_QUANTITY']}",
             f"FILTER_Q5_QUANTITY={cfg['FILTER_Q5_QUANTITY']}",
+            "COUNT_WORDS_PREFIX=count_words",
+            f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             f"REPLICA_ID={i}",
             "LOG_LEVEL=info",
         ])
@@ -440,8 +445,8 @@ def build_services(cfg):
             "BATCH_SIZE=500",
         ], ports=None, depends_on_rabbit=False, healthcheck=False)
         # each client gets its own output directory so their CSVs never collide
+        client["container_name"] = f"client_{i}"
         client["volumes"] = ["./datasets:/data:ro", f"./output/client_{i}:/output:rw"]
-        client["depends_on"] = {"router": dict(healthy)}
         services[f"client_{i}"] = client
 
     if cfg["CHAOS_MONKEY_QUANTITY"] >= 1:
