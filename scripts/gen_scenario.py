@@ -64,6 +64,7 @@ DEFAULTS = {
     "WD_RESTART_COOLDOWN": "10s",
     "WD_MAX_RESTART_ATTEMPTS": 5,
     "WD_FAIL_BACKOFF": "10m",
+    "DUP_INJECT_RATE": "",
 }
 
 OPTIONAL_QUANTITIES = {"CHAOS_MONKEY_QUANTITY"}
@@ -488,6 +489,8 @@ def build_services(cfg):
             f"WD_NODE_ID={name}",
             "WD_PONG_PORT=9100",
         ]
+        if cfg.get("DUP_INJECT_RATE"):
+            services[name]["environment"].append(f"DUP_INJECT_RATE={cfg['DUP_INJECT_RATE']}")
 
     services.update(watchdogs(cfg, monitored))
 

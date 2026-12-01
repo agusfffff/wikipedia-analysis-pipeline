@@ -5,8 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/rand"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
@@ -781,9 +785,27 @@ func closeChAndConn(channel *amqp.Channel, conn *amqp.Connection) error {
 	return nil
 }
 
-// returns only once the broker has accepted msg, so callers
-// can ack their input knowing the output is not lost if the process dies
-func publishConfirmed(ch *amqp.Channel, exchange string, routingKey string, msg Message) error {
+var (
+	dupRateOnce      sync.Once
+	dupInjectRate    float64
+	dupInjectedCount atomic.Uint64
+)
+
+func getDupInjectRate() float64 {
+	dupRateOnce.Do(func() {
+		raw := strings.TrimSpace(os.Getenv("DUP_INJECT_RATE"))
+		if raw == "" {
+			return
+		}
+		if v, err := strconv.ParseFloat(raw, 64); err == nil && v > 0 {
+			dupInjectRate = v
+			log.Printf("[DUP_INJECT] enabled with DUP_INJECT_RATE=%.3f", dupInjectRate)
+		}
+	})
+	return dupInjectRate
+}
+
+func publishConfirmedOnce(ch *amqp.Channel, exchange string, routingKey string, msg Message) error {
 	ctx, cancel := context.WithTimeout(context.Background(), publishTimeout)
 	defer cancel()
 
@@ -805,6 +827,24 @@ func publishConfirmed(ch *amqp.Channel, exchange string, routingKey string, msg 
 	}
 	if !acked {
 		return ErrMessageMiddlewareMessage
+	}
+	return nil
+}
+
+// returns only once the broker has accepted msg, so callers
+// can ack their input knowing the output is not lost if the process dies
+func publishConfirmed(ch *amqp.Channel, exchange string, routingKey string, msg Message) error {
+	if err := publishConfirmedOnce(ch, exchange, routingKey, msg); err != nil {
+		return err
+	}
+	if rate := getDupInjectRate(); rate > 0 && rand.Float64() < rate {
+		if err := publishConfirmedOnce(ch, exchange, routingKey, msg); err != nil {
+			return err
+		}
+		n := dupInjectedCount.Add(1)
+		if n == 1 || n%100 == 0 {
+			log.Printf("[DUP_INJECT] event=DUP_INJECTED total=%d exchange=%s key=%s", n, exchange, routingKey)
+		}
 	}
 	return nil
 }
