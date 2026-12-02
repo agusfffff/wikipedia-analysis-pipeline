@@ -102,6 +102,9 @@ func (h *IngestionHandler) HandleClientIngestion(session *ClientSession, already
 
 			if !session.IsIngestionDone() {
 				totalSent := session.SentBatches()
+				if clientTotal > 0 {
+					totalSent = clientTotal
+				}
 				log.Printf("[Gateway] Received EndOfRecords from client %s (totalSent=%d). Forwarding EOF to pipeline...", session.ID, totalSent)
 
 				// Use a deterministic sourceID per client so parser deduplicates if re-sent

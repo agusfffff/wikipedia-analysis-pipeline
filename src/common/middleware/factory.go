@@ -196,6 +196,7 @@ type exchangeMiddleware struct {
 	keys     []string
 	id       string
 	mut      sync.Mutex
+	sendMu   sync.Mutex
 }
 
 func (e *exchangeMiddleware) Delete() error {
@@ -269,6 +270,8 @@ func (e *exchangeMiddleware) Send(msg Message) error {
 }
 
 func (e *exchangeMiddleware) SendWithKey(msg Message, routingKey string) error {
+	e.sendMu.Lock()
+	defer e.sendMu.Unlock()
 	return publishConfirmed(e.channel, e.exchange, routingKey, msg)
 }
 
@@ -412,6 +415,7 @@ type fanoutExchangeMiddleware struct {
 	queue    string
 	id       string
 	mut      sync.Mutex
+	sendMu   sync.Mutex
 }
 
 func (f *fanoutExchangeMiddleware) Delete() error {
@@ -434,6 +438,8 @@ func (f *fanoutExchangeMiddleware) Send(msg Message) error {
 }
 
 func (f *fanoutExchangeMiddleware) SendWithKey(msg Message, _ string) error {
+	f.sendMu.Lock()
+	defer f.sendMu.Unlock()
 	return publishConfirmed(f.channel, f.exchange, "", msg)
 }
 

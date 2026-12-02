@@ -28,17 +28,20 @@ type SessionManager struct {
 	history      map[string]PersistedSession
 	store        *state.ClientStore[PersistedSession]
 	aborted      *state.ExpiringSet
+	finished     *state.ExpiringSet
 	controlSync  middleware.Middleware
 }
 
 // NewSessionManager creates a new SessionManager instance.
 func NewSessionManager() *SessionManager {
 	aborted, _ := state.NewExpiringSet("", state.DefaultEntryTTL)
+	finished, _ := state.NewExpiringSet("", state.DefaultEntryTTL)
 	return &SessionManager{
 		sessions:     make(map[string]*ClientSession),
 		reservations: make(map[string]clientReservation),
 		history:      make(map[string]PersistedSession),
 		aborted:      aborted,
+		finished:     finished,
 	}
 }
 
@@ -51,7 +54,12 @@ func (m *SessionManager) EnablePersistence(dir string, controlSync middleware.Mi
 	if err != nil {
 		return err
 	}
+	finished, err := state.NewExpiringSet(filepath.Join(dir, "finished_clients.bin"), state.DefaultEntryTTL)
+	if err != nil {
+		return err
+	}
 	m.aborted = aborted
+	m.finished = finished
 	m.controlSync = controlSync
 	m.store = state.NewClientStore[PersistedSession](filepath.Join(dir, "sessions"), encodePersistedSession, decodePersistedSession)
 	loaded, err := m.store.LoadAll()
@@ -65,6 +73,7 @@ func (m *SessionManager) EnablePersistence(dir string, controlSync middleware.Mi
 			continue
 		}
 		if snap.Finished {
+			m.finished.Add(cid)
 			_ = m.store.Drop(cid)
 			continue
 		}
@@ -154,6 +163,12 @@ func (m *SessionManager) Register(clientID string, conn net.Conn, r ...*bufio.Re
 		session.state.Merge(prior)
 		session.queriesMu.Unlock()
 	}
+	if m.IsFinished(clientID) {
+		session.queriesMu.Lock()
+		session.state.Finished = true
+		session.state.IngestionDone = true
+		session.queriesMu.Unlock()
+	}
 	m.sessions[clientID] = session
 	return session
 }
@@ -176,7 +191,15 @@ func (m *SessionManager) ApplyRemoteSync(snap PersistedSession) {
 	if m.IsAborted(snap.ClientID) {
 		return
 	}
+	if !snap.Finished && m.IsFinished(snap.ClientID) {
+		return
+	}
 	m.persistAndBroadcast(snap, false)
+}
+
+// IsFinished reports whether clientID recently completed all queries.
+func (m *SessionManager) IsFinished(clientID string) bool {
+	return m.finished != nil && m.finished.Has(clientID)
 }
 
 // IsAborted reports whether clientID was recently aborted.
@@ -231,20 +254,31 @@ func (m *SessionManager) persistAndBroadcast(snap PersistedSession, broadcast bo
 	m.mu.Lock()
 	merged := m.history[snap.ClientID].Clone()
 	merged.Merge(snap)
+	if merged.Finished && m.finished != nil {
+		m.finished.Add(snap.ClientID)
+	}
 	if merged.Finished || merged.Aborted {
 		delete(m.reservations, snap.ClientID)
 		delete(m.history, snap.ClientID)
 	} else {
 		m.history[snap.ClientID] = merged
 	}
+	var notifyFinished *ClientSession
 	if active, ok := m.sessions[snap.ClientID]; ok && !broadcast {
 		active.queriesMu.Lock()
 		active.state.Merge(merged)
+		if active.state.Finished {
+			notifyFinished = active
+		}
 		active.queriesMu.Unlock()
 	}
 	store := m.store
 	ctrl := m.controlSync
 	m.mu.Unlock()
+
+	if notifyFinished != nil {
+		notifyFinished.NotifyRemoteFinished()
+	}
 
 	if store != nil {
 		if merged.Finished || merged.Aborted {

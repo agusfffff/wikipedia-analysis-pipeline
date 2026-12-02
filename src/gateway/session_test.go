@@ -78,6 +78,19 @@ func TestSessionClosePreservesQueueWhileDeleteRemovesIt(t *testing.T) {
 	if !fakeConsumer2.IsDeleted() {
 		t.Fatal("DeleteResultsQueue() did not delete the per-client results queue")
 	}
+
+	fakeConsumer3 := middlewaretest.New()
+	s3 := NewClientSession("gw1:client_3", nil)
+	s3.SetResultsConsumer(fakeConsumer3)
+	for _, q := range []model.QueryID{model.Query1, model.Query2, model.Query3, model.Query4, model.Query5} {
+		s3.MarkReplicaEnded(q, 1, 1)
+	}
+	if err := s3.Close(); err != nil {
+		t.Fatalf("Close after completion failed: %v", err)
+	}
+	if !fakeConsumer3.IsDeleted() {
+		t.Fatal("Close() after AllQueriesCompleted() did not delete the per-client results queue")
+	}
 }
 
 func TestSessionManagerPersistenceAndCrossGatewaySync(t *testing.T) {
@@ -300,5 +313,115 @@ func TestAbortClientBroadcastsToAllParsersAndDropsState(t *testing.T) {
 	}
 	if err := srv.resultHandler.ProcessResultMessage(*resMsg); err != nil {
 		t.Fatalf("expected nil (discard) for aborted client result, got %v", err)
+	}
+}
+
+func TestSupersededSessionDisconnectDoesNotAbortLiveSession(t *testing.T) {
+	articlesProd := middlewaretest.New()
+	resultsCons1 := middlewaretest.New()
+	resultsCons2 := middlewaretest.New()
+	var call int
+	srv := NewServerWithFactory(Config{
+		GatewayID:      "gw1",
+		ParserQuantity: 2,
+	}, articlesProd, func(_ string) (middleware.Middleware, error) {
+		call++
+		if call == 1 {
+			return resultsCons1, nil
+		}
+		return resultsCons2, nil
+	})
+
+	c1, s1 := net.Pipe()
+	defer c1.Close()
+	defer s1.Close()
+
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		srv.handleClient(s1)
+	}()
+
+	if err := external.WriteClientHandshake(c1, "gw1:c_reconn"); err != nil {
+		t.Fatalf("handshake 1 failed: %v", err)
+	}
+	if msgType, err := external.ReadMsgType(c1); err != nil || msgType != external.MsgAck {
+		t.Fatalf("handshake 1 ack: type=%v err=%v", msgType, err)
+	}
+
+	// Second connection with the same clientID supersedes session 1
+	c2, s2 := net.Pipe()
+	defer c2.Close()
+	defer s2.Close()
+
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		srv.handleClient(s2)
+	}()
+
+	if err := external.WriteClientHandshake(c2, "gw1:c_reconn"); err != nil {
+		t.Fatalf("handshake 2 failed: %v", err)
+	}
+	if msgType, err := external.ReadMsgType(c2); err != nil || msgType != external.MsgAck {
+		t.Fatalf("handshake 2 ack: type=%v err=%v", msgType, err)
+	}
+
+	// Wait for superseded handler 1 to finish its cleanup path
+	<-done1
+
+	if srv.sessionManager.IsAborted("gw1:c_reconn") {
+		t.Fatal("superseded session disconnect wrongly aborted live reconnected client")
+	}
+	if _, ok := srv.sessionManager.Get("gw1:c_reconn"); !ok {
+		t.Fatal("live reconnected session was wrongly removed")
+	}
+	if len(articlesProd.GetSent()) != 0 {
+		t.Fatalf("expected 0 ClientAbort messages, got %d", len(articlesProd.GetSent()))
+	}
+
+	// Clean up handler 2
+	srv.Shutdown()
+	_ = c2.Close()
+	<-done2
+}
+
+func TestFinishedClientFailoverReceivesEndOfClientAndIgnoresStaleSync(t *testing.T) {
+	sm := NewSessionManager()
+	if err := sm.EnablePersistence(t.TempDir(), nil); err != nil {
+		t.Fatalf("EnablePersistence failed: %v", err)
+	}
+
+	// Peer gateway broadcasts Finished=true
+	sm.ApplyRemoteSync(PersistedSession{
+		ClientID: "gw1:c_done",
+		Finished: true,
+	})
+	if !sm.IsFinished("gw1:c_done") {
+		t.Fatal("expected IsFinished to be true after remote Finished sync")
+	}
+
+	// Stale/duplicated intermediate sync (Finished=false) must NOT resurrect history
+	sm.ApplyRemoteSync(PersistedSession{
+		ClientID:    "gw1:c_done",
+		SentBatches: 10,
+		Finished:    false,
+	})
+
+	// Reconnecting client must immediately see AllQueriesCompleted()==true
+	sess := sm.Register("gw1:c_done", nil)
+	if !sess.AllQueriesCompleted() {
+		t.Fatal("expected reconnecting finished client to have AllQueriesCompleted()==true")
+	}
+
+	// Late duplicate result after session removal must be discarded (nil error)
+	sm.Remove("gw1:c_done")
+	rh := NewResultHandler(sm)
+	resMsg, err := inner.SerializeQueryResult("gw1:c_done", model.Query1, false, "late-dup")
+	if err != nil {
+		t.Fatalf("SerializeQueryResult failed: %v", err)
+	}
+	if err := rh.ProcessResultMessage(*resMsg); err != nil {
+		t.Fatalf("expected nil (discard) for late result of finished client, got %v", err)
 	}
 }

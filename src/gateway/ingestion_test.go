@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"tp-wikimedia/common/messageprotocol/external"
+	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware/middlewaretest"
 	"tp-wikimedia/common/model"
 	"tp-wikimedia/common/progress"
@@ -142,5 +143,56 @@ func TestIngestionEOFFailedPublishDoesNotIncrement(t *testing.T) {
 	}
 	if progress.Processed() != before {
 		t.Fatal("failed EOF publish must not increment progress")
+	}
+}
+
+func TestIngestionEOFUsesAuthoritativeClientTotal(t *testing.T) {
+	publisher, session, clientConn := newIngestionPipe(t)
+	handler := NewIngestionHandler(publisher, "gw2")
+	handler.SetParserQuantity(3)
+
+	// Simulate gateway failover double-counting: gw1 counted 3, gw2 counted 3 (sum=6),
+	// while the client actually only sent 5 distinct batches (batch 3 was retried).
+	for range 3 {
+		session.RecordBatchSentBy("gw1", 100)
+		session.RecordBatchSentBy("gw2", 100)
+	}
+	if session.SentBatches() != 6 {
+		t.Fatalf("setup SentBatches = %d, want 6", session.SentBatches())
+	}
+
+	ackCh := make(chan struct{})
+	go func() {
+		defer close(ackCh)
+		readClientAck(t, clientConn)
+	}()
+
+	writeErr := make(chan error, 1)
+	go func() {
+		writeErr <- external.WriteEndOfRecords(clientConn, 5)
+	}()
+
+	if err := handler.HandleClientIngestion(session, int(session.SentBatches())); err != nil {
+		t.Fatalf("HandleClientIngestion failed: %v", err)
+	}
+	if err := <-writeErr; err != nil {
+		t.Fatalf("writing EndOfRecords: %v", err)
+	}
+	<-ackCh
+
+	sent := publisher.GetSent()
+	if len(sent) != 3 {
+		t.Fatalf("published EOFs = %d, want 3", len(sent))
+	}
+	var totalExpected uint32
+	for _, s := range sent {
+		_, _, isEOF, expected, _, err := inner.DeserializeArticlesBatch(&s.Msg)
+		if err != nil || !isEOF {
+			t.Fatalf("DeserializeArticlesBatch failed: isEOF=%v err=%v", isEOF, err)
+		}
+		totalExpected += expected
+	}
+	if totalExpected != 5 {
+		t.Fatalf("sum of parser expected batches = %d, want authoritative clientTotal 5", totalExpected)
 	}
 }

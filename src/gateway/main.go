@@ -307,6 +307,9 @@ func (s *Server) handleClient(conn net.Conn) {
 
 	session := s.sessionManager.Register(clientID, conn, br)
 	cleanupOnDisconnect := func() {
+		if cur, ok := s.sessionManager.Get(clientID); !ok || cur != session {
+			return
+		}
 		if session.AllQueriesCompleted() || session.IsDraining() || s.isShuttingDownNow() {
 			s.sessionManager.Remove(clientID)
 		} else {
@@ -314,14 +317,28 @@ func (s *Server) handleClient(conn net.Conn) {
 		}
 	}
 
+	var resultsConsumer middleware.Middleware
 	if s.resultsConsumerFactory != nil {
-		resultsConsumer, err := s.resultsConsumerFactory(clientID)
+		var err error
+		resultsConsumer, err = s.resultsConsumerFactory(clientID)
 		if err != nil {
 			log.Printf("[Gateway %s] Failed to create results consumer for %s: %v", s.config.GatewayID, clientID, err)
 			s.sessionManager.Remove(clientID)
 			return
 		}
 		session.SetResultsConsumer(resultsConsumer)
+	}
+
+	if msgType == external.MsgClientHandshake {
+		// Acknowledge handshake only after the client's results queue is declared and bound
+		if err := session.WriteSafe(external.WriteAck); err != nil {
+			log.Printf("[Gateway %s] Failed to send handshake ACK to %s: %v", s.config.GatewayID, clientID, err)
+			cleanupOnDisconnect()
+			return
+		}
+	}
+
+	if resultsConsumer != nil {
 		s.wg.Add(1)
 		go func(cid string, rc middleware.Middleware) {
 			defer s.wg.Done()
@@ -329,15 +346,6 @@ func (s *Server) handleClient(conn net.Conn) {
 				log.Printf("[Gateway %s] Results consumer stopped for %s: %v", s.config.GatewayID, cid, err)
 			}
 		}(clientID, resultsConsumer)
-	}
-
-	if msgType == external.MsgClientHandshake {
-		// Acknowledge handshake only after the client's results queue is declared and bound
-		if err := external.WriteAck(conn); err != nil {
-			log.Printf("[Gateway %s] Failed to send handshake ACK to %s: %v", s.config.GatewayID, clientID, err)
-			cleanupOnDisconnect()
-			return
-		}
 	}
 
 	log.Printf("[Gateway %s] Client session registered: %s (remote: %s)", s.config.GatewayID, clientID, conn.RemoteAddr())
@@ -385,6 +393,10 @@ func (s *Server) handleClient(conn net.Conn) {
 
 	select {
 	case <-session.Done():
+	case <-session.RemoteFinished():
+		_ = session.WriteSafe(external.WriteEndOfClient)
+		session.DeleteResultsQueue()
+		s.sessionManager.Remove(clientID)
 	case <-disconnectCh:
 	}
 

@@ -37,7 +37,7 @@ func (h *ResultHandler) ProcessResultMessage(msg middleware.Message) error {
 
 	session, exists := h.sessionManager.Get(clientID)
 	if !exists {
-		if h.sessionManager.IsAborted(clientID) {
+		if h.sessionManager.IsAborted(clientID) || h.sessionManager.IsFinished(clientID) {
 			return nil
 		}
 		return fmt.Errorf("client session %s is not active; requeueing result", clientID)

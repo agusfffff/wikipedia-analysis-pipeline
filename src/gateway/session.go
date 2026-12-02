@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"tp-wikimedia/common/binio"
@@ -244,9 +245,11 @@ type ClientSession struct {
 	state           PersistedSession
 	dirtyBatches    uint32
 	done            chan struct{}
+	finishedCh      chan struct{}
+	finishedOnce    sync.Once
 	draining        bool
 	inBatch         bool
-	closed          bool
+	closed          atomic.Bool
 }
 
 // NewClientSession creates a new session for a connected client socket.
@@ -258,11 +261,12 @@ func NewClientSession(clientID string, conn net.Conn, r ...*bufio.Reader) *Clien
 		reader = bufio.NewReaderSize(conn, 128*1024)
 	}
 	return &ClientSession{
-		ID:     clientID,
-		Conn:   conn,
-		Reader: reader,
-		state:  newPersistedSession(clientID),
-		done:   make(chan struct{}),
+		ID:         clientID,
+		Conn:       conn,
+		Reader:     reader,
+		state:      newPersistedSession(clientID),
+		done:       make(chan struct{}),
+		finishedCh: make(chan struct{}),
 	}
 }
 
@@ -417,7 +421,7 @@ func (s *ClientSession) MarkResultBatchDelivered(qid model.QueryID, producerID i
 func (s *ClientSession) BeginBatch() bool {
 	s.queriesMu.Lock()
 	defer s.queriesMu.Unlock()
-	if s.draining || s.closed {
+	if s.draining || s.closed.Load() {
 		return false
 	}
 	s.inBatch = true
@@ -547,15 +551,16 @@ func (s *ClientSession) DeleteResultsQueue() {
 	}
 }
 
-// Close closes the client's TCP socket and stops (without deleting) its results consumer
-// so any unconsumed results remain in RabbitMQ if the client reconnects or fails over.
+// Close closes the client's TCP socket and stops its results consumer.
+// If all queries have already completed, it also deletes the per-client results
+// queue so a concurrent client disconnect cannot leave an orphaned queue behind;
+// otherwise the queue is preserved for reconnection or failover.
 func (s *ClientSession) Close() error {
 	s.writeMu.Lock()
-	if s.closed {
+	if s.closed.Swap(true) {
 		s.writeMu.Unlock()
 		return nil
 	}
-	s.closed = true
 	c := s.resultsConsumer
 	s.resultsConsumer = nil
 	conn := s.Conn
@@ -564,6 +569,9 @@ func (s *ClientSession) Close() error {
 
 	if c != nil {
 		_ = c.StopConsuming()
+		if s.AllQueriesCompleted() {
+			_ = c.Delete()
+		}
 		_ = c.Close()
 	}
 	if conn != nil {
@@ -575,4 +583,16 @@ func (s *ClientSession) Close() error {
 // Done returns a channel that is closed when the session is closed.
 func (s *ClientSession) Done() <-chan struct{} {
 	return s.done
+}
+
+// NotifyRemoteFinished signals that a peer gateway reported this client as finished.
+func (s *ClientSession) NotifyRemoteFinished() {
+	s.finishedOnce.Do(func() {
+		close(s.finishedCh)
+	})
+}
+
+// RemoteFinished returns a channel closed when a peer gateway reports this client finished.
+func (s *ClientSession) RemoteFinished() <-chan struct{} {
+	return s.finishedCh
 }
