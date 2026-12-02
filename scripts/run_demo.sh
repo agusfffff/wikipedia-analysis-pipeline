@@ -16,9 +16,10 @@
 # Options:
 #   --data <path>       Container dataset path under /data (default: /data/full)
 #   --subset <N>        Build a zero-copy hardlink subset of N parquets from datasets/full
-#   --interval <dur>    CHAOS_INTERVAL for 'chaos-random' (default: 1s)
+#   --interval <dur>    CHAOS_INTERVAL for 'chaos-random' / '--chaos-after' (default: 1s)
 #   --dup-rate <float>  DUP_INJECT_RATE for 'duplication' (default: 0.25)
 #   --kill-at <sec>     Seconds before mass kill in 'catastrophe' (default: 60)
+#   --chaos-after       In 'catastrophe', spawn chaos_monkey after full recovery
 #   --clients <N>       Number of concurrent clients (default: 1)
 #   --replicas <N>      Number of replicas per worker/router/gateway (default: 3)
 #   --partitions <N>    Number of Q3/Q4 sharding partitions PARTITIONS_R (default: 2)
@@ -41,7 +42,7 @@ fi
 
 SCENARIO="${1:-}"
 if [ -z "$SCENARIO" ] || [ "$SCENARIO" = "-h" ] || [ "$SCENARIO" = "--help" ]; then
-    sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
     exit 0
 fi
 shift || true
@@ -51,6 +52,7 @@ SUBSET_N=0
 CHAOS_INTERVAL="1s"
 DUP_RATE="0.25"
 KILL_AT=60
+CHAOS_AFTER=0
 CLIENT_QTY=1
 REPLICAS=3
 PARTITIONS_R=2
@@ -67,6 +69,7 @@ while [ $# -gt 0 ]; do
         --interval)     CHAOS_INTERVAL="$2"; shift 2 ;;
         --dup-rate)     DUP_RATE="$2"; shift 2 ;;
         --kill-at)      KILL_AT="$2"; shift 2 ;;
+        --chaos-after)  CHAOS_AFTER=1; shift ;;
         --clients)      CLIENT_QTY="$2"; shift 2 ;;
         --replicas)     REPLICAS="$2"; shift 2 ;;
         --partitions)   PARTITIONS_R="$2"; shift 2 ;;
@@ -365,9 +368,13 @@ run_chaos_random() {
 # -----------------------------------------------------------------------------
 run_catastrophe() {
     echo "------------------------------------------------------------"
-    echo "scenario: catastrophe (kill_at=${KILL_AT}s)"
+    if [ "$CHAOS_AFTER" -eq 1 ]; then
+        echo "scenario: catastrophe (kill_at=${KILL_AT}s, chaos_after=on, interval=$CHAOS_INTERVAL)"
+    else
+        echo "scenario: catastrophe (kill_at=${KILL_AT}s)"
+    fi
     echo "------------------------------------------------------------"
-    generate_compose 0 ""
+    generate_compose "$CHAOS_AFTER" ""
     reset_cluster
     start_infra
 
@@ -384,8 +391,9 @@ run_catastrophe() {
 
     local victims=()
     while IFS= read -r name; do
+        name="${name%$'\r'}"
         case "$name" in
-            rabbitmq|gateway_*|client_*|watchdog_1) continue ;;
+            ""|rabbitmq|gateway_*|client_*|watchdog_1|chaos_monkey) continue ;;
             *) victims+=("$name") ;;
         esac
     done < <(docker ps --format '{{.Names}}')
@@ -395,25 +403,51 @@ run_catastrophe() {
     echo "[catastrophe] surviving containers:"
     docker ps --format "  {{.Names}}  ({{.Status}})" | sort
 
+    local recovered=0
     for tick in $(seq 1 18); do
         sleep 5
-        local alive=0
+        local ps_names alive=0
+        ps_names=$(docker ps --format '{{.Names}}' | tr -d '\r')
         for v in "${victims[@]}"; do
-            if docker ps --format '{{.Names}}' | grep -qx "$v"; then
+            if printf '%s\n' "$ps_names" | grep -qx "$v"; then
                 alive=$((alive + 1))
             fi
         done
         echo "[catastrophe] +$((tick * 5))s recovered=$alive/${#victims[@]}"
         if [ "$alive" -ge "${#victims[@]}" ]; then
+            recovered=1
             break
         fi
     done
+
+    local chaos_started=0
+    if [ "$CHAOS_AFTER" -eq 1 ]; then
+        local ps_names running_clients=0
+        ps_names=$(docker ps --format '{{.Names}}' | tr -d '\r')
+        for c in "${clients[@]}"; do
+            if printf '%s\n' "$ps_names" | grep -qx "$c"; then
+                running_clients=$((running_clients + 1))
+            fi
+        done
+        if [ "$running_clients" -gt 0 ]; then
+            echo "[catastrophe] cluster recovered (recovered=$recovered) — spawning chaos_monkey (interval=$CHAOS_INTERVAL)"
+            docker compose up -d --no-deps --no-recreate chaos_monkey
+            chaos_started=1
+        else
+            echo "[catastrophe] clients already finished before chaos_after phase; skipping chaos_monkey"
+        fi
+    fi
 
     local codes
     codes=$(docker wait "${clients[@]}")
     t1=$(date +%s)
     echo "[demo] clients exited ($((t1 - t0))s) codes=$(echo "$codes" | tr '\n' ' ')"
     sleep 3
+    if [ "$chaos_started" -eq 1 ]; then
+        local kills
+        kills=$(docker logs chaos_monkey 2>&1 | grep -c 'msg="killing container"' || true)
+        echo "[chaos] sigkills=$kills"
+    fi
     print_wd_summary
     print_rabbit_evidence
 
