@@ -68,6 +68,7 @@ func (sw *SplitWords) handleMessage(msg middleware.Message, ack func(), nack fun
 			ack()
 			return
 		}
+		slog.Info("ClientAbort received, forwarding", "event", "CLIENT_ABORT_PROPAGATED", "client", clientId, "targets", "words_shared")
 		if err := sw.forwardAbort(&msg); err != nil {
 			slog.Error("While aborting client", "client", clientId, "err", err)
 			nack()

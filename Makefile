@@ -1,6 +1,6 @@
 SCENARIO ?= 1
 
-.PHONY: all up up-infra up-clients up-clientes down logs build switch gen clean ps chaos-kill watch-failures demo-chaos demo-catastrophe demo-leader demo-client-drop demo-duplication demo-all
+.PHONY: all up up-infra up-clients up-clientes down logs build switch gen clean ps chaos-kill watch-failures demo-chaos-random demo-catastrophe demo-leader demo-client-drop demo-duplication demo-all
 
 all: build
 
@@ -56,8 +56,8 @@ watch-failures:
 
 DEMO_ARGS ?=
 
-demo-chaos:
-	@./scripts/run_demo.sh chaos $(DEMO_ARGS)
+demo-chaos-random:
+	@./scripts/run_demo.sh chaos-random $(DEMO_ARGS)
 
 demo-catastrophe:
 	@./scripts/run_demo.sh catastrophe $(DEMO_ARGS)

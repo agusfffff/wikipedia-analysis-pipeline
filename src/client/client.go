@@ -9,6 +9,8 @@ import (
 	"io"
 	"log"
 	"net"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -33,6 +35,11 @@ func (g *gatewayConn) close() {
 	}
 }
 
+type queryTiming struct {
+	completedAt time.Time
+	elapsed     time.Duration
+}
+
 // Client coordinates discovering the Gateway, streaming article datasets,
 // and receiving query results concurrently over a full-duplex TCP connection.
 type Client struct {
@@ -41,6 +48,10 @@ type Client struct {
 	writer            *ResultWriter
 	seenResultMu      sync.Mutex
 	seenResultBatches map[uint64]map[uint32]struct{}
+	timingMu          sync.Mutex
+	startedAt         time.Time
+	ingestionDoneAt   time.Time
+	queryTimings      map[uint32]queryTiming
 }
 
 // NewClient creates a new Client instance.
@@ -50,7 +61,86 @@ func NewClient(cfg Config, reader DatasetReader, writer *ResultWriter) *Client {
 		reader:            reader,
 		writer:            writer,
 		seenResultBatches: make(map[uint64]map[uint32]struct{}),
+		queryTimings:      make(map[uint32]queryTiming),
 	}
+}
+
+func formatDuration(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	return d.Round(time.Millisecond).String()
+}
+
+func (c *Client) markStarted(at time.Time) {
+	c.timingMu.Lock()
+	defer c.timingMu.Unlock()
+	c.startedAt = at
+	c.ingestionDoneAt = time.Time{}
+	c.queryTimings = make(map[uint32]queryTiming)
+}
+
+func (c *Client) markIngestionDone(at time.Time) time.Duration {
+	c.timingMu.Lock()
+	defer c.timingMu.Unlock()
+	if c.startedAt.IsZero() {
+		c.startedAt = at
+	}
+	c.ingestionDoneAt = at
+	return at.Sub(c.startedAt)
+}
+
+func (c *Client) recordQueryCompletion(queryID uint32, at time.Time) (time.Duration, bool) {
+	c.timingMu.Lock()
+	defer c.timingMu.Unlock()
+	if c.queryTimings == nil {
+		c.queryTimings = make(map[uint32]queryTiming)
+	}
+	if prev, exists := c.queryTimings[queryID]; exists {
+		return prev.elapsed, false
+	}
+	if c.startedAt.IsZero() {
+		c.startedAt = at
+	}
+	elapsed := at.Sub(c.startedAt)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	c.queryTimings[queryID] = queryTiming{
+		completedAt: at,
+		elapsed:     elapsed,
+	}
+	return elapsed, true
+}
+
+func (c *Client) formatTimingSummary(clientID string, finishedAt time.Time) string {
+	c.timingMu.Lock()
+	defer c.timingMu.Unlock()
+
+	var total time.Duration
+	if !c.startedAt.IsZero() {
+		total = finishedAt.Sub(c.startedAt)
+	}
+	var ingestion time.Duration
+	if !c.startedAt.IsZero() && !c.ingestionDoneAt.IsZero() {
+		ingestion = c.ingestionDoneAt.Sub(c.startedAt)
+	}
+
+	ids := make([]int, 0, len(c.queryTimings))
+	for qid := range c.queryTimings {
+		ids = append(ids, int(qid))
+	}
+	sort.Ints(ids)
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "[Client] Query duration summary for client %s (total: %s, ingestion: %s):",
+		clientID, formatDuration(total), formatDuration(ingestion))
+	for _, qid := range ids {
+		t := c.queryTimings[uint32(qid)]
+		fmt.Fprintf(&sb, "\n  Q%d: %s (completed at %s)",
+			qid, formatDuration(t.elapsed), t.completedAt.Format("15:04:05.000"))
+	}
+	return sb.String()
 }
 
 // markResultBatchSeen returns true if (queryID, producerID, seqNum) has not been
@@ -109,6 +199,8 @@ func (c *Client) Run(ctx context.Context) error {
 // initiates a background reader loop for ACKs and query results, streams dataset batches,
 // and awaits completion of all queries (MsgEndOfClient) or context cancellation.
 func (c *Client) SendDataset(ctx context.Context) error {
+	c.markStarted(time.Now())
+
 	if c.cfg.EstimatedBytes == 0 && c.reader != nil {
 		if sr, ok := c.reader.(interface{ EstimatedBytes() uint64 }); ok {
 			c.cfg.EstimatedBytes = sr.EstimatedBytes()
@@ -137,7 +229,8 @@ func (c *Client) SendDataset(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("streaming dataset failed: %w", err)
 	}
-	log.Printf("[Client] Finished streaming dataset for client %s. Awaiting query results...", gwInfo.ClientID)
+	ingestionDur := c.markIngestionDone(time.Now())
+	log.Printf("[Client] Finished streaming dataset for client %s (ingestion: %s). Awaiting query results...", gwInfo.ClientID, formatDuration(ingestionDur))
 
 	// 4. Await query results until receiveLoop finishes (EndOfClient), failing over to
 	// another gateway if the current gateway disconnects before sending EndOfClient.
@@ -150,6 +243,7 @@ func (c *Client) SendDataset(ctx context.Context) error {
 				if c.writer != nil {
 					c.writer.Flush()
 				}
+				log.Print(c.formatTimingSummary(gwInfo.ClientID, time.Now()))
 				log.Printf("[Client] Successfully completed all operations for client %s", gwInfo.ClientID)
 				return nil
 			}
@@ -502,7 +596,10 @@ func (c *Client) receiveLoop(ctx context.Context, conn net.Conn, ackCh chan<- st
 				loopErr = fmt.Errorf("failed to read EndOfQuery: %w", err)
 				return
 			}
-			log.Printf("[Client] Query %d completed", queryID)
+			now := time.Now()
+			if elapsed, first := c.recordQueryCompletion(queryID, now); first {
+				log.Printf("[Client] Query %d completed at %s (duration: %s)", queryID, now.Format("15:04:05.000"), formatDuration(elapsed))
+			}
 			if c.writer != nil {
 				c.writer.Flush()
 			}

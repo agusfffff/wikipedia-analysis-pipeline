@@ -169,7 +169,7 @@ func (ws *WordsShared) handleAbort(msg middleware.Message) error {
 		return fmt.Errorf("%w: deserializing ClientAbort: %w", inner.ErrMalformed, err)
 	}
 
-	slog.Info("aborting client in words_shared", "client", clientID)
+	slog.Info("aborting client in words_shared", "event", "CLIENT_ABORT_APPLIED", "client", clientID)
 
 	if err := ws.log.Finish(clientID); err != nil {
 		return err

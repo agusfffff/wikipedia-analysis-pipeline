@@ -56,6 +56,13 @@ func (countwords *CountWords) Run() error {
 
 func (countwords *CountWords) handleMessage(msg middleware.Message, ack func(), nack func()) {
 	if inner.MessageType(&msg) == inner.MsgClientAbort {
+		clientId, err := inner.DeserializeClientAbort(&msg)
+		if err != nil {
+			slog.Error("While deserializing ClientAbort", "err", err)
+			ack()
+			return
+		}
+		slog.Info("ClientAbort received, forwarding", "event", "CLIENT_ABORT_PROPAGATED", "client", clientId, "targets", "sum_q5,filter_q5")
 		if err := countwords.forwardAbort(&msg); err != nil {
 			slog.Error("While forwarding ClientAbort", "err", err)
 			nack()

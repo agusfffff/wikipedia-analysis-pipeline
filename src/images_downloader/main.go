@@ -136,11 +136,32 @@ func run() int {
 	}
 
 	httpClient := &http.Client{Timeout: requestTimeout}
+	mockCfg, threshold, duration := loadMockFallbackConfig()
+	pool := mockCfg.Pool
+	minSz, maxSz := poolSizeBounds(pool)
+	slog.Info("mock image pool initialized", "images", pool.Len(), "min_bytes", minSz, "max_bytes", maxSz,
+		"min_latency", mockCfg.MinLatency, "max_latency", mockCfg.MaxLatency)
+
+	var server *downloader.Downloader
 	if config.MockImages {
-		httpClient.Transport = transport_mock.NewTransport()
-		slog.Warn("using wikimedia stub/mock, no real requests will be made")
+		httpClient.Transport = transport_mock.NewTransportWithConfig(mockCfg)
+		slog.Warn("using realistic mock image API directly (MOCK_IMAGE_DOWNLOAD=true), no real Wikimedia requests will be made")
+	} else {
+		httpClient.Transport = transport_mock.NewFallbackTransport(transport_mock.FallbackConfig{
+			Base:               http.DefaultTransport,
+			MockConfig:         mockCfg,
+			RateLimitThreshold: threshold,
+			FallbackDuration:   duration,
+			OnFallbackOpen: func(until time.Time) {
+				if server != nil {
+					server.BroadcastFallback(until)
+				}
+			},
+		})
+		slog.Info("real Wikimedia downloads enabled with automatic mock failover",
+			"threshold_429", threshold, "fallback_duration", duration)
 	}
-	server := downloader.NewDownloader(config, httpClient, inputQueue, controlExchange, resultsQueue)
+	server = downloader.NewDownloader(config, httpClient, inputQueue, controlExchange, resultsQueue)
 
 	slog.Info("node started")
 
@@ -156,6 +177,64 @@ func run() int {
 
 func main() {
 	os.Exit(run())
+}
+
+func loadMockFallbackConfig() (transport_mock.Config, int, time.Duration) {
+	poolSize := transport_mock.DefaultPoolSize
+	if raw := os.Getenv("MOCK_POOL_SIZE"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			poolSize = n
+		}
+	}
+	minLatency := transport_mock.DefaultMinLatency
+	if raw := os.Getenv("MOCK_LATENCY_MIN"); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d >= 0 {
+			minLatency = d
+		}
+	}
+	maxLatency := transport_mock.DefaultMaxLatency
+	if raw := os.Getenv("MOCK_LATENCY_MAX"); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d >= minLatency {
+			maxLatency = d
+		}
+	}
+	threshold := transport_mock.DefaultRateLimitThreshold
+	if raw := os.Getenv("MOCK_FALLBACK_THRESHOLD"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			threshold = n
+		}
+	}
+	duration := transport_mock.DefaultFallbackDuration
+	if raw := os.Getenv("MOCK_FALLBACK_DURATION"); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			duration = d
+		}
+	}
+
+	cfg := transport_mock.Config{
+		MinLatency:     minLatency,
+		MaxLatency:     maxLatency,
+		DisableLatency: minLatency == 0 && maxLatency == 0,
+		Pool:           transport_mock.NewPool(poolSize),
+	}
+	return cfg, threshold, duration
+}
+
+func poolSizeBounds(p *transport_mock.Pool) (int, int) {
+	imgs := p.Images()
+	if len(imgs) == 0 {
+		return 0, 0
+	}
+	minSz, maxSz := len(imgs[0]), len(imgs[0])
+	for _, b := range imgs[1:] {
+		if len(b) < minSz {
+			minSz = len(b)
+		}
+		if len(b) > maxSz {
+			maxSz = len(b)
+		}
+	}
+	return minSz, maxSz
 }
 
 func validateUserAgent(ua string) error {

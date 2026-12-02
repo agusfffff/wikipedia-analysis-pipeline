@@ -19,6 +19,7 @@ import (
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/model"
 	"tp-wikimedia/common/shutdown"
+	"tp-wikimedia/images_downloader/transport_mock"
 )
 
 // ControlEOFKey is the key every replica binds its control queue to, so each pause reaches all of them
@@ -27,11 +28,15 @@ const ControlEOFKey = "eof"
 const (
 	maxAttempts = 5
 	backoffMax  = time.Minute
-	pauseJitter = 2 * time.Second
 )
 
-// var so tests can shorten the retries
-var backoffBase = time.Second
+// vars so tests can shorten the retries and pauses
+var (
+	backoffBase          = time.Second
+	minFallbackRetryWait = 2 * time.Second
+	maxFallbackRetryWait = 5 * time.Second
+	pauseJitter          = 2 * time.Second
+)
 
 var errNoImageURL = errors.New("article without image url")
 var errImageNotFound = errors.New("image not found")
@@ -57,6 +62,13 @@ type DownloaderConfig struct {
 	MockImages        bool
 }
 
+// FallbackController is implemented by transports that support coordinated
+// circuit-breaker failover to a mock image pool across replicas.
+type FallbackController interface {
+	OpenFallbackUntil(until time.Time)
+	MockImage(key string) []byte
+}
+
 // Downloader is stateless: for every batch the parser published for Q2 it
 // pushes one results message with the downloaded images, with the same k, to
 // the results_q2 replica of that k. the parser sends the ParsedEOF straight
@@ -65,6 +77,7 @@ type Downloader struct {
 	id                int
 	userAgent         string
 	httpClient        *http.Client
+	fallback          FallbackController
 	inputQueue        middleware.Middleware
 	controlExchange   middleware.Middleware
 	resultsQueue      middleware.Middleware
@@ -79,10 +92,17 @@ func NewDownloader(config DownloaderConfig, httpClient *http.Client, inputQueue,
 	if resultsQ2Qty <= 0 {
 		resultsQ2Qty = 1
 	}
+	var fb FallbackController
+	if httpClient != nil && httpClient.Transport != nil {
+		if ctrl, ok := httpClient.Transport.(FallbackController); ok {
+			fb = ctrl
+		}
+	}
 	return &Downloader{
 		id:                config.Id,
 		userAgent:         config.UserAgent,
 		httpClient:        httpClient,
+		fallback:          fb,
 		inputQueue:        inputQueue,
 		controlExchange:   controlExchange,
 		resultsQueue:      resultsQueue,
@@ -178,7 +198,7 @@ func (downloader *Downloader) handleAbort(msg middleware.Message) error {
 		return fmt.Errorf("%w: deserializing ClientAbort: %w", inner.ErrMalformed, err)
 	}
 
-	slog.Info("ClientAbort received, forwarding", "client", clientId)
+	slog.Info("ClientAbort received, forwarding", "event", "CLIENT_ABORT_PROPAGATED", "client", clientId, "targets", "results_q2")
 	for r := 1; r <= downloader.resultsQ2Quantity; r++ {
 		if err := downloader.resultsQueue.SendWithKey(msg, strconv.Itoa(r)); err != nil {
 			return fmt.Errorf("forwarding ClientAbort of client %s to results_q2 %d: %w", clientId, r, err)
@@ -187,13 +207,46 @@ func (downloader *Downloader) handleAbort(msg middleware.Message) error {
 	return nil
 }
 
-// handle the pauses for a 429 from replicas: if a replica receives a 429,
-// all of them have to pause. The control exchange carries nothing else.
+// handle control signals across replicas (429 pauses and coordinated mock fallback)
 func (downloader *Downloader) handleControlMessage(msg middleware.Message, ack func()) {
-	if inner.MessageType(&msg) == inner.MsgDownloadPause {
+	switch inner.MessageType(&msg) {
+	case inner.MsgDownloadPause:
 		downloader.handlePauseMessage(msg)
+	case inner.MsgDownloadFallback:
+		downloader.handleFallbackMessage(msg)
 	}
 	ack()
+}
+
+// BroadcastFallback notifies sibling images_downloader replicas to switch to the
+// mock fallback until the given timestamp so the shared outgoing IP can cool down.
+func (downloader *Downloader) BroadcastFallback(until time.Time) {
+	if downloader.controlExchange == nil {
+		return
+	}
+	msg, err := inner.SerializeDownloadFallback(downloader.id, until.UnixMilli())
+	if err != nil {
+		slog.Error("While serializing download fallback", "err", err)
+		return
+	}
+	if err := downloader.controlExchange.SendWithKey(*msg, ControlEOFKey); err != nil {
+		slog.Error("While sending download fallback", "err", err)
+	}
+}
+
+func (downloader *Downloader) handleFallbackMessage(msg middleware.Message) {
+	replicaId, untilMs, err := inner.DeserializeDownloadFallback(&msg)
+	if err != nil {
+		slog.Error("While deserializing download fallback", "err", err)
+		return
+	}
+	if replicaId == downloader.id {
+		return
+	}
+	slog.Debug("fallback notice received", "origin", replicaId, "until", time.UnixMilli(untilMs))
+	if downloader.fallback != nil {
+		downloader.fallback.OpenFallbackUntil(time.UnixMilli(untilMs))
+	}
 }
 
 // downloads every article's image into the Q2 results of the batch. articles
@@ -229,14 +282,15 @@ func (downloader *Downloader) sendResult(clientId string, origin int, k uint32, 
 	return downloader.resultsQueue.SendWithKey(*msg, strconv.Itoa(target))
 }
 
-// resolveImage retrieves the image bytes for an article
-// if MockImages is enabled, it returns a synthetic image without making network requests
+// resolveImage retrieves the image bytes for an article.
+// When a FallbackController is active, unavailable/failed images fall back to a
+// realistic synthetic JPEG from the pool so no article or image is ever dropped.
 func (downloader *Downloader) resolveImage(clientId string, article model.Article) ([]byte, bool, error) {
-	if downloader.mockImages {
-		if article.ImageURL == "" {
-			return nil, false, nil
-		}
-		return make([]byte, 1), false, nil
+	if article.ImageURL == "" {
+		return nil, false, nil
+	}
+	if downloader.mockImages && downloader.httpClient == nil {
+		return transport_mock.DefaultPool().Pick(article.ImageURL), false, nil
 	}
 
 	image, err := downloader.fetchImage(article.ImageURL)
@@ -244,9 +298,17 @@ func (downloader *Downloader) resolveImage(clientId string, article model.Articl
 	case errors.Is(err, errNoImageURL):
 		return nil, false, nil
 	case errors.Is(err, errImageNotFound):
+		if downloader.fallback != nil {
+			slog.Warn("Upstream image not found, substituting fallback image to preserve article", "client", clientId, "url", article.URL, "err", err)
+			return downloader.fallback.MockImage(article.ImageURL), false, nil
+		}
 		slog.Warn("Skipping article whose image does not exist", "client", clientId, "url", article.URL, "err", err)
 		return nil, true, nil
 	case errors.Is(err, errDownloadFailed):
+		if downloader.fallback != nil {
+			slog.Warn("Upstream image download failed, substituting fallback image to preserve article", "client", clientId, "url", article.URL, "err", err)
+			return downloader.fallback.MockImage(article.ImageURL), false, nil
+		}
 		slog.Error("Skipping article whose image could not be downloaded", "client", clientId, "url", article.URL, "err", err)
 		return nil, true, nil
 	case err != nil:
@@ -255,7 +317,8 @@ func (downloader *Downloader) resolveImage(clientId string, article model.Articl
 	return image, false, nil
 }
 
-// fetches images with retries when: a 429 err (pausing every replica), a server error or a network error with exponential backoff and jitter
+// fetches images with retries when: a 429 err (pausing every replica, or tripping
+// the circuit breaker to mock fallback after repeated 429s), a server error, or a network error.
 func (downloader *Downloader) fetchImage(imageURL string) ([]byte, error) {
 	for attempt := 0; ; attempt++ {
 		downloader.waitPause()
@@ -272,6 +335,24 @@ func (downloader *Downloader) fetchImage(imageURL string) ([]byte, error) {
 		wait := backoff(attempt)
 
 		if limited, ok := errors.AsType[*rateLimitedError](err); ok {
+			if downloader.fallback != nil {
+				if limited.retryAfter > 0 {
+					wait = limited.retryAfter
+				} else if wait < minFallbackRetryWait {
+					span := maxFallbackRetryWait - minFallbackRetryWait
+					if span > 0 {
+						wait = minFallbackRetryWait + time.Duration(rand.Int63n(int64(span)+1))
+					} else {
+						wait = minFallbackRetryWait
+					}
+				}
+				if wait > maxFallbackRetryWait {
+					wait = maxFallbackRetryWait
+				}
+				slog.Warn("Rate limited, pausing replicas briefly before mock fallback", "url", imageURL, "attempt", attempt+1, "wait", wait)
+				downloader.pause(time.Now().Add(wait))
+				continue
+			}
 			if limited.retryAfter > 0 {
 				wait = limited.retryAfter
 			}

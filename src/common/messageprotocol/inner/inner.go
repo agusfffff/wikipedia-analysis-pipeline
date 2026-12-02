@@ -32,6 +32,7 @@ const (
 	MsgCountWordsSum       byte = 0x12
 	MsgDownloadPause       byte = 0x13
 	MsgClientAbort         byte = 0x14
+	MsgDownloadFallback    byte = 0x15
 )
 
 // MessageType returns the type identifier of a message, so a consumer that receives
@@ -934,6 +935,35 @@ func DeserializeParsedEOF(message *middleware.Message) (string, int, uint32, uin
 func DeserializeDownloadPause(message *middleware.Message) (int, int64, error) {
 	r := newBinaryReader([]byte(message.Body))
 	if err := r.ExpectByte(MsgDownloadPause); err != nil {
+		return 0, 0, err
+	}
+
+	replicaID := int(r.ReadUint32())
+	until := r.ReadInt64()
+
+	if err := r.Err(); err != nil {
+		return 0, 0, err
+	}
+	return replicaID, until, nil
+}
+
+// Download Fallback (ImagesDownloader replica -> ImagesDownloader control exchange)
+
+// SerializeDownloadFallback notifies sibling images_downloader replicas to switch
+// to the mock image fallback until the given unix-millisecond timestamp.
+func SerializeDownloadFallback(replicaID int, until int64) (*middleware.Message, error) {
+	w := newBinaryWriter()
+	w.WriteUint8(MsgDownloadFallback)
+	w.WriteUint32(uint32(replicaID))
+	w.WriteInt64(until)
+
+	return w.ToMessage(), nil
+}
+
+// DeserializeDownloadFallback extracts a download fallback window from a binary middleware message.
+func DeserializeDownloadFallback(message *middleware.Message) (int, int64, error) {
+	r := newBinaryReader([]byte(message.Body))
+	if err := r.ExpectByte(MsgDownloadFallback); err != nil {
 		return 0, 0, err
 	}
 

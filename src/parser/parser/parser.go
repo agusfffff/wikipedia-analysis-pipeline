@@ -371,7 +371,7 @@ func (p *Parser) sendToPartitions(parts Partitions, clientID string, abstract ui
 // first: if it dies before Finish the redelivery forwards it again, and below
 // the tombstone drops the copy
 func (p *Parser) abortClient(clientID string) error {
-	slog.Info("aborting client in parser", "client", clientID)
+	slog.Info("aborting client in parser", "event", "CLIENT_ABORT_PROPAGATED", "client", clientID, "targets", "results_q1,images_downloader,tokenizer")
 
 	abortMsg, err := inner.SerializeClientAbort(clientID)
 	if err != nil {

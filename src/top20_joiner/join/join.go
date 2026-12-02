@@ -199,7 +199,7 @@ func (join *Join) abortClient(clientId string) {
 	if join.aborted != nil && !join.aborted.Add(clientId) {
 		return
 	}
-	slog.Info("aborting client in top20_joiner", "client", clientId)
+	slog.Info("aborting client in top20_joiner", "event", "CLIENT_ABORT_APPLIED", "client", clientId)
 	delete(join.clientPartials, clientId)
 	delete(join.finishedClients, clientId)
 	if join.recentFinished != nil {

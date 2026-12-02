@@ -7,4 +7,6 @@ FROM rabbitmq:3.13-management
 RUN set -eux; \
     echo 'wikimedia-distri-tp-cookie-00' > /var/lib/rabbitmq/.erlang.cookie; \
     chown rabbitmq:rabbitmq /var/lib/rabbitmq/.erlang.cookie; \
-    chmod 600 /var/lib/rabbitmq/.erlang.cookie
+    chmod 600 /var/lib/rabbitmq/.erlang.cookie; \
+    mkdir -p /etc/rabbitmq/conf.d; \
+    printf 'log.console = true\nlog.console.level = error\n' > /etc/rabbitmq/conf.d/99-logging.conf
