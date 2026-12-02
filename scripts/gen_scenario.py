@@ -345,9 +345,10 @@ def build_services(cfg):
 
     r = cfg["PARTITIONS_R"]
     for j in range(r):
-        services[f"words_shared_{j}"] = node("words_shared", RABBIT_ENV + [
+        services[f"words_shared_{j + 1}"] = node("words_shared", RABBIT_ENV + [
             f"PARTITION_ID={j}",
             f"PARTITIONS_R={r}",
+            f"REPLICA_ID={j + 1}",
             f"QUEUE_NAME=q3_{j}",
             "SPLIT_WORDS_EXCHANGE=split_words",
             f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
@@ -367,7 +368,7 @@ def build_services(cfg):
         ])
 
     for j in range(r):
-        services[f"top20_reducer_{j}"] = node("top20_reducer", RABBIT_ENV + [
+        services[f"top20_reducer_{j + 1}"] = node("top20_reducer", RABBIT_ENV + [
             f"REPLICA_ID={j + 1}",
             "TOP20_PREFIX=top20",
             f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",

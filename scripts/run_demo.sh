@@ -6,7 +6,7 @@
 #   ./scripts/run_demo.sh <scenario> [options]
 #
 # Scenarios:
-#   chaos         Random SIGKILLs (Chaos Monkey) with gateways + watchdog_1 immune
+#   chaos-random  Random SIGKILLs (Chaos Monkey) with gateways + watchdog_1 immune
 #   catastrophe   Simultaneous SIGKILL of all ~43 pipeline/router/wd2/wd3 nodes at t=60s
 #   leader        Bully leader election failover (watchdog_3 -> watchdog_2 -> watchdog_1)
 #   client-drop   Client crash, MsgClientAbort progressive state cleanup, and new isolated client
@@ -16,7 +16,7 @@
 # Options:
 #   --data <path>       Container dataset path under /data (default: /data/full)
 #   --subset <N>        Build a zero-copy hardlink subset of N parquets from datasets/full
-#   --interval <dur>    CHAOS_INTERVAL for 'chaos' (default: 1s)
+#   --interval <dur>    CHAOS_INTERVAL for 'chaos-random' (default: 1s)
 #   --dup-rate <float>  DUP_INJECT_RATE for 'duplication' (default: 0.25)
 #   --kill-at <sec>     Seconds before mass kill in 'catastrophe' (default: 60)
 #   --clients <N>       Number of concurrent clients (default: 1)
@@ -326,9 +326,9 @@ print_rabbit_evidence() {
 # -----------------------------------------------------------------------------
 # Scenario 1: Bajas al azar (Chaos Monkey)
 # -----------------------------------------------------------------------------
-run_chaos() {
+run_chaos_random() {
     echo "------------------------------------------------------------"
-    echo "scenario: chaos (interval=$CHAOS_INTERVAL)"
+    echo "scenario: chaos-random (interval=$CHAOS_INTERVAL)"
     echo "------------------------------------------------------------"
     generate_compose 1 ""
     reset_cluster
@@ -453,8 +453,8 @@ run_leader() {
     echo "[leader] killing watchdog_3 + watchdog_2 (expecting watchdog_1)"
     docker kill -s SIGKILL watchdog_3 watchdog_2 >/dev/null
     sleep 6
-    echo "[leader] killing words_shared_0 (checking watchdog_1 restarts it)"
-    docker kill -s SIGKILL words_shared_0 >/dev/null
+    echo "[leader] killing words_shared_1 (checking watchdog_1 restarts it)"
+    docker kill -s SIGKILL words_shared_1 >/dev/null
 
     local codes
     codes=$(docker wait "${clients[@]}")
@@ -482,7 +482,7 @@ run_leader() {
 # -----------------------------------------------------------------------------
 count_state_files() {
     local total=0
-    local nodes=("parser_1" "words_shared_0" "top20_reducer_0" "avg_joiner_1" "filter_q5_1")
+    local nodes=("parser_1" "words_shared_1" "top20_reducer_1" "avg_joiner_1" "filter_q5_1")
     for i in $(seq 1 "$REPLICAS"); do
         nodes+=("gateway_$i")
     done
@@ -515,7 +515,7 @@ run_client_drop() {
     sleep 40
     echo "[audit] state_files before kill (8 nodes): $(count_state_files)"
     echo "[audit] sample files before kill:"
-    for n in gateway_1 gateway_2 parser_1 words_shared_0 top20_reducer_0 filter_q5_1; do
+    for n in gateway_1 gateway_2 parser_1 words_shared_1 top20_reducer_1 filter_q5_1; do
         docker exec "$n" sh -c 'find /var/lib/tp-state -type f 2>/dev/null' 2>/dev/null \
             | head -n 4 | sed "s/^/  [$n] /" || true
     done
@@ -629,15 +629,15 @@ run_duplication() {
 prepare_dataset
 
 case "$SCENARIO" in
-    chaos)       run_chaos ;;
-    catastrophe) run_catastrophe ;;
-    leader)      run_leader ;;
-    client-drop) run_client_drop ;;
-    duplication) run_duplication ;;
+    chaos-random) run_chaos_random ;;
+    catastrophe)  run_catastrophe ;;
+    leader)       run_leader ;;
+    client-drop)  run_client_drop ;;
+    duplication)  run_duplication ;;
     all)
         overall=0
         summary=""
-        for sc in chaos catastrophe leader client-drop duplication; do
+        for sc in chaos-random catastrophe leader client-drop duplication; do
             if "run_${sc//-/_}"; then
                 summary+="$(printf '  %-14s PASS' "$sc")"$'\n'
             else
@@ -652,7 +652,7 @@ case "$SCENARIO" in
         exit "$overall"
         ;;
     *)
-        echo "Unknown scenario: $SCENARIO (expected: chaos | catastrophe | leader | client-drop | duplication | all)" >&2
+        echo "Unknown scenario: $SCENARIO (expected: chaos-random | catastrophe | leader | client-drop | duplication | all)" >&2
         exit 1
         ;;
 esac
