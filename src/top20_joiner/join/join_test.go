@@ -27,6 +27,13 @@ func word(word string, count uint32) model.Q4Result {
 
 func createJoin(t *testing.T, reducersAmount int) (*middlewaretest.FakeMiddleware, *middlewaretest.FakeMiddleware) {
 	t.Helper()
+	input, results, _ := startJoin(t, reducersAmount)
+	return input, results
+}
+
+// stop returns once the join is done handling messages, like a node that died
+func startJoin(t *testing.T, reducersAmount int) (*middlewaretest.FakeMiddleware, *middlewaretest.FakeMiddleware, func()) {
+	t.Helper()
 	input := middlewaretest.New()
 	results := middlewaretest.New()
 	join := NewJoin(JoinConfig{Id: 1, ReducersAmount: reducersAmount}, input, results)
@@ -39,11 +46,12 @@ func createJoin(t *testing.T, reducersAmount int) (*middlewaretest.FakeMiddlewar
 			t.Errorf("run: %v", err)
 		}
 	}()
-	t.Cleanup(func() {
+	stop := func() {
 		input.StopConsuming()
 		wg.Wait()
-	})
-	return input, results
+	}
+	t.Cleanup(stop)
+	return input, results, stop
 }
 
 type finalTop struct {
@@ -218,5 +226,46 @@ func TestJoinSendsTheTopAndThenTheEndByClientID(t *testing.T) {
 	clientId, queryId, isEnd, _, err := inner.DeserializeQueryResult(&sent[1].Msg)
 	if err != nil || clientId != "gw1:c1" || queryId != model.Query4 || !isEnd {
 		t.Errorf("expected end of query 4 for gw1:c1, got client %q query %v end %v err %v", clientId, queryId, isEnd, err)
+	}
+}
+
+func abort(t *testing.T, clientId string) middleware.Message {
+	t.Helper()
+	msg, err := inner.SerializeClientAbort(clientId)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return *msg
+}
+
+func TestJoinDropsTheTopsOfAnAbortedClient(t *testing.T) {
+	input, results := createJoin(t, 2)
+
+	input.Deliver(localTop(t, "c1", 1, word("x", 1)))
+	input.Deliver(abort(t, "c1"))
+	input.Deliver(localTop(t, "c1", 2, word("y", 1)))
+
+	input.Deliver(localTop(t, "c2", 1, word("z", 1)))
+	input.Deliver(localTop(t, "c2", 2, word("w", 1)))
+	got := tops(t, middlewaretest.WaitForSent(t, results, 2))
+	if len(got) != 1 || got[0].clientId != "c2" {
+		t.Errorf("expected only c2 to be sent, got %v", got)
+	}
+}
+
+func TestJoinRemembersAFinishedClientAfterARestart(t *testing.T) {
+	t.Setenv("STATE_DIR", t.TempDir())
+
+	input, results, stop := startJoin(t, 1)
+	input.Deliver(localTop(t, "c1", 1, word("x", 1)))
+	middlewaretest.WaitForSent(t, results, 2)
+	stop()
+
+	input, results = createJoin(t, 1)
+	input.Deliver(localTop(t, "c1", 1, word("x", 1)))
+	input.Deliver(localTop(t, "c2", 1, word("z", 1)))
+	got := tops(t, middlewaretest.WaitForSent(t, results, 2))
+	if len(got) != 1 || got[0].clientId != "c2" {
+		t.Errorf("expected c1 not to be sent again after the restart, got %v", got)
 	}
 }

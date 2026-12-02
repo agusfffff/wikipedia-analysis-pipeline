@@ -25,11 +25,9 @@ type JoinConfig struct {
 type partial struct {
 	WordsCount map[string]uint32
 	Replicates []int
-	Finished   bool
 }
 
 func encodePartial(w *state.Writer, p partial) {
-	w.WriteBool(p.Finished)
 	w.WriteMapStringUint32(p.WordsCount)
 	w.WriteUint32(uint32(len(p.Replicates)))
 	for _, rep := range p.Replicates {
@@ -38,10 +36,7 @@ func encodePartial(w *state.Writer, p partial) {
 }
 
 func decodePartial(r *state.Reader) partial {
-	p := partial{
-		Finished:   r.ReadBool(),
-		WordsCount: r.ReadMapStringUint32(),
-	}
+	p := partial{WordsCount: r.ReadMapStringUint32()}
 	nReps := r.ReadCount()
 	p.Replicates = make([]int, nReps)
 	for i := range nReps {
@@ -55,29 +50,22 @@ type Join struct {
 	resultsExchange middleware.Middleware
 	reducersAmount  int
 	partialsStore   *state.ClientStore[partial]
-	recentFinished  *state.ExpiringSet
-	aborted         *state.ExpiringSet
+	finished        *state.ExpiringSet // top sent or aborted: a late top is dropped
 	clientPartials  map[string]*partial
-	finishedClients map[string]struct{}
 }
 
 func NewJoin(config JoinConfig, inputExchange, resultsExchange middleware.Middleware) *Join {
 	dir := state.ResolveDir("top20_joiner", config.Id)
 	partialsStore := state.NewClientStore[partial](filepath.Join(dir, "partials"), encodePartial, decodePartial)
-	recentFinished, err := state.NewExpiringSet(filepath.Join(dir, "finished_clients.bin"), state.DefaultEntryTTL)
+	finished, err := state.NewExpiringSet(filepath.Join(dir, "finished_clients.bin"), state.DefaultEntryTTL)
 	if err != nil {
-		recentFinished, _ = state.NewExpiringSet("", state.DefaultEntryTTL)
-	}
-	aborted, err := state.NewExpiringSet(filepath.Join(dir, "aborted_clients.bin"), state.DefaultEntryTTL)
-	if err != nil {
-		aborted, _ = state.NewExpiringSet("", state.DefaultEntryTTL)
+		finished, _ = state.NewExpiringSet("", state.DefaultEntryTTL)
 	}
 	clientPartials := make(map[string]*partial)
-	finishedClients := make(map[string]struct{})
 	if loaded, err := partialsStore.LoadAll(); err == nil {
 		for cid, snap := range loaded {
-			if snap.Finished {
-				recentFinished.Add(cid)
+			// died between the tombstone and dropping them
+			if finished.Has(cid) {
 				_ = partialsStore.Drop(cid)
 				continue
 			}
@@ -87,8 +75,8 @@ func NewJoin(config JoinConfig, inputExchange, resultsExchange middleware.Middle
 			}
 			clientPartials[cid] = &s
 		}
-		if len(clientPartials) > 0 || len(finishedClients) > 0 {
-			slog.Info("recovered top20_joiner state from disk", "active_clients", len(clientPartials), "finished_clients", len(finishedClients))
+		if len(clientPartials) > 0 {
+			slog.Info("recovered top20_joiner partials from disk", "clients", len(clientPartials))
 		}
 	}
 	return &Join{
@@ -96,10 +84,8 @@ func NewJoin(config JoinConfig, inputExchange, resultsExchange middleware.Middle
 		resultsExchange: resultsExchange,
 		reducersAmount:  config.ReducersAmount,
 		partialsStore:   partialsStore,
-		recentFinished:  recentFinished,
-		aborted:         aborted,
+		finished:        finished,
 		clientPartials:  clientPartials,
-		finishedClients: finishedClients,
 	}
 }
 
@@ -111,13 +97,6 @@ func (join *Join) Run() error {
 	})
 }
 
-func (join *Join) isFinished(clientId string) bool {
-	if _, ok := join.finishedClients[clientId]; ok {
-		return true
-	}
-	return join.recentFinished != nil && join.recentFinished.Has(clientId)
-}
-
 func (join *Join) handleMessage(msg middleware.Message, ack func(), nack func()) {
 	if inner.MessageType(&msg) == inner.MsgClientAbort {
 		clientId, err := inner.DeserializeClientAbort(&msg)
@@ -126,7 +105,11 @@ func (join *Join) handleMessage(msg middleware.Message, ack func(), nack func())
 			ack()
 			return
 		}
-		join.abortClient(clientId)
+		if err := join.abortClient(clientId); err != nil {
+			slog.Error("While aborting client", "client", clientId, "err", err)
+			nack()
+			return
+		}
 		ack()
 		return
 	}
@@ -137,17 +120,12 @@ func (join *Join) handleMessage(msg middleware.Message, ack func(), nack func())
 		ack()
 		return
 	}
-	if join.aborted != nil && join.aborted.Has(clientId) {
+	if join.finished.Has(clientId) {
 		ack()
 		return
 	}
 	slog.Debug("partial received", "client", clientId, "origin", replicaId, "wordsCount", wordsCount, "isEof", isEof)
 
-	if join.isFinished(clientId) {
-		slog.Warn("Data for an already finished client", "client", clientId)
-		ack()
-		return
-	}
 	p := join.getPartial(clientId, replicaId, wordsCount)
 
 	if err := join.closeIfDone(clientId, p); err != nil {
@@ -185,27 +163,23 @@ func (join *Join) closeIfDone(clientId string, p *partial) error {
 		return err
 	}
 	slog.Info("client flushed", "client", clientId)
-	delete(join.clientPartials, clientId)
-	if join.recentFinished != nil {
-		join.recentFinished.Add(clientId)
-	} else {
-		join.finishedClients[clientId] = struct{}{}
-	}
-	_ = join.partialsStore.Drop(clientId)
-	return nil
+	return join.dropClient(clientId)
 }
 
-func (join *Join) abortClient(clientId string) {
-	if join.aborted != nil && !join.aborted.Add(clientId) {
-		return
-	}
+func (join *Join) abortClient(clientId string) error {
 	slog.Info("aborting client in top20_joiner", "client", clientId)
-	delete(join.clientPartials, clientId)
-	delete(join.finishedClients, clientId)
-	if join.recentFinished != nil {
-		join.recentFinished.Remove(clientId)
+	return join.dropClient(clientId)
+}
+
+// tombstones the client before dropping its partial: if the tombstone fails
+// the message is nacked and nothing is lost
+func (join *Join) dropClient(clientId string) error {
+	if err := join.finished.AddPersisted(clientId); err != nil {
+		return err
 	}
 	_ = join.partialsStore.Drop(clientId)
+	delete(join.clientPartials, clientId)
+	return nil
 }
 
 func (join *Join) sendTop20(clientId string, p *partial) error {
