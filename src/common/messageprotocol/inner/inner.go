@@ -1,9 +1,16 @@
 package inner
 
 import (
+	"errors"
+
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/model"
 )
+
+// ErrMalformed marks a message that cannot be read as a message of this
+// protocol (cut short, wrong type byte). reading it again gives the same
+// error, so the consumer drops it instead of requeueing it
+var ErrMalformed = errors.New("inner: malformed message")
 
 // Message type identifiers for inner binary protocol.
 const (
@@ -57,7 +64,7 @@ func SerializeArticlesEOF(clientID, sourceID string, expected uint32) (*middlewa
 
 func serializeArticlesBatch(clientID string, articles []model.Article, isEOF bool, expected uint32, sourceID string, seqNum uint32) (*middleware.Message, error) {
 	w := newBinaryWriter()
-	w.WriteByte(MsgArticlesBatch)
+	w.WriteUint8(MsgArticlesBatch)
 	w.WriteString(clientID)
 	w.WriteBool(isEOF)
 	w.WriteUint32(expected)
@@ -124,7 +131,7 @@ func DeserializeArticlesBatchWithSeq(message *middleware.Message) (string, []mod
 // SerializeAbstractItem serializes a single article abstract in binary format.
 func SerializeAbstractItem(clientID string, item AbstractItem) (*middleware.Message, error) {
 	w := newBinaryWriter()
-	w.WriteByte(MsgAbstractItem)
+	w.WriteUint8(MsgAbstractItem)
 	w.WriteString(clientID)
 	w.WriteBool(false)
 	w.WriteUint32(0)
@@ -137,7 +144,7 @@ func SerializeAbstractItem(clientID string, item AbstractItem) (*middleware.Mess
 // totalArticles is the amount of articles with abstract the client announced.
 func SerializeAbstractEOF(clientID string, totalArticles uint32) (*middleware.Message, error) {
 	w := newBinaryWriter()
-	w.WriteByte(MsgAbstractItem)
+	w.WriteUint8(MsgAbstractItem)
 	w.WriteString(clientID)
 	w.WriteBool(true)
 	w.WriteUint32(totalArticles)
@@ -191,7 +198,7 @@ func readAbstractItem(r *binaryReader) AbstractItem {
 // SerializeWordItem serializes a single tokenized word with its article and word numbering.
 func SerializeWordItem(clientID string, item WordItem) (*middleware.Message, error) {
 	w := newBinaryWriter()
-	w.WriteByte(MsgWordItem)
+	w.WriteUint8(MsgWordItem)
 	w.WriteString(clientID)
 	w.WriteString(item.URL)
 	w.WriteString(item.Language)
@@ -243,7 +250,7 @@ func SerializeWordsBatch(clientID string, origin int, items []TokenizedArticle, 
 // batch sequence number for downstream idempotent deduplication.
 func SerializeWordsBatchWithSeq(clientID string, origin int, seqNum uint32, items []TokenizedArticle, isEOF bool, expected uint32) (*middleware.Message, error) {
 	w := newBinaryWriter()
-	w.WriteByte(MsgWordsBatch)
+	w.WriteUint8(MsgWordsBatch)
 	w.WriteString(clientID)
 	w.WriteUint32(uint32(origin))
 	w.WriteUint32(seqNum)
@@ -308,7 +315,7 @@ func SerializeSplitWordsBatch(clientID string, origin int, pairs []WordLanguages
 // batch sequence number for downstream deduplication.
 func SerializeSplitWordsBatchWithSeq(clientID string, origin int, seqNum uint32, pairs []WordLanguagesPair, isEOF bool, expected uint32) (*middleware.Message, error) {
 	w := newBinaryWriter()
-	w.WriteByte(MsgSplitWordsBatch)
+	w.WriteUint8(MsgSplitWordsBatch)
 	w.WriteString(clientID)
 	w.WriteUint32(uint32(origin))
 	w.WriteUint32(seqNum)
@@ -369,7 +376,7 @@ func SerializeSumQ4Batch(clientID string, origin int, counts []WordCountPair, is
 // batch sequence number for downstream deduplication.
 func SerializeSumQ4BatchWithSeq(clientID string, origin int, seqNum uint32, counts []WordCountPair, isEOF bool, expected uint32) (*middleware.Message, error) {
 	w := newBinaryWriter()
-	w.WriteByte(MsgSumQ4Batch)
+	w.WriteUint8(MsgSumQ4Batch)
 	w.WriteString(clientID)
 	w.WriteUint32(uint32(origin))
 	w.WriteUint32(seqNum)
@@ -423,7 +430,7 @@ func DeserializeSumQ4BatchWithSeq(message *middleware.Message) (string, int, uin
 // SerializeTop20LocalBatch serializes the local top 20 in binary format.
 func SerializeTop20LocalBatch(clientID string, partition int, items []model.Q4Result, isEOF bool) (*middleware.Message, error) {
 	w := newBinaryWriter()
-	w.WriteByte(MsgTop20LocalBatch)
+	w.WriteUint8(MsgTop20LocalBatch)
 	w.WriteString(clientID)
 	w.WriteUint32(uint32(partition))
 	w.WriteBool(isEOF)
@@ -475,7 +482,7 @@ func SerializeCountWordsBatch(clientID string, origin int, period string, items 
 // batch sequence number for downstream deduplication.
 func SerializeCountWordsBatchWithSeq(clientID string, origin int, seqNum uint32, period string, items []CountWordsPair, isEOF bool, expected uint32) (*middleware.Message, error) {
 	w := newBinaryWriter()
-	w.WriteByte(MsgCountWordsBatch)
+	w.WriteUint8(MsgCountWordsBatch)
 	w.WriteString(clientID)
 	w.WriteUint32(uint32(origin))
 	w.WriteUint32(seqNum)
@@ -540,7 +547,7 @@ func SerializeCountWordsSum(clientID string, origin int, sum int64, count int64,
 // batch sequence number for downstream deduplication.
 func SerializeCountWordsSumWithSeq(clientID string, origin int, seqNum uint32, sum int64, count int64, isEOF bool, expected uint32) (*middleware.Message, error) {
 	w := newBinaryWriter()
-	w.WriteByte(MsgCountWordsSum)
+	w.WriteUint8(MsgCountWordsSum)
 	w.WriteString(clientID)
 	w.WriteUint32(uint32(origin))
 	w.WriteUint32(seqNum)
@@ -584,7 +591,7 @@ func DeserializeCountWordsSumWithSeq(message *middleware.Message) (string, int, 
 // SerializeSumQ5Partial serializes partial word sum in binary format.
 func SerializeSumQ5Partial(clientID string, replicaID int, sum int64, count int64) (*middleware.Message, error) {
 	w := newBinaryWriter()
-	w.WriteByte(MsgSumQ5Partial)
+	w.WriteUint8(MsgSumQ5Partial)
 	w.WriteString(clientID)
 	w.WriteUint32(uint32(replicaID))
 	w.WriteInt64(sum)
@@ -616,7 +623,7 @@ func DeserializeSumQ5Partial(message *middleware.Message) (string, int, int64, i
 // SerializeAverageBroadcast serializes computed average in binary format.
 func SerializeAverageBroadcast(clientID string, average float64) (*middleware.Message, error) {
 	w := newBinaryWriter()
-	w.WriteByte(MsgAverageBroadcast)
+	w.WriteUint8(MsgAverageBroadcast)
 	w.WriteString(clientID)
 	w.WriteFloat64(average)
 
@@ -650,7 +657,7 @@ func SerializeQueryResult(clientID string, queryID model.QueryID, isEnd bool, pa
 // replica ID and batch sequence number for downstream deduplication.
 func SerializeQueryResultWithSeq(clientID string, queryID model.QueryID, producerID int, seqNum uint32, isEnd bool, payload string) (*middleware.Message, error) {
 	w := newBinaryWriter()
-	w.WriteByte(MsgQueryResult)
+	w.WriteUint8(MsgQueryResult)
 	w.WriteString(clientID)
 	w.WriteUint32(uint32(queryID))
 	w.WriteBool(isEnd)
@@ -693,7 +700,7 @@ func DeserializeQueryResultWithSeq(message *middleware.Message) (string, model.Q
 // DeserializeQueryResult still reads it as an end marker.
 func SerializeQueryEnd(clientID string, queryID model.QueryID, replicaID, total int) (*middleware.Message, error) {
 	w := newBinaryWriter()
-	w.WriteByte(MsgQueryResult)
+	w.WriteUint8(MsgQueryResult)
 	w.WriteString(clientID)
 	w.WriteUint32(uint32(queryID))
 	w.WriteBool(true)
@@ -732,7 +739,7 @@ func DeserializeQueryEnd(message *middleware.Message) (replicaID, total int, err
 // The client is done when: all EOFs accounted for and the received add up to the expected (of everything)
 func SerializeStageEOF(clientID string, replicaID int, received uint32, eofs uint32, expected uint32) (*middleware.Message, error) {
 	w := newBinaryWriter()
-	w.WriteByte(MsgStageEOF)
+	w.WriteUint8(MsgStageEOF)
 	w.WriteString(clientID)
 	w.WriteUint32(uint32(replicaID))
 	w.WriteUint32(received)
@@ -767,7 +774,7 @@ func DeserializeStageEOF(message *middleware.Message) (string, int, uint32, uint
 // destined for the topic exchange with a routing key computed from its attributes.
 func SerializeParsedArticle(clientID string, article model.Article) (*middleware.Message, error) {
 	w := newBinaryWriter()
-	w.WriteByte(MsgParsedArticle)
+	w.WriteUint8(MsgParsedArticle)
 	w.WriteString(clientID)
 	w.WriteString(article.URL)
 	w.WriteString(article.Name)
@@ -815,7 +822,7 @@ func SerializeParsedArticlesBatch(clientID string, articles []model.Article, isE
 // with the producer origin ID and deterministic batch sequence number.
 func SerializeParsedArticlesBatchWithSeq(clientID string, origin int, seqNum uint32, articles []model.Article, isEOF bool) (*middleware.Message, error) {
 	w := newBinaryWriter()
-	w.WriteByte(MsgParsedArticlesBatch)
+	w.WriteUint8(MsgParsedArticlesBatch)
 	w.WriteString(clientID)
 	w.WriteUint32(uint32(origin))
 	w.WriteUint32(seqNum)
@@ -880,7 +887,7 @@ func DeserializeParsedArticlesBatchWithSeq(message *middleware.Message) (string,
 // and the abstracts consumed by the tokenizer (Q3/Q4/Q5).
 func SerializeParsedEOF(clientID string, replicaID int, q1, bio, abstract uint32) (*middleware.Message, error) {
 	w := newBinaryWriter()
-	w.WriteByte(MsgParsedEOF)
+	w.WriteUint8(MsgParsedEOF)
 	w.WriteString(clientID)
 	w.WriteUint32(uint32(replicaID))
 	w.WriteUint32(q1)
@@ -896,7 +903,7 @@ func SerializeParsedEOF(clientID string, replicaID int, q1, bio, abstract uint32
 // no replica downloads until the until time (unix milliseconds).
 func SerializeDownloadPause(replicaID int, until int64) (*middleware.Message, error) {
 	w := newBinaryWriter()
-	w.WriteByte(MsgDownloadPause)
+	w.WriteUint8(MsgDownloadPause)
 	w.WriteUint32(uint32(replicaID))
 	w.WriteInt64(until)
 
@@ -945,7 +952,7 @@ func DeserializeDownloadPause(message *middleware.Message) (int, int64, error) {
 // downstream stage drops its in-memory state, disk files, and dynamic queues.
 func SerializeClientAbort(clientID string) (*middleware.Message, error) {
 	w := newBinaryWriter()
-	w.WriteByte(MsgClientAbort)
+	w.WriteUint8(MsgClientAbort)
 	w.WriteString(clientID)
 	return w.ToMessage(), nil
 }

@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"tp-wikimedia/common/logging"
 	"tp-wikimedia/common/middleware"
+	"tp-wikimedia/common/progress"
 	"tp-wikimedia/common/ready"
 	"tp-wikimedia/top20_joiner/join"
 )
@@ -82,6 +83,13 @@ func run() int {
 		slog.Error("While initializing logs", "err", err)
 		return 1
 	}
+
+	progressServer, err := progress.StartFromEnv()
+	if err != nil {
+		slog.Error("While starting progress server", "err", err)
+		return 1
+	}
+	defer progressServer.Close()
 
 	inputExchange, resultsExchange, err := createMiddlewares(config)
 	if err != nil {

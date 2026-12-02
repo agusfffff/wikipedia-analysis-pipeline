@@ -21,7 +21,7 @@ func (w *Writer) Bytes() []byte {
 	return w.buf
 }
 
-func (w *Writer) WriteByte(b byte) {
+func (w *Writer) WriteUint8(b byte) {
 	w.buf = append(w.buf, b)
 }
 
@@ -60,6 +60,11 @@ func (w *Writer) WriteFloat64(v float64) {
 func (w *Writer) WriteString(s string) {
 	w.WriteUint32(uint32(len(s)))
 	w.buf = append(w.buf, s...)
+}
+
+func (w *Writer) WriteBytes(b []byte) {
+	w.WriteUint32(uint32(len(b)))
+	w.buf = append(w.buf, b...)
 }
 
 func (w *Writer) WriteStringSlice(slice []string) {
@@ -117,8 +122,13 @@ func (r *Reader) Err() error {
 	return r.err
 }
 
+// Remaining returns the number of unread bytes in the buffer.
+func (r *Reader) Remaining() int {
+	return len(r.data) - r.offset
+}
+
 func (r *Reader) ExpectByte(expected byte) error {
-	b := r.ReadByte()
+	b := r.ReadUint8()
 	if r.err != nil {
 		return r.err
 	}
@@ -129,7 +139,7 @@ func (r *Reader) ExpectByte(expected byte) error {
 	return nil
 }
 
-func (r *Reader) ReadByte() byte {
+func (r *Reader) ReadUint8() byte {
 	if r.err != nil {
 		return 0
 	}
@@ -143,7 +153,7 @@ func (r *Reader) ReadByte() byte {
 }
 
 func (r *Reader) ReadBool() bool {
-	return r.ReadByte() != 0
+	return r.ReadUint8() != 0
 }
 
 func (r *Reader) ReadUint32() uint32 {
@@ -206,6 +216,17 @@ func (r *Reader) ReadString() string {
 	s := string(r.data[r.offset : r.offset+n])
 	r.offset += n
 	return s
+}
+
+// ReadBytes returns a subslice of the data, without copying it.
+func (r *Reader) ReadBytes() []byte {
+	n := r.ReadCount()
+	if r.err != nil {
+		return nil
+	}
+	b := r.data[r.offset : r.offset+n]
+	r.offset += n
+	return b
 }
 
 func (r *Reader) ReadStringSlice() []string {
@@ -287,4 +308,3 @@ func (r *Reader) ReadMapIntBool() map[int]bool {
 	}
 	return m
 }
-

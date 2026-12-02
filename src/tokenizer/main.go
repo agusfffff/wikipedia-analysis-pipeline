@@ -8,6 +8,7 @@ import (
 
 	"tp-wikimedia/common/logging"
 	"tp-wikimedia/common/middleware"
+	"tp-wikimedia/common/progress"
 	"tp-wikimedia/common/ready"
 	"tp-wikimedia/common/shutdown"
 	"tp-wikimedia/tokenizer/tokenizer"
@@ -86,6 +87,12 @@ func main() {
 	if err := logging.Init("tokenizer", cfg.replicaID); err != nil {
 		logFatal("while initializing logging", err)
 	}
+
+	progressServer, err := progress.StartFromEnv()
+	if err != nil {
+		logFatal("while starting progress server", err)
+	}
+	defer progressServer.Close()
 
 	connSettings := middleware.ConnSettings{Hostname: cfg.momHost, Port: cfg.momPort}
 

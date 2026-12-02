@@ -81,7 +81,8 @@ func parsedBatch(t *testing.T, clientId string, articles ...model.Article) middl
 }
 
 // parsedEOF is the closure report a parser replica publishes for the client,
-// announcing how many bio batches it sent for it.
+// announcing how many bio batches it sent for it. the downloader should not
+// get it anymore, but drops it if it does.
 func parsedEOF(t *testing.T, clientId string, parserId int, bio uint32) middleware.Message {
 	t.Helper()
 	msg, err := inner.SerializeParsedEOF(clientId, parserId, 0, bio, 0)
@@ -267,41 +268,17 @@ func TestDownloaderRetriesUntilImagesDownload(t *testing.T) {
 	}
 }
 
-func TestDownloaderForwardsEOFUnchanged(t *testing.T) {
+// the parser sends each results_q2 replica its ParsedEOF directly
+func TestDownloaderDoesNotForwardParsedEOF(t *testing.T) {
 	results := middlewaretest.New()
-	downloader, input, control := createDownload(t, 1, newWikimedia(nil), results)
-	control.Subscribe(control)
-	runDownloaders(t, []*Downloader{downloader}, []*middlewaretest.FakeMiddleware{input})
+	downloader, _, _ := createDownload(t, 1, newWikimedia(nil), results)
 
-	input.Deliver(parsedBatch(t, "c1", article("a")))
-	input.Deliver(parsedEOF(t, "c1", 2, 3))
-
-	sent := middlewaretest.WaitForSent(t, results, 2)
-	last := sent[len(sent)-1].Msg
-	if inner.MessageType(&last) != inner.MsgParsedEOF {
-		t.Fatalf("last message type = %v, want the forwarded ParsedEOF", inner.MessageType(&last))
+	if err := downloader.process(parsedEOF(t, "c1", 1, 1)); err != nil {
+		t.Fatalf("process: %v", err)
 	}
-	clientId, replicaId, _, bio, _, err := inner.DeserializeParsedEOF(&last)
-	if err != nil {
-		t.Fatalf("deserializing forwarded EOF: %v", err)
-	}
-	if clientId != "c1" || replicaId != 2 || bio != 3 {
-		t.Errorf("forwarded EOF = (client %q, parser %d, bio %d), want (c1, 2, 3)", clientId, replicaId, bio)
-	}
-}
 
-func TestDownloaderPushesResultsBeforeForwardingEOF(t *testing.T) {
-	results := middlewaretest.New()
-	downloader, input, control := createDownload(t, 1, newWikimedia(nil), results)
-	control.Subscribe(control)
-	runDownloaders(t, []*Downloader{downloader}, []*middlewaretest.FakeMiddleware{input})
-
-	input.Deliver(parsedBatch(t, "c1", article("a")))
-	input.Deliver(parsedEOF(t, "c1", 1, 1))
-
-	sent := middlewaretest.WaitForSent(t, results, 2)
-	if inner.MessageType(&sent[0].Msg) != inner.MsgQueryResult || inner.MessageType(&sent[1].Msg) != inner.MsgParsedEOF {
-		t.Errorf("send order = (%v, %v), want (results, EOF)", inner.MessageType(&sent[0].Msg), inner.MessageType(&sent[1].Msg))
+	if sent := results.GetSent(); len(sent) != 0 {
+		t.Errorf("sent %d messages to results_q2, want 0", len(sent))
 	}
 }
 
@@ -399,5 +376,26 @@ func TestDownloaderPropagatesOriginAndSeqNum(t *testing.T) {
 	cid, qid, producerID, seqNum, isEnd, _, err := inner.DeserializeQueryResultWithSeq(&sent[0].Msg)
 	if err != nil || cid != "c1" || qid != model.Query2 || producerID != 2 || seqNum != 55 || isEnd {
 		t.Fatalf("got (%q, qid=%d, orig=%d, seq=%d, isEnd=%v, err=%v)", cid, qid, producerID, seqNum, isEnd, err)
+	}
+}
+
+// a message that cannot be read never will: it is acked and dropped instead
+// of being requeued forever
+func TestMalformedMessageIsAckedAndDropped(t *testing.T) {
+	for name, body := range map[string]string{
+		"empty":           "",
+		"truncated batch": string([]byte{inner.MsgParsedArticlesBatch, 0, 0}),
+		"truncated abort": string([]byte{inner.MsgClientAbort, 0, 0}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			downloader, _, _ := createDownload(t, 1, newWikimedia(nil), middlewaretest.New())
+			acked, nacked := false, false
+
+			downloader.handleMessage(middleware.Message{Body: body}, func() { acked = true }, func() { nacked = true })
+
+			if !acked || nacked {
+				t.Errorf("acked = %v, nacked = %v; want acked and not requeued", acked, nacked)
+			}
+		})
 	}
 }

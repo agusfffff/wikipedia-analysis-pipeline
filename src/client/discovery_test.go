@@ -183,3 +183,23 @@ func TestDiscoverGatewayWithContext_MultiRouterFailoverAndEstimatedBytes(t *test
 	}
 }
 
+func TestGatewayAddrsHandlesExplicitPorts(t *testing.T) {
+	addrs := gatewayAddrs(&GatewayInfo{
+		Host: "gateway_1:8001, gateway_2 , gateway_3:8003",
+		Port: 8000,
+	})
+	want := map[string]bool{
+		"gateway_1:8001": true,
+		"gateway_2:8000": true,
+		"gateway_3:8003": true,
+	}
+	if len(addrs) != len(want) {
+		t.Fatalf("got %v, want %d addresses", addrs, len(want))
+	}
+	for _, a := range addrs {
+		if !want[a] {
+			t.Fatalf("unexpected gateway addr %q in %v", a, addrs)
+		}
+	}
+}
+

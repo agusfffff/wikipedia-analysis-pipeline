@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"tp-wikimedia/common/logging"
 	"tp-wikimedia/common/middleware"
+	"tp-wikimedia/common/progress"
 	"tp-wikimedia/common/ready"
 	"tp-wikimedia/sum_q4/sum"
 )
@@ -37,16 +38,6 @@ func loadConfig() (sum.SumConfig, error) {
 		return sum.SumConfig{}, errors.New("WORDS_QUEUE environment variable is required")
 	}
 
-	sumPrefix := os.Getenv("SUM_PREFIX")
-	if sumPrefix == "" {
-		return sum.SumConfig{}, errors.New("SUM_PREFIX environment variable is required")
-	}
-
-	parsers, err := strconv.Atoi(os.Getenv("PARSER_QUANTITY"))
-	if err != nil || parsers <= 0 {
-		return sum.SumConfig{}, errors.New("PARSER_QUANTITY environment variable is required and must be a positive number")
-	}
-
 	top20Prefix := os.Getenv("TOP20_PREFIX")
 	if top20Prefix == "" {
 		return sum.SumConfig{}, errors.New("TOP20_PREFIX environment variable is required")
@@ -65,34 +56,24 @@ func loadConfig() (sum.SumConfig, error) {
 		WordsQueue:    wordsQueue,
 		Top20Prefix:   top20Prefix,
 		Top20Amount:   top20Amount,
-		SumPrefix:     sumPrefix,
-		Parsers:       parsers,
 	}, nil
 }
 
-func createMiddlewares(config sum.SumConfig) (middleware.Middleware, middleware.Middleware, middleware.Middleware, error) {
+func createMiddlewares(config sum.SumConfig) (middleware.Middleware, middleware.Middleware, error) {
 	connSettings := middleware.ConnSettings{Hostname: config.MomHost, Port: config.MomPort}
 
 	inputExchange, err := middleware.CreateExchangeMiddleware(config.WordsQueue, []string{strconv.Itoa(config.Id)}, connSettings)
 	if err != nil {
-		return nil, nil, nil, err
-	}
-
-	controlKeys := []string{sum.ControlEOFKey, strconv.Itoa(config.Id)}
-	controlExchange, err := middleware.CreateExchangeMiddleware(config.SumPrefix+"_control", controlKeys, connSettings)
-	if err != nil {
-		inputExchange.Close()
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 
 	top20exchange, err := middleware.CreateExchangeMiddleware(config.Top20Prefix, nil, connSettings)
 	if err != nil {
 		inputExchange.Close()
-		controlExchange.Close()
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 
-	return inputExchange, controlExchange, top20exchange, nil
+	return inputExchange, top20exchange, nil
 }
 
 func run() int {
@@ -107,13 +88,21 @@ func run() int {
 		return 1
 	}
 
-	inputExchange, controlExchange, top20exchange, err := createMiddlewares(config)
+	progressServer, err := progress.StartFromEnv()
+	if err != nil {
+		slog.Error("While starting progress server", "err", err)
+		return 1
+	}
+	defer progressServer.Close()
+
+
+	inputExchange, top20exchange, err := createMiddlewares(config)
 	if err != nil {
 		slog.Error("While creating middlewares", "err", err)
 		return 1
 	}
 
-	server := sum.NewSum(config, inputExchange, controlExchange, top20exchange)
+	server := sum.NewSum(config, inputExchange, top20exchange)
 
 	slog.Info("node started")
 

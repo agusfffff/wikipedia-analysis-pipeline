@@ -2,14 +2,15 @@ package main
 
 import (
 	"errors"
-	"fmt"
 	"log/slog"
 	"os"
 	"strconv"
 
 	"tp-wikimedia/common/logging"
 	"tp-wikimedia/common/middleware"
+	"tp-wikimedia/common/progress"
 	"tp-wikimedia/common/ready"
+	"tp-wikimedia/common/state"
 	"tp-wikimedia/results_q1/q1"
 )
 
@@ -19,7 +20,6 @@ type config struct {
 	momPort         int
 	inputQueue      string
 	resultsExchange string
-	controlExchange string
 	parserQuantity  int
 	resultsQuantity int
 }
@@ -50,11 +50,6 @@ func loadConfig() (config, error) {
 		return config{}, errors.New("RESULTS_EXCHANGE environment variable is required")
 	}
 
-	controlExchange := os.Getenv("CONTROL_EXCHANGE")
-	if controlExchange == "" {
-		return config{}, errors.New("CONTROL_EXCHANGE environment variable is required")
-	}
-
 	parserQuantity, err := strconv.Atoi(os.Getenv("PARSER_QUANTITY"))
 	if err != nil || parserQuantity <= 0 {
 		return config{}, errors.New("PARSER_QUANTITY environment variable is required and must be a positive number")
@@ -71,7 +66,6 @@ func loadConfig() (config, error) {
 		momPort:         momPort,
 		inputQueue:      inputQueue,
 		resultsExchange: resultsExchange,
-		controlExchange: controlExchange,
 		parserQuantity:  parserQuantity,
 		resultsQuantity: resultsQuantity,
 	}, nil
@@ -87,6 +81,12 @@ func main() {
 		logFatal("while initializing logging", err)
 	}
 
+	progressServer, err := progress.StartFromEnv()
+	if err != nil {
+		logFatal("while starting progress server", err)
+	}
+	defer progressServer.Close()
+
 	connSettings := middleware.ConnSettings{Hostname: cfg.momHost, Port: cfg.momPort}
 
 	input, err := middleware.CreateExchangeMiddleware(cfg.inputQueue, []string{strconv.Itoa(cfg.replicaID)}, connSettings)
@@ -100,16 +100,14 @@ func main() {
 	}
 	defer output.Close()
 
-	controlQueue := fmt.Sprintf("%s_%d", cfg.controlExchange, cfg.replicaID)
-	control, err := middleware.CreateFanoutExchangeMiddleware(cfg.controlExchange, controlQueue, connSettings)
+	q1node, err := q1.New(input, output, state.ResolveDir("results_q1", cfg.replicaID), cfg.replicaID, cfg.parserQuantity, cfg.resultsQuantity)
 	if err != nil {
-		logFatal("while creating control middleware", err)
+		logFatal("while loading results_q1 state", err)
 	}
-	defer control.Close()
 
-	slog.Info("results_q1 started", "queue", cfg.inputQueue, "results_exchange", cfg.resultsExchange, "control", cfg.controlExchange)
+	slog.Info("results_q1 started", "queue", cfg.inputQueue, "results_exchange", cfg.resultsExchange)
 	ready.Mark()
-	if err := q1.New(input, output, control, cfg.replicaID, cfg.parserQuantity, cfg.resultsQuantity).Run(); err != nil {
+	if err := q1node.Run(); err != nil {
 		slog.Error("results_q1 stopped with error", "err", err)
 	}
 }

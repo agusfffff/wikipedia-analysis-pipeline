@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"tp-wikimedia/common/logging"
 	"tp-wikimedia/common/middleware"
+	"tp-wikimedia/common/progress"
 	"tp-wikimedia/common/ready"
 	reducer "tp-wikimedia/top20_reducer/reducer"
 )
@@ -18,9 +19,9 @@ func loadConfig() (reducer.ReducerConfig, error) {
 		return reducer.ReducerConfig{}, errors.New("REPLICA_ID environment variable is required and must be a positive number")
 	}
 
-	sumAmount, err := strconv.Atoi(os.Getenv("SUM_AMOUNT"))
-	if err != nil || sumAmount <= 0 {
-		return reducer.ReducerConfig{}, errors.New("SUM_AMOUNT environment variable is required and must be a positive number")
+	parserQuantity, err := strconv.Atoi(os.Getenv("PARSER_QUANTITY"))
+	if err != nil || parserQuantity <= 0 {
+		return reducer.ReducerConfig{}, errors.New("PARSER_QUANTITY environment variable is required and must be a positive number")
 	}
 
 	momPort, err := strconv.Atoi(os.Getenv("RABBIT_PORT"))
@@ -49,13 +50,13 @@ func loadConfig() (reducer.ReducerConfig, error) {
 	}
 
 	return reducer.ReducerConfig{
-		Id:            id,
-		MomHost:       momHost,
-		MomPort:       momPort,
-		ReducerPrefix: top20Prefix,
-		SumAmount:     sumAmount,
-		JoinPrefix:    joinPrefix,
-		JoinAmount:    joinAmount,
+		Id:             id,
+		MomHost:        momHost,
+		MomPort:        momPort,
+		ReducerPrefix:  top20Prefix,
+		ParserQuantity: parserQuantity,
+		JoinPrefix:     joinPrefix,
+		JoinAmount:     joinAmount,
 	}, nil
 }
 
@@ -89,13 +90,24 @@ func run() int {
 		return 1
 	}
 
+	progressServer, err := progress.StartFromEnv()
+	if err != nil {
+		slog.Error("While starting progress server", "err", err)
+		return 1
+	}
+	defer progressServer.Close()
+
 	inputExchange, joinExchange, err := createMiddlewares(config)
 	if err != nil {
 		slog.Error("While creating middlewares", "err", err)
 		return 1
 	}
 
-	server := reducer.NewReducer(config, inputExchange, joinExchange)
+	server, err := reducer.NewReducer(config, inputExchange, joinExchange)
+	if err != nil {
+		slog.Error("While loading reducer state", "err", err)
+		return 1
+	}
 
 	slog.Info("node started")
 

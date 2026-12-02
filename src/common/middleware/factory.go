@@ -5,11 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/rand"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
+
+	"tp-wikimedia/common/progress"
 )
 
 var (
@@ -122,22 +128,7 @@ func (q *queueMiddleware) StopConsuming() error {
 }
 
 func (q *queueMiddleware) Send(msg Message) error {
-	ctx, cancel := context.WithTimeout(context.Background(), publishTimeout)
-	defer cancel()
-
-	err := q.channel.PublishWithContext(ctx,
-		"",
-		q.queue,
-		false,
-		false,
-		amqp.Publishing{
-			ContentType: "text/plain",
-			Body:        []byte(msg.Body),
-		})
-	if err != nil {
-		return classifyError(err)
-	}
-	return nil
+	return publishConfirmed(q.channel, "", q.queue, msg)
 }
 
 // SendWithKey implements [middleware.Middleware]. A queue has no routing, so the key is ignored.
@@ -205,6 +196,7 @@ type exchangeMiddleware struct {
 	keys     []string
 	id       string
 	mut      sync.Mutex
+	sendMu   sync.Mutex
 }
 
 func (e *exchangeMiddleware) Delete() error {
@@ -278,22 +270,9 @@ func (e *exchangeMiddleware) Send(msg Message) error {
 }
 
 func (e *exchangeMiddleware) SendWithKey(msg Message, routingKey string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), publishTimeout)
-	defer cancel()
-
-	err := e.channel.PublishWithContext(ctx,
-		e.exchange,
-		routingKey,
-		false,
-		false,
-		amqp.Publishing{
-			ContentType: "text/plain",
-			Body:        []byte(msg.Body),
-		})
-	if err != nil {
-		return classifyError(err)
-	}
-	return nil
+	e.sendMu.Lock()
+	defer e.sendMu.Unlock()
+	return publishConfirmed(e.channel, e.exchange, routingKey, msg)
 }
 
 func (e *exchangeMiddleware) StartConsuming(callbackFunc func(msg Message, ack func(), nack func())) error {
@@ -436,6 +415,7 @@ type fanoutExchangeMiddleware struct {
 	queue    string
 	id       string
 	mut      sync.Mutex
+	sendMu   sync.Mutex
 }
 
 func (f *fanoutExchangeMiddleware) Delete() error {
@@ -458,22 +438,9 @@ func (f *fanoutExchangeMiddleware) Send(msg Message) error {
 }
 
 func (f *fanoutExchangeMiddleware) SendWithKey(msg Message, _ string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), publishTimeout)
-	defer cancel()
-
-	err := f.channel.PublishWithContext(ctx,
-		f.exchange,
-		"",
-		false,
-		false,
-		amqp.Publishing{
-			ContentType: "text/plain",
-			Body:        []byte(msg.Body),
-		})
-	if err != nil {
-		return classifyError(err)
-	}
-	return nil
+	f.sendMu.Lock()
+	defer f.sendMu.Unlock()
+	return publishConfirmed(f.channel, f.exchange, "", msg)
 }
 
 func (f *fanoutExchangeMiddleware) StartConsuming(callbackFunc func(msg Message, ack func(), nack func())) error {
@@ -615,22 +582,7 @@ func (t *topicExchangeMiddleware) Send(msg Message) error {
 }
 
 func (t *topicExchangeMiddleware) SendWithKey(msg Message, routingKey string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), publishTimeout)
-	defer cancel()
-
-	err := t.channel.PublishWithContext(ctx,
-		t.exchange,
-		routingKey,
-		false,
-		false,
-		amqp.Publishing{
-			ContentType: "text/plain",
-			Body:        []byte(msg.Body),
-		})
-	if err != nil {
-		return classifyError(err)
-	}
-	return nil
+	return publishConfirmed(t.channel, t.exchange, routingKey, msg)
 }
 
 func (t *topicExchangeMiddleware) StartConsuming(_ func(msg Message, ack func(), nack func())) error {
@@ -786,12 +738,18 @@ func (t *topicConsumerMiddleware) StopConsuming() error {
 func consumeLoop(ch *amqp.Channel, msgCh <-chan amqp.Delivery, callbackFunc func(msg Message, ack func(), nack func())) error {
 	for msgD := range msgCh {
 		msg := Message{Body: string(msgD.Body)}
+		progress.Enter()
 
 		ack := func() {
-			_ = msgD.Ack(false)
+			if err := msgD.Ack(false); err == nil {
+				progress.Complete()
+			} else {
+				progress.Leave()
+			}
 		}
 
 		nack := func() {
+			progress.Leave()
 			_ = msgD.Nack(false, true)
 		}
 
@@ -833,6 +791,70 @@ func closeChAndConn(channel *amqp.Channel, conn *amqp.Connection) error {
 	return nil
 }
 
+var (
+	dupRateOnce      sync.Once
+	dupInjectRate    float64
+	dupInjectedCount atomic.Uint64
+)
+
+func getDupInjectRate() float64 {
+	dupRateOnce.Do(func() {
+		raw := strings.TrimSpace(os.Getenv("DUP_INJECT_RATE"))
+		if raw == "" {
+			return
+		}
+		if v, err := strconv.ParseFloat(raw, 64); err == nil && v > 0 {
+			dupInjectRate = v
+			log.Printf("[DUP_INJECT] enabled with DUP_INJECT_RATE=%.3f", dupInjectRate)
+		}
+	})
+	return dupInjectRate
+}
+
+func publishConfirmedOnce(ch *amqp.Channel, exchange string, routingKey string, msg Message) error {
+	ctx, cancel := context.WithTimeout(context.Background(), publishTimeout)
+	defer cancel()
+
+	confirm, err := ch.PublishWithDeferredConfirmWithContext(ctx,
+		exchange,
+		routingKey,
+		false,
+		false,
+		amqp.Publishing{
+			ContentType: "text/plain",
+			Body:        []byte(msg.Body),
+		})
+	if err != nil {
+		return classifyError(err)
+	}
+	acked, err := confirm.WaitContext(ctx)
+	if err != nil {
+		return classifyError(err)
+	}
+	if !acked {
+		return ErrMessageMiddlewareMessage
+	}
+	return nil
+}
+
+// returns only once the broker has accepted msg, so callers
+// can ack their input knowing the output is not lost if the process dies
+func publishConfirmed(ch *amqp.Channel, exchange string, routingKey string, msg Message) error {
+	if err := publishConfirmedOnce(ch, exchange, routingKey, msg); err != nil {
+		return err
+	}
+	if rate := getDupInjectRate(); rate > 0 && rand.Float64() < rate {
+		if err := publishConfirmedOnce(ch, exchange, routingKey, msg); err != nil {
+			return err
+		}
+		n := dupInjectedCount.Add(1)
+		if n == 1 || n%100 == 0 {
+			log.Printf("[DUP_INJECT] event=DUP_INJECTED total=%d exchange=%s key=%s", n, exchange, routingKey)
+		}
+	}
+	return nil
+}
+
 func classifyError(err error) error {
 	if errors.Is(err, amqp.ErrClosed) {
 		return ErrMessageMiddlewareDisconnected
@@ -866,6 +888,11 @@ func dialAndConnectCh(hostname string, port int) (*amqp.Connection, *amqp.Channe
 
 	ch, err := conn.Channel()
 	if err != nil {
+		_ = conn.Close()
+		return nil, nil, ErrCreateMiddlewareChannel
+	}
+	if err := ch.Confirm(false); err != nil {
+		_ = ch.Close()
 		_ = conn.Close()
 		return nil, nil, ErrCreateMiddlewareChannel
 	}

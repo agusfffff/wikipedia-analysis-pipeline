@@ -6,11 +6,13 @@ import (
 	"io"
 	"log"
 	"strconv"
+	"tp-wikimedia/common/shard"
 
 	"tp-wikimedia/common/messageprotocol/external"
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/model"
+	"tp-wikimedia/common/progress"
 )
 
 // IngestionHandler handles the incoming article stream from a client session.
@@ -96,9 +98,13 @@ func (h *IngestionHandler) HandleClientIngestion(session *ClientSession, already
 				return fmt.Errorf("error reading EndOfRecords from client %s: %w", session.ID, err)
 			}
 			session.EnsureSentBatchesAtLeast(clientTotal)
+			progress.Enter()
 
 			if !session.IsIngestionDone() {
 				totalSent := session.SentBatches()
+				if clientTotal > 0 {
+					totalSent = clientTotal
+				}
 				log.Printf("[Gateway] Received EndOfRecords from client %s (totalSent=%d). Forwarding EOF to pipeline...", session.ID, totalSent)
 
 				// Use a deterministic sourceID per client so parser deduplicates if re-sent
@@ -107,20 +113,17 @@ func (h *IngestionHandler) HandleClientIngestion(session *ClientSession, already
 				if nParsers <= 0 {
 					nParsers = 1
 				}
-				base := totalSent / uint32(nParsers)
-				rem := totalSent % uint32(nParsers)
 				for r := 1; r <= nParsers; r++ {
-					expectedForR := base
-					if uint32(r) <= rem {
-						expectedForR++
-					}
+					expectedForR := shard.CountFor(totalSent, nParsers, r)
 					eofMsg, err := inner.SerializeArticlesEOF(session.ID, eofSource, expectedForR)
 					if err != nil {
 						session.EndBatch()
+						progress.Leave()
 						return fmt.Errorf("error serializing EOF message for client %s: %w", session.ID, err)
 					}
 					if err := h.publisher.SendWithKey(*eofMsg, strconv.Itoa(r)); err != nil {
 						session.EndBatch()
+						progress.Leave()
 						return fmt.Errorf("error publishing EOF batch for client %s: %w", session.ID, err)
 					}
 				}
@@ -134,8 +137,10 @@ func (h *IngestionHandler) HandleClientIngestion(session *ClientSession, already
 			err = session.WriteSafe(external.WriteAck)
 			session.EndBatch()
 			if err != nil {
+				progress.Leave()
 				return fmt.Errorf("error sending ACK for EndOfRecords to client %s: %w", session.ID, err)
 			}
+			progress.Complete()
 
 			return nil
 
@@ -153,6 +158,7 @@ func (h *IngestionHandler) ProcessBatch(session *ClientSession, rawArticles []mo
 
 // ProcessBatchWithSeq projects raw articles with their client batchSeq, publishes to RabbitMQ, and returns an ACK.
 func (h *IngestionHandler) ProcessBatchWithSeq(session *ClientSession, rawArticles []model.RawArticle, batchSeq uint32, batchDiskBytes ...uint64) error {
+	progress.Enter()
 	articles := make([]model.Article, len(rawArticles))
 	for i := range rawArticles {
 		articles[i] = rawArticles[i].ToArticle()
@@ -160,14 +166,13 @@ func (h *IngestionHandler) ProcessBatchWithSeq(session *ClientSession, rawArticl
 
 	innerMsg, err := inner.SerializeArticlesBatch(session.ID, articles, false, batchSeq)
 	if err != nil {
+		progress.Leave()
 		return fmt.Errorf("error serializing article batch for client %s: %w", session.ID, err)
 	}
 
-	target := 1
-	if h.parserQuantity > 1 && batchSeq > 0 {
-		target = int((batchSeq-1)%uint32(h.parserQuantity)) + 1
-	}
+	target := shard.Replica(batchSeq, h.parserQuantity)
 	if err := h.publisher.SendWithKey(*innerMsg, strconv.Itoa(target)); err != nil {
+		progress.Leave()
 		return fmt.Errorf("error publishing article batch for client %s: %w", session.ID, err)
 	}
 
@@ -176,7 +181,9 @@ func (h *IngestionHandler) ProcessBatchWithSeq(session *ClientSession, rawArticl
 	}
 
 	if err := session.WriteSafe(external.WriteAck); err != nil {
+		progress.Leave()
 		return fmt.Errorf("error sending ACK to client %s: %w", session.ID, err)
 	}
+	progress.Complete()
 	return nil
 }

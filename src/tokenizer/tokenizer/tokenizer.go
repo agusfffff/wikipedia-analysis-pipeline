@@ -3,6 +3,7 @@ package tokenizer
 import (
 	"log/slog"
 	"strconv"
+	"tp-wikimedia/common/shard"
 
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
@@ -48,18 +49,13 @@ func (t *Tokenizer) Run() error {
 
 func (t *Tokenizer) handleMessage(msg middleware.Message, ack func(), nack func()) {
 	var err error
-	msgType := inner.MessageType(&msg)
-	switch msgType {
+	switch msgType := inner.MessageType(&msg); msgType {
 	case inner.MsgParsedArticlesBatch:
 		err = t.forwardBatch(&msg)
-	case inner.MsgParsedEOF:
-		err = t.forwardEOF(&msg)
 	case inner.MsgClientAbort:
 		err = t.forwardAbort(&msg)
 	default:
-		slog.Warn("unknown message type, dropping", "type", msgType)
-		ack()
-		return
+		slog.Warn("unexpected message type, dropping", "type", msgType)
 	}
 	if err != nil {
 		slog.Error("while handling message", "err", err)
@@ -70,13 +66,9 @@ func (t *Tokenizer) handleMessage(msg middleware.Message, ack func(), nack func(
 }
 
 func (t *Tokenizer) forwardBatch(msg *middleware.Message) error {
-	clientID, origin, seqNum, articles, isEOF, err := inner.DeserializeParsedArticlesBatchWithSeq(msg)
+	clientID, origin, seqNum, articles, _, err := inner.DeserializeParsedArticlesBatchWithSeq(msg)
 	if err != nil {
 		slog.Error("undecodable parsed articles batch, dropping", "err", err)
-		return nil
-	}
-	if isEOF {
-		slog.Warn("legacy batch EOF ignored, waiting for ParsedEOF", "client", clientID)
 		return nil
 	}
 	if origin == 0 {
@@ -99,35 +91,8 @@ func (t *Tokenizer) forwardBatch(msg *middleware.Message) error {
 		return err
 	}
 	for _, target := range t.targets {
-		replica := 1
-		if seqNum > 0 && target.Quantity > 1 {
-			replica = int((seqNum-1)%uint32(target.Quantity)) + 1
-		}
+		replica := shard.Replica(seqNum, target.Quantity)
 		if err := target.Middleware.SendWithKey(*message, strconv.Itoa(replica)); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// forwardEOF propagates a parser replica's closure to the Words exchange. The
-// Words batch keeps the parser's replica id as origin so downstream stages can
-// tell the parsers apart (each one sends its own ParsedEOF per client), and
-// the parser's own abstract batch count as the expected batch count.
-func (t *Tokenizer) forwardEOF(msg *middleware.Message) error {
-	clientID, replicaID, _, _, abstract, err := inner.DeserializeParsedEOF(msg)
-	if err != nil {
-		slog.Error("undecodable ParsedEOF, dropping", "err", err)
-		return nil
-	}
-	slog.Info("ParsedEOF received, forwarding", "client", clientID, "parser", replicaID, "abstract", abstract)
-
-	message, err := inner.SerializeWordsBatch(clientID, replicaID, nil, true, abstract)
-	if err != nil {
-		return err
-	}
-	for _, target := range t.targets {
-		if err := target.Middleware.SendWithKey(*message, "1"); err != nil {
 			return err
 		}
 	}

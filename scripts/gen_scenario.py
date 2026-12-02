@@ -12,12 +12,12 @@ Cada variable define cuantas instancias de ese nodo se crean; todas las
 etapas stateful reciben ademas la cantidad de sus productores upstream para
 la coordinacion de EOF (stagesync):
   - results_q1 espera PARSER_QUANTITY closure reports
-  - results_q2 espera PARSER_QUANTITY closure reports (reenviados por el downloader)
-  - sum_q4/split_words/count_words esperan PARSER_QUANTITY EOFs (los tokenizers
-    reenvian uno por parser) y los top20_reducer esperan SUM_Q4_QUANTITY
+  - results_q2 espera PARSER_QUANTITY closure reports (el parser los manda directo)
+  - los top20_reducer esperan PARSER_QUANTITY ParsedEOF (el parser los manda directo)
   - top20_joiner espera PARTITIONS_R parciales y reparte por TOP20_JOINER_QUANTITY
-  - sum_q5 espera COUNT_WORDS_QUANTITY EOFs y reparte entre AVG_JOINER_QUANTITY joiners
+  - sum_q5 espera PARSER_QUANTITY ParsedEOF (el parser los manda directo) y reparte entre AVG_JOINER_QUANTITY joiners
   - avg_joiner espera SUM_Q5_QUANTITY parciales
+  - filter_q5 espera PARSER_QUANTITY ParsedEOF (el parser los manda directo) y el promedio, y manda los resultados al gateway
 """
 
 import os
@@ -27,31 +27,44 @@ import sys
 import yaml
 
 DEFAULTS = {
-    "GATEWAY_QUANTITY": 1,
-    "PARSER_QUANTITY": 1,
-    "RESULTS_Q1_QUANTITY": 1,
-    "RESULTS_Q2_QUANTITY": 1,
-    "RESULTS_Q5_QUANTITY": 1,
-    "TOKENIZER_QUANTITY": 1,
-    "IMAGES_DOWNLOADER_QUANTITY": 1,
-    "SPLIT_WORDS_QUANTITY": 1,
+    "GATEWAY_QUANTITY": 3,
+    "PARSER_QUANTITY": 3,
+    "RESULTS_Q1_QUANTITY": 3,
+    "RESULTS_Q2_QUANTITY": 3,
+    "TOKENIZER_QUANTITY": 3,
+    "IMAGES_DOWNLOADER_QUANTITY": 3,
+    "SPLIT_WORDS_QUANTITY": 3,
     "PARTITIONS_R": 2,
-    "SUM_Q4_QUANTITY": 1,
-    "TOP20_JOINER_QUANTITY": 1,
-    "COUNT_WORDS_QUANTITY": 1,
-    "SUM_Q5_QUANTITY": 1,
-    "AVG_JOINER_QUANTITY": 1,
-    "FILTER_Q5_QUANTITY": 1,
-    "CLIENT_QUANTITY": 1,
-    "CLIENT_DATA_DIR": "/data/full",
-    "MOCK_IMAGE_DOWNLOAD": "false",
-    "CHAOS_MONKEY_QUANTITY": 0,
-    "CHAOS_INTERVAL": "15s",
-    "CHAOS_INITIAL_DELAY": "10s",
-    "CHAOS_COOLDOWN": "30s",
-    "CHAOS_SIGNAL": "SIGTERM",
+    "SUM_Q4_QUANTITY": 3,
+    "TOP20_JOINER_QUANTITY": 3,
+    "COUNT_WORDS_QUANTITY": 3,
+    "SUM_Q5_QUANTITY": 3,
+    "AVG_JOINER_QUANTITY": 3,
+    "FILTER_Q5_QUANTITY": 3,
+    "CLIENT_QUANTITY": 3,
+    "CLIENT_DATA_DIR": "/data/demo1",
+    "MOCK_IMAGE_DOWNLOAD": "true",
+    "CHAOS_MONKEY_QUANTITY": 1,
+    "CHAOS_INTERVAL": "1s",
+    "CHAOS_INITIAL_DELAY": "1s",
+    "CHAOS_COOLDOWN": "4s",
+    "CHAOS_SIGNAL": "SIGKILL",
     "CHAOS_TARGETS": "",
-    "CHAOS_EXCLUDE": "rabbitmq,client,chaos_monkey",
+    "CHAOS_EXCLUDE": "rabbitmq,client,chaos_monkey,watchdog,router,gateway",
+    "WD_RECONNECT_INTERVAL": "1s",
+    "WD_TCP_KEEPALIVE": "5s",
+    "WD_ELECTION_TIMEOUT": "5s",
+    "WD_REJOIN_OBSERVER_PERIOD": "10s",
+    "WD_PING_INTERVAL": "500ms",
+    "WD_PING_TIMEOUT": "250ms",
+    "WD_MISSED_PINGS": 2,
+    "WD_NO_PROGRESS_WINDOW": "30s",
+    "WD_IMAGES_DOWNLOADER_WINDOW": "90s",
+    "WD_START_GRACE": "20s",
+    "WD_RESTART_COOLDOWN": "10s",
+    "WD_MAX_RESTART_ATTEMPTS": 5,
+    "WD_FAIL_BACKOFF": "10m",
+    "DUP_INJECT_RATE": "",
 }
 
 OPTIONAL_QUANTITIES = {"CHAOS_MONKEY_QUANTITY"}
@@ -158,6 +171,52 @@ def node(name, env, ports=None, depends_on_rabbit=True, healthcheck=True):
     return service
 
 
+def watchdogs(cfg, monitored):
+    """Three fixed bully-election replicas (M1: the count is not
+    configurable). They monitor every worker/gateway/router over UDP pongs
+    (port 9100) and reach each other over distri_net on port 9101; the leader
+    restarts dead nodes through the Docker socket, so only they mount it.
+    They do not touch RabbitMQ, so they start independently."""
+    peers = "watchdog_1:9101,watchdog_2:9101,watchdog_3:9101"
+    nodes = ",".join(f"{name}:9100" for name in monitored)
+    # image downloads can legitimately take long: those nodes get a wider
+    # stalled window than the rest of the pipeline.
+    image_window = cfg["WD_IMAGES_DOWNLOADER_WINDOW"]
+    image_nodes = [name for name in monitored if name.startswith("images_downloader")]
+    node_windows = ",".join(f"{name}={image_window}" for name in image_nodes)
+    watchdog_env = [
+        "WD_ID=0",
+        f"WD_PEERS={peers}",
+        f"WD_NODES={nodes}",
+        f"WD_RECONNECT_INTERVAL={cfg['WD_RECONNECT_INTERVAL']}",
+        f"WD_TCP_KEEPALIVE={cfg['WD_TCP_KEEPALIVE']}",
+        f"WD_ELECTION_TIMEOUT={cfg['WD_ELECTION_TIMEOUT']}",
+        f"WD_REJOIN_OBSERVER_PERIOD={cfg['WD_REJOIN_OBSERVER_PERIOD']}",
+        f"WD_PING_INTERVAL={cfg['WD_PING_INTERVAL']}",
+        f"WD_PING_TIMEOUT={cfg['WD_PING_TIMEOUT']}",
+        f"WD_MISSED_PINGS={cfg['WD_MISSED_PINGS']}",
+        f"WD_NO_PROGRESS_WINDOW={cfg['WD_NO_PROGRESS_WINDOW']}",
+        f"WD_START_GRACE={cfg['WD_START_GRACE']}",
+        f"WD_RESTART_COOLDOWN={cfg['WD_RESTART_COOLDOWN']}",
+        f"WD_MAX_RESTART_ATTEMPTS={cfg['WD_MAX_RESTART_ATTEMPTS']}",
+        f"WD_FAIL_BACKOFF={cfg['WD_FAIL_BACKOFF']}",
+        "WD_CONTROL_PORT=9101",
+        "LOG_LEVEL=info",
+    ]
+    if node_windows:
+        watchdog_env.insert(-2, f"WD_NODE_WINDOWS={node_windows}")
+    services = {}
+    for i in (1, 2, 3):
+        env = list(watchdog_env)
+        env[0] = f"WD_ID={i}"
+        service = node("watchdog", env, ports=None, depends_on_rabbit=False, healthcheck=True)
+        service["container_name"] = f"watchdog_{i}"
+        service["volumes"] = ["/var/run/docker.sock:/var/run/docker.sock"]
+        service["depends_on"] = {"router": {"condition": "service_healthy"}}
+        services[f"watchdog_{i}"] = service
+    return services
+
+
 def rabbitmq():
     return {
         "build": {"context": "./src", "dockerfile": "rabbitmq/Dockerfile"},
@@ -218,9 +277,18 @@ def build_services(cfg):
             "Q1_QUEUE=q1_results",
             "Q2_QUEUE=Bio",
             "Q3_QUEUE=Abstract",
-            "CONTROL_EXCHANGE=parser_control",
+            "Q2_RESULTS_QUEUE=q2_results",
             f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             f"RESULTS_Q1_QUANTITY={cfg['RESULTS_Q1_QUANTITY']}",
+            f"RESULTS_Q2_QUANTITY={cfg['RESULTS_Q2_QUANTITY']}",
+            "SPLIT_WORDS_EXCHANGE=split_words",
+            f"PARTITIONS_R={cfg['PARTITIONS_R']}",
+            "TOP20_PREFIX=top20",
+            f"TOP20_AMOUNT={cfg['PARTITIONS_R']}",
+            "QUEUE_2020=2020",
+            f"SUM_Q5_QUANTITY={cfg['SUM_Q5_QUANTITY']}",
+            "QUEUE_2021=2021",
+            f"FILTER_Q5_QUANTITY={cfg['FILTER_Q5_QUANTITY']}",
             f"REPLICA_ID={i}",
         ])
 
@@ -228,7 +296,6 @@ def build_services(cfg):
         services[f"results_q1_{i}"] = node("results_q1", RABBIT_ENV + [
             "Q1_QUEUE=q1_results",
             "RESULTS_EXCHANGE=results",
-            "CONTROL_EXCHANGE=q1_control",
             f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             f"RESULTS_QUANTITY={cfg['RESULTS_Q1_QUANTITY']}",
             f"REPLICA_ID={i}",
@@ -262,7 +329,6 @@ def build_services(cfg):
         services[f"results_q2_{i}"] = node("results_q2", RABBIT_ENV + [
             "Q2_RESULTS_QUEUE=q2_results",
             "RESULTS_EXCHANGE=results",
-            "CONTROL_EXCHANGE=q2_control",
             f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             f"RESULTS_QUANTITY={cfg['RESULTS_Q2_QUANTITY']}",
             f"REPLICA_ID={i}",
@@ -284,7 +350,7 @@ def build_services(cfg):
             f"PARTITIONS_R={r}",
             f"QUEUE_NAME=q3_{j}",
             "SPLIT_WORDS_EXCHANGE=split_words",
-            f"SPLIT_WORDS_AMOUNT={cfg['SPLIT_WORDS_QUANTITY']}",
+            f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             "RESULTS_EXCHANGE=results",
         ])
 
@@ -292,10 +358,10 @@ def build_services(cfg):
         services[f"sum_q4_{i}"] = node("sum_q4", RABBIT_ENV + [
             "WORDS_EXCHANGE=Words",
             "WORDS_QUEUE=words.sum_q4",
-            "SUM_PREFIX=sum_q4",
-            f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             "TOP20_PREFIX=top20",
             f"TOP20_AMOUNT={r}",
+            "SUM_PREFIX=sum_q4",
+            f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             f"REPLICA_ID={i}",
             "LOG_LEVEL=info",
         ])
@@ -304,7 +370,7 @@ def build_services(cfg):
         services[f"top20_reducer_{j}"] = node("top20_reducer", RABBIT_ENV + [
             f"REPLICA_ID={j + 1}",
             "TOP20_PREFIX=top20",
-            f"SUM_AMOUNT={cfg['SUM_Q4_QUANTITY']}",
+            f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             "JOIN_PREFIX=top20_join",
             f"JOIN_AMOUNT={cfg['TOP20_JOINER_QUANTITY']}",
             "LOG_LEVEL=info",
@@ -325,10 +391,10 @@ def build_services(cfg):
             "WORDS_QUEUE=words.count_words",
             "QUEUE_2020=2020",
             "QUEUE_2021=2021",
-            "COUNT_WORDS_PREFIX=count_words",
-            f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             f"SUM_Q5_QUANTITY={cfg['SUM_Q5_QUANTITY']}",
             f"FILTER_Q5_QUANTITY={cfg['FILTER_Q5_QUANTITY']}",
+            "COUNT_WORDS_PREFIX=count_words",
+            f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             f"REPLICA_ID={i}",
             "LOG_LEVEL=info",
         ])
@@ -337,9 +403,9 @@ def build_services(cfg):
         services[f"sum_q5_{i}"] = node("sum_q5", RABBIT_ENV + [
             "QUEUE_2020=2020",
             "JOIN_PREFIX=agg",
-            "SUM_PREFIX=sum_q5",
+            f"SUM_QUANTITY={cfg['SUM_Q5_QUANTITY']}",
             f"JOIN_QUANTITY={cfg['AVG_JOINER_QUANTITY']}",
-            f"COUNT_WORDS_QUANTITY={cfg['COUNT_WORDS_QUANTITY']}",
+            f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             "LOG_LEVEL=info",
             f"REPLICA_ID={i}",
         ])
@@ -357,22 +423,11 @@ def build_services(cfg):
         services[f"filter_q5_{i}"] = node("filter_q5", RABBIT_ENV + [
             "QUEUE_2021=2021",
             "PROMEDIO_EXCHANGE=promedio",
-            "Q5_QUEUE=q5_results",
-            "FILTER_PREFIX=filter_q5",
-            f"COUNT_WORDS_AMOUNT={cfg['COUNT_WORDS_QUANTITY']}",
-            f"RESULTS_Q5_QUANTITY={cfg['RESULTS_Q5_QUANTITY']}",
+            "RESULTS_EXCHANGE=results",
+            f"FILTER_QUANTITY={cfg['FILTER_Q5_QUANTITY']}",
+            f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
             f"REPLICA_ID={i}",
             "LOG_LEVEL=info",
-        ])
-
-    for i in range(1, cfg["RESULTS_Q5_QUANTITY"] + 1):
-        services[f"results_q5_{i}"] = node("results_q5", RABBIT_ENV + [
-            "Q5_QUEUE=q5_results",
-            "RESULTS_EXCHANGE=results",
-            "CONTROL_EXCHANGE=q5_control",
-            f"FILTER_QUANTITY={cfg['FILTER_Q5_QUANTITY']}",
-            f"RESULTS_QUANTITY={cfg['RESULTS_Q5_QUANTITY']}",
-            f"REPLICA_ID={i}",
         ])
 
     # startup chain: nodes -> gateways -> router -> clients. A gateway starts
@@ -384,16 +439,23 @@ def build_services(cfg):
         services[name]["depends_on"] = {n: dict(healthy) for n in nodes}
     services["router"]["depends_on"] = {name: dict(healthy) for name in gateways}
     for i in range(1, cfg["CLIENT_QUANTITY"] + 1):
+        data_dir = cfg.get(f"CLIENT_{i}_DATA_DIR") or cfg["CLIENT_DATA_DIR"]
         client = node("client", [
             "ROUTER_HOST=router",
             "ROUTER_PORT=8000",
-            f"DATA_DIR={cfg['CLIENT_DATA_DIR']}",
+            f"DATA_DIR={data_dir}",
             "OUTPUT_DIR=/output",
             "BATCH_SIZE=500",
         ], ports=None, depends_on_rabbit=False, healthcheck=False)
         # each client gets its own output directory so their CSVs never collide
+        client["container_name"] = f"client_{i}"
         client["volumes"] = ["./datasets:/data:ro", f"./output/client_{i}:/output:rw"]
-        client["depends_on"] = {"router": dict(healthy)}
+        client["depends_on"] = {
+            "router": dict(healthy),
+            "watchdog_1": dict(healthy),
+            "watchdog_2": dict(healthy),
+            "watchdog_3": dict(healthy),
+        }
         services[f"client_{i}"] = client
 
     if cfg["CHAOS_MONKEY_QUANTITY"] >= 1:
@@ -417,8 +479,33 @@ def build_services(cfg):
         )
         chaos["container_name"] = "chaos_monkey"
         chaos["volumes"] = ["/var/run/docker.sock:/var/run/docker.sock"]
-        chaos["depends_on"] = {"router": dict(healthy)}
+        chaos["depends_on"] = {
+            "router": dict(healthy),
+            "watchdog_1": dict(healthy),
+            "watchdog_2": dict(healthy),
+            "watchdog_3": dict(healthy),
+        }
         services["chaos_monkey"] = chaos
+
+    # monitored targets: every worker plus the router, with stable container
+    # names (the watchdog restarts them by name). rabbitmq, clients and the
+    # chaos monkey are not monitored, and no target mounts the Docker socket.
+    excluded = {"rabbitmq", "chaos_monkey"}
+    monitored = sorted(
+        name for name in services
+        if name not in excluded
+        and not name.startswith(("client_", "watchdog_"))
+    )
+    for name in monitored:
+        services[name]["container_name"] = name
+        services[name]["environment"] += [
+            f"WD_NODE_ID={name}",
+            "WD_PONG_PORT=9100",
+        ]
+        if cfg.get("DUP_INJECT_RATE"):
+            services[name]["environment"].append(f"DUP_INJECT_RATE={cfg['DUP_INJECT_RATE']}")
+
+    services.update(watchdogs(cfg, monitored))
 
     return services
 

@@ -1,4 +1,4 @@
-package client_record
+package appendlog
 
 import (
 	"bufio"
@@ -9,34 +9,64 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
-// ClientRecord keeps each client's binary records in a deterministic file on disk
-// so records survive process restarts and trailing partial writes from abrupt crashes
-// are safely repaired before new records are appended or read.
+// log keeps clients binary records in a file on disk
+// so records survive process restarts and writes failures
+// from abrupt crashes are repaired before new records
+
+const filePrefix = "client_record_"
+const fileSuffix = ".bin"
 
 type file struct {
 	f *os.File
 	w *bufio.Writer
 }
 
-type ClientRecord struct {
+type Log struct {
 	mu    sync.Mutex
 	dir   string
 	files map[string]*file
 }
 
-func New(dir string) *ClientRecord {
-	return &ClientRecord{
+func New(dir string) *Log {
+	return &Log{
 		dir:   dir,
 		files: make(map[string]*file),
 	}
 }
 
-func (s *ClientRecord) filePath(clientID string) string {
+func (s *Log) filePath(clientID string) string {
 	encoded := hex.EncodeToString([]byte(clientID))
-	return filepath.Join(s.dir, "client_record_"+encoded+".bin")
+	return filepath.Join(s.dir, filePrefix+encoded+fileSuffix)
+}
+
+// returns the clients that have a record file on disk
+// missing directory means no clients
+func (s *Log) Clients() ([]string, error) {
+	entries, err := os.ReadDir(s.dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var clients []string
+	for _, entry := range entries {
+		rest, hasPrefix := strings.CutPrefix(entry.Name(), filePrefix)
+		encoded, hasSuffix := strings.CutSuffix(rest, fileSuffix)
+		if entry.IsDir() || !hasPrefix || !hasSuffix {
+			continue
+		}
+		decoded, err := hex.DecodeString(encoded)
+		if err != nil {
+			continue
+		}
+		clients = append(clients, string(decoded))
+	}
+	return clients, nil
 }
 
 // repairFile scans the record headers in f and truncates any incomplete trailing
@@ -85,7 +115,7 @@ func repairFile(f *os.File) error {
 	return err
 }
 
-func (s *ClientRecord) openForAppendLocked(clientID string) (*file, error) {
+func (s *Log) openForAppendLocked(clientID string) (*file, error) {
 	if sf, ok := s.files[clientID]; ok {
 		return sf, nil
 	}
@@ -107,7 +137,8 @@ func (s *ClientRecord) openForAppendLocked(clientID string) (*file, error) {
 }
 
 // Append adds a record at the end of clientID's file and flushes it to the OS.
-func (s *ClientRecord) Append(clientID string, record []byte) error {
+// if it fails the file is closed and deleted
+func (s *Log) Append(clientID string, record []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -115,19 +146,28 @@ func (s *ClientRecord) Append(clientID string, record []byte) error {
 	if err != nil {
 		return err
 	}
-	if err := binary.Write(sf.w, binary.BigEndian, uint32(len(record))); err != nil {
+	if err := writeRecord(sf.w, record); err != nil {
+		_ = sf.f.Close()
+		delete(s.files, clientID)
 		return err
 	}
-	if _, err := sf.w.Write(record); err != nil {
+	return nil
+}
+
+func writeRecord(w *bufio.Writer, record []byte) error {
+	if err := binary.Write(w, binary.BigEndian, uint32(len(record))); err != nil {
 		return err
 	}
-	return sf.w.Flush()
+	if _, err := w.Write(record); err != nil {
+		return err
+	}
+	return w.Flush()
 }
 
 // ForEach calls fn with every complete record of clientID, reopening the deterministic
 // file from disk if needed (e.g., after a process restart). If the last record was
 // truncated due to an abrupt crash, it is ignored.
-func (s *ClientRecord) ForEach(clientID string, fn func(record []byte) error) error {
+func (s *Log) ForEach(clientID string, fn func(record []byte) error) error {
 	s.mu.Lock()
 	if sf, ok := s.files[clientID]; ok {
 		if err := sf.w.Flush(); err != nil {
@@ -170,7 +210,7 @@ func (s *ClientRecord) ForEach(clientID string, fn func(record []byte) error) er
 }
 
 // Drop closes and deletes clientID's record file from disk.
-func (s *ClientRecord) Drop(clientID string) error {
+func (s *Log) Drop(clientID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -185,4 +225,17 @@ func (s *ClientRecord) Drop(clientID string) error {
 		return err
 	}
 	return closeErr
+}
+
+// closes every open file
+func (s *Log) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var errs []error
+	for _, sf := range s.files {
+		errs = append(errs, sf.f.Close())
+	}
+	s.files = make(map[string]*file)
+	return errors.Join(errs...)
 }
