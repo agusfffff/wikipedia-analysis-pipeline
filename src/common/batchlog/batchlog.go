@@ -11,7 +11,6 @@ import (
 
 	"tp-wikimedia/common/appendlog"
 	"tp-wikimedia/common/binio"
-	"tp-wikimedia/common/clientstate"
 	"tp-wikimedia/common/state"
 )
 
@@ -23,8 +22,8 @@ type Result struct {
 }
 
 type clientState struct {
-	seen       *clientstate.IntervalSet
-	sent       *clientstate.IntervalSet // result already published
+	seen       *IntervalSet
+	sent       *IntervalSet // result already published
 	sentCounts map[string]uint32        // origin -> batches with data it sent
 	// not saved in the snapshot
 	logBytes      int // written to the log since the last snapshot
@@ -198,8 +197,8 @@ func (log *baseLog) client(client string) *clientState {
 
 	if !ok {
 		c = &clientState{
-			seen:       clientstate.NewIntervalSet(log.replicas),
-			sent:       clientstate.NewIntervalSet(log.replicas),
+			seen:       NewIntervalSet(log.replicas),
+			sent:       NewIntervalSet(log.replicas),
 			sentCounts: make(map[string]uint32),
 		}
 		log.clients[client] = c
