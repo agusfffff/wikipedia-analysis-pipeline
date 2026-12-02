@@ -818,3 +818,40 @@ func TestClient_DeduplicatesResultBatchAcrossGatewayFailover(t *testing.T) {
 	}
 }
 
+func TestClient_QueryTimingTracking(t *testing.T) {
+	c := NewClient(Config{}, nil, nil)
+	base := time.Date(2026, 12, 2, 13, 0, 0, 0, time.UTC)
+	c.markStarted(base)
+
+	if d := c.markIngestionDone(base.Add(2500 * time.Millisecond)); d != 2500*time.Millisecond {
+		t.Fatalf("ingestion duration = %v, want 2.5s", d)
+	}
+
+	elapsed3, first3 := c.recordQueryCompletion(3, base.Add(7*time.Second))
+	if !first3 || elapsed3 != 7*time.Second {
+		t.Fatalf("Q3 = (%v, %v), want (7s, true)", elapsed3, first3)
+	}
+
+	elapsed1, first1 := c.recordQueryCompletion(1, base.Add(4200*time.Millisecond))
+	if !first1 || elapsed1 != 4200*time.Millisecond {
+		t.Fatalf("Q1 = (%v, %v), want (4.2s, true)", elapsed1, first1)
+	}
+
+	// Duplicate EndOfQuery (e.g. after gateway failover) must preserve original timing.
+	dupElapsed, firstDup := c.recordQueryCompletion(1, base.Add(12*time.Second))
+	if firstDup || dupElapsed != 4200*time.Millisecond {
+		t.Fatalf("duplicate Q1 = (%v, %v), want (4.2s, false)", dupElapsed, firstDup)
+	}
+
+	summary := c.formatTimingSummary("client-42", base.Add(9*time.Second))
+	if !strings.Contains(summary, "total: 9s, ingestion: 2.5s") {
+		t.Errorf("summary missing total/ingestion: %s", summary)
+	}
+	idxQ1 := strings.Index(summary, "Q1: 4.2s (completed at 13:00:04.200)")
+	idxQ3 := strings.Index(summary, "Q3: 7s (completed at 13:00:07.000)")
+	if idxQ1 < 0 || idxQ3 < 0 || idxQ1 >= idxQ3 {
+		t.Errorf("summary missing ordered Q1/Q3 lines:\n%s", summary)
+	}
+}
+
+

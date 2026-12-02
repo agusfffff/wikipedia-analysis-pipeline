@@ -301,6 +301,17 @@ print_wd_summary() {
     echo "[wd] restarts=$restarts leader_changes=$leaders"
 }
 
+print_client_timings() {
+    local c summary
+    for c in "$@"; do
+        summary=$(docker logs "$c" 2>&1 | awk '/Query duration summary/{flag=1} flag{print} /Successfully completed all operations/{flag=0}' | grep -v 'Successfully completed all operations' || true)
+        if [ -n "$summary" ]; then
+            echo "[timings] $c:"
+            printf '%s\n' "$summary" | sed 's/^/  /'
+        fi
+    done
+}
+
 print_rabbit_evidence() {
     local qout non_zero orphan_results
     for _ in $(seq 1 15); do
@@ -349,6 +360,7 @@ run_chaos_random() {
     codes=$(docker wait "${clients[@]}")
     t1=$(date +%s)
     echo "[demo] clients exited ($((t1 - t0))s) codes=$(echo "$codes" | tr '\n' ' ')"
+    print_client_timings "${clients[@]}"
 
     sleep 3
     local kills
@@ -442,6 +454,7 @@ run_catastrophe() {
     codes=$(docker wait "${clients[@]}")
     t1=$(date +%s)
     echo "[demo] clients exited ($((t1 - t0))s) codes=$(echo "$codes" | tr '\n' ' ')"
+    print_client_timings "${clients[@]}"
     sleep 3
     if [ "$chaos_started" -eq 1 ]; then
         local kills
@@ -494,6 +507,7 @@ run_leader() {
     codes=$(docker wait "${clients[@]}")
     t1=$(date +%s)
     echo "[demo] clients exited ($((t1 - t0))s) codes=$(echo "$codes" | tr '\n' ' ')"
+    print_client_timings "${clients[@]}"
 
     echo "[leader] timeline:"
     {
@@ -573,6 +587,7 @@ run_client_drop() {
     codes=$(docker wait client_2 client_3)
     t1=$(date +%s)
     echo "[demo] client_2 & client_3 exited ($((t1 - t0))s) codes=$(echo "$codes" | tr '\n' ' ')"
+    print_client_timings client_2 client_3
 
     sleep 5
     echo "[audit] state_files after completion (8 nodes): $(count_state_files)"
@@ -630,6 +645,7 @@ run_duplication() {
     codes=$(docker wait "${clients[@]}")
     t1=$(date +%s)
     echo "[demo] clients exited ($((t1 - t0))s) codes=$(echo "$codes" | tr '\n' ' ')"
+    print_client_timings "${clients[@]}"
 
     sleep 3
     local dup_total=0 dup_nodes=0 dup_lines=""
