@@ -3,16 +3,19 @@ package downloader
 import (
 	"bytes"
 	"errors"
+	"image/jpeg"
 	"io"
 	"net/http"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"tp-wikimedia/common/messageprotocol/external"
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/middleware/middlewaretest"
 	"tp-wikimedia/common/model"
+	"tp-wikimedia/images_downloader/transport_mock"
 )
 
 const testUserAgent = "TestBot/1.0 (test@fi.uba.ar)"
@@ -397,5 +400,122 @@ func TestMalformedMessageIsAckedAndDropped(t *testing.T) {
 				t.Errorf("acked = %v, nacked = %v; want acked and not requeued", acked, nacked)
 			}
 		})
+	}
+}
+
+func TestDownloaderFailoverToMockAfter3RateLimitsAndBroadcastsToSibling(t *testing.T) {
+	origBase, origMin, origMax, origJitter := backoffBase, minFallbackRetryWait, maxFallbackRetryWait, pauseJitter
+	backoffBase = time.Millisecond
+	minFallbackRetryWait = time.Millisecond
+	maxFallbackRetryWait = 2 * time.Millisecond
+	pauseJitter = time.Millisecond
+	t.Cleanup(func() {
+		backoffBase, minFallbackRetryWait, maxFallbackRetryWait, pauseJitter = origBase, origMin, origMax, origJitter
+	})
+
+	pool := transport_mock.NewPool(2)
+	results1 := middlewaretest.New()
+	results2 := middlewaretest.New()
+	input1 := middlewaretest.New()
+	control1 := middlewaretest.New()
+	input2 := middlewaretest.New()
+	control2 := middlewaretest.New()
+	control1.Subscribe(control2)
+	control2.Subscribe(control1)
+
+	var d1, d2 *Downloader
+	fb1 := transport_mock.NewFallbackTransport(transport_mock.FallbackConfig{
+		Base: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return response(http.StatusTooManyRequests, http.Header{"Retry-After": {"60"}}, nil), nil
+		}),
+		MockConfig:         transport_mock.Config{DisableLatency: true, Pool: pool},
+		RateLimitThreshold: 3,
+		FallbackDuration:   time.Minute,
+		OnFallbackOpen: func(until time.Time) {
+			d1.BroadcastFallback(until)
+		},
+	})
+	fb2 := transport_mock.NewFallbackTransport(transport_mock.FallbackConfig{
+		Base: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			t.Errorf("replica 2 should have switched to mock via control broadcast")
+			return response(http.StatusOK, nil, []byte("unexpected")), nil
+		}),
+		MockConfig:         transport_mock.Config{DisableLatency: true, Pool: pool},
+		RateLimitThreshold: 3,
+		FallbackDuration:   time.Minute,
+	})
+
+	d1 = NewDownloader(DownloaderConfig{Id: 1, UserAgent: testUserAgent}, &http.Client{Transport: fb1}, input1, control1, results1)
+	d2 = NewDownloader(DownloaderConfig{Id: 2, UserAgent: testUserAgent}, &http.Client{Transport: fb2}, input2, control2, results2)
+	runDownloaders(t, []*Downloader{d1, d2}, []*middlewaretest.FakeMiddleware{input1, input2})
+
+	// Replica 1 hits 3 consecutive 429s -> trips fallback, preserves article with valid JPEG, notifies replica 2
+	input1.Deliver(parsedBatch(t, "c1", article("rate_limited_bio")))
+	msgs := resultMessagesSent(t, results1, "c1", 1)
+	got := messageResults(t, msgs[0].Msg)
+	imgBytes := []byte(got["rate_limited_bio"])
+	if len(imgBytes) == 0 {
+		t.Fatal("expected non-empty fallback JPEG for rate_limited_bio, article was dropped or empty")
+	}
+	if _, err := jpeg.Decode(bytes.NewReader(imgBytes)); err != nil {
+		t.Fatalf("fallback image is not a valid JPEG: %v", err)
+	}
+
+	// Wait for replica 2 to receive MsgDownloadFallback over control exchange
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && !fb2.IsFallbackActive() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !fb2.IsFallbackActive() {
+		t.Fatal("expected replica 2 to activate mock fallback via control exchange broadcast")
+	}
+
+	// Replica 2 now serves from mock without touching base
+	input2.Deliver(parsedBatch(t, "c2", article("sibling_bio")))
+	msgs2 := resultMessagesSent(t, results2, "c2", 1)
+	got2 := messageResults(t, msgs2[0].Msg)
+	if _, err := jpeg.Decode(bytes.NewReader([]byte(got2["sibling_bio"]))); err != nil {
+		t.Fatalf("replica 2 fallback image is not a valid JPEG: %v", err)
+	}
+}
+
+func TestDownloaderSubstitutesFallbackImageOn404And5xx(t *testing.T) {
+	origBase := backoffBase
+	backoffBase = time.Millisecond
+	t.Cleanup(func() { backoffBase = origBase })
+
+	pool := transport_mock.NewPool(2)
+	results := middlewaretest.New()
+	input := middlewaretest.New()
+	control := middlewaretest.New()
+
+	fb := transport_mock.NewFallbackTransport(transport_mock.FallbackConfig{
+		Base: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if strings.Contains(req.URL.Path, "missing") {
+				return response(http.StatusNotFound, nil, nil), nil
+			}
+			return response(http.StatusInternalServerError, nil, nil), nil
+		}),
+		MockConfig: transport_mock.Config{DisableLatency: true, Pool: pool},
+	})
+
+	d := NewDownloader(DownloaderConfig{Id: 1, UserAgent: testUserAgent}, &http.Client{Transport: fb}, input, control, results)
+	runDownloaders(t, []*Downloader{d}, []*middlewaretest.FakeMiddleware{input})
+
+	noImg := model.Article{Name: "no_img", URL: "https://en.wikipedia.org/wiki/no_img", ImageURL: ""}
+	input.Deliver(parsedBatch(t, "c1", article("missing_404"), article("broken_500"), noImg))
+
+	msgs := resultMessagesSent(t, results, "c1", 1)
+	got := messageResults(t, msgs[0].Msg)
+	if len(got) != 3 {
+		t.Fatalf("expected all 3 articles preserved (0 dropped), got %d", len(got))
+	}
+	for _, name := range []string{"missing_404", "broken_500"} {
+		if _, err := jpeg.Decode(bytes.NewReader([]byte(got[name]))); err != nil {
+			t.Fatalf("article %s did not get a valid fallback JPEG: %v", name, err)
+		}
+	}
+	if got["no_img"] != "" {
+		t.Fatalf("article without ImageURL should stay empty, got %d bytes", len(got["no_img"]))
 	}
 }
