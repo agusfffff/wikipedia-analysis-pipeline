@@ -2,7 +2,9 @@ package join
 
 import (
 	"bytes"
+	"fmt"
 	"log/slog"
+	"maps"
 	"path/filepath"
 	"slices"
 	"tp-wikimedia/common/messageprotocol/external"
@@ -54,30 +56,32 @@ type Join struct {
 	clientPartials  map[string]*partial
 }
 
-func NewJoin(config JoinConfig, inputExchange, resultsExchange middleware.Middleware) *Join {
+func NewJoin(config JoinConfig, inputExchange, resultsExchange middleware.Middleware) (*Join, error) {
 	dir := state.ResolveDir("top20_joiner", config.Id)
 	partialsStore := state.NewClientStore[partial](filepath.Join(dir, "partials"), encodePartial, decodePartial)
 	finished, err := state.NewExpiringSet(filepath.Join(dir, "finished_clients.bin"), state.DefaultEntryTTL)
 	if err != nil {
-		finished, _ = state.NewExpiringSet("", state.DefaultEntryTTL)
+		return nil, fmt.Errorf("loading finished clients: %w", err)
+	}
+	loaded, err := partialsStore.LoadAll()
+	if err != nil {
+		return nil, fmt.Errorf("loading partials: %w", err)
 	}
 	clientPartials := make(map[string]*partial)
-	if loaded, err := partialsStore.LoadAll(); err == nil {
-		for cid, snap := range loaded {
-			// died between the tombstone and dropping them
-			if finished.Has(cid) {
-				_ = partialsStore.Drop(cid)
-				continue
-			}
-			s := snap
-			if s.WordsCount == nil {
-				s.WordsCount = make(map[string]uint32)
-			}
-			clientPartials[cid] = &s
+	for cid, snap := range loaded {
+		// died between the tombstone and dropping them
+		if finished.Has(cid) {
+			_ = partialsStore.Drop(cid)
+			continue
 		}
-		if len(clientPartials) > 0 {
-			slog.Info("recovered top20_joiner partials from disk", "clients", len(clientPartials))
+		s := snap
+		if s.WordsCount == nil {
+			s.WordsCount = make(map[string]uint32)
 		}
+		clientPartials[cid] = &s
+	}
+	if len(clientPartials) > 0 {
+		slog.Info("recovered top20_joiner partials from disk", "clients", len(clientPartials))
 	}
 	return &Join{
 		inputExchange:   inputExchange,
@@ -86,7 +90,7 @@ func NewJoin(config JoinConfig, inputExchange, resultsExchange middleware.Middle
 		partialsStore:   partialsStore,
 		finished:        finished,
 		clientPartials:  clientPartials,
-	}
+	}, nil
 }
 
 func (join *Join) Run() error {
@@ -126,7 +130,12 @@ func (join *Join) handleMessage(msg middleware.Message, ack func(), nack func())
 	}
 	slog.Debug("partial received", "client", clientId, "origin", replicaId, "wordsCount", wordsCount, "isEof", isEof)
 
-	p := join.getPartial(clientId, replicaId, wordsCount)
+	p, err := join.addTop(clientId, replicaId, wordsCount)
+	if err != nil {
+		slog.Error("While saving top", "client", clientId, "err", err)
+		nack()
+		return
+	}
 
 	if err := join.closeIfDone(clientId, p); err != nil {
 		slog.Error("While closing client", "client", clientId, "err", err)
@@ -137,21 +146,28 @@ func (join *Join) handleMessage(msg middleware.Message, ack func(), nack func())
 	ack()
 }
 
-func (join *Join) getPartial(clientId string, replicaId int, wordsCount []model.Q4Result) *partial {
-	p, ok := join.clientPartials[clientId]
-	if !ok {
-		p = &partial{WordsCount: make(map[string]uint32)}
-		join.clientPartials[clientId] = p
+// a repeated top from the same reducer is ignored. it is saved before it
+// counts: if saving fails the top is requeued and counted when it comes again
+func (join *Join) addTop(clientId string, replicaId int, wordsCount []model.Q4Result) (*partial, error) {
+	current, ok := join.clientPartials[clientId]
+	if ok && slices.Contains(current.Replicates, replicaId) {
+		return current, nil
+	}
+	p := partial{WordsCount: make(map[string]uint32)}
+	if ok {
+		maps.Copy(p.WordsCount, current.WordsCount)
+		p.Replicates = slices.Clone(current.Replicates)
+	}
+	p.Replicates = append(p.Replicates, replicaId)
+	for _, wc := range wordsCount {
+		p.WordsCount[wc.Word] = wc.Count
 	}
 
-	if !slices.Contains(p.Replicates, replicaId) {
-		p.Replicates = append(p.Replicates, replicaId)
-		for _, wc := range wordsCount {
-			p.WordsCount[wc.Word] = wc.Count
-		}
-		_ = join.partialsStore.Save(clientId, *p)
+	if err := join.partialsStore.Save(clientId, p); err != nil {
+		return nil, err
 	}
-	return p
+	join.clientPartials[clientId] = &p
+	return &p, nil
 }
 
 func (join *Join) closeIfDone(clientId string, p *partial) error {

@@ -49,31 +49,33 @@ type Join struct {
 	clientPartials  map[string]*partial
 }
 
-func NewJoin(config JoinConfig, inputExchange, filtersExchange middleware.Middleware) *Join {
+func NewJoin(config JoinConfig, inputExchange, filtersExchange middleware.Middleware) (*Join, error) {
 	dir := state.ResolveDir("avg_joiner", config.Id)
 	partialsStore := state.NewClientStore(filepath.Join(dir, "partials"), encodePartial, decodePartial)
 	finished, err := state.NewExpiringSet(filepath.Join(dir, "finished_clients.bin"), state.DefaultEntryTTL)
 	if err != nil {
-		finished, _ = state.NewExpiringSet("", state.DefaultEntryTTL)
+		return nil, fmt.Errorf("loading finished clients: %w", err)
+	}
+	loaded, err := partialsStore.LoadAll()
+	if err != nil {
+		return nil, fmt.Errorf("loading partials: %w", err)
 	}
 
 	clientPartials := make(map[string]*partial)
-	if loaded, err := partialsStore.LoadAll(); err == nil {
-		for cid, snap := range loaded {
-			// died before between the tombstone and dropping them
-			if finished.Has(cid) {
-				_ = partialsStore.Drop(cid)
-				continue
-			}
-			s := snap
-			if s.Replicas == nil {
-				s.Replicas = make(map[int]bool)
-			}
-			clientPartials[cid] = &s
+	for cid, snap := range loaded {
+		// died before between the tombstone and dropping them
+		if finished.Has(cid) {
+			_ = partialsStore.Drop(cid)
+			continue
 		}
-		if len(clientPartials) > 0 {
-			slog.Info("recovered avg_joiner partials from disk", "clients", len(clientPartials))
+		s := snap
+		if s.Replicas == nil {
+			s.Replicas = make(map[int]bool)
 		}
+		clientPartials[cid] = &s
+	}
+	if len(clientPartials) > 0 {
+		slog.Info("recovered avg_joiner partials from disk", "clients", len(clientPartials))
 	}
 	return &Join{
 		inputExchange:   inputExchange,
@@ -82,7 +84,7 @@ func NewJoin(config JoinConfig, inputExchange, filtersExchange middleware.Middle
 		partialsStore:   partialsStore,
 		finished:        finished,
 		clientPartials:  clientPartials,
-	}
+	}, nil
 }
 
 func (join *Join) Run() error {

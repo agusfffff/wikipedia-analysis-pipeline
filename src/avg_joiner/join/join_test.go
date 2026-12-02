@@ -22,12 +22,7 @@ func q5Partial(t *testing.T, clientId string, sumReplica int, sum, n int64) midd
 func TestJoinReceivesPartialSsFromNSums(t *testing.T) {
 	input := middlewaretest.New()
 	filters := middlewaretest.New()
-	join := NewJoin(JoinConfig{
-		Id:               1,
-		JoinPrefix:       "agg",
-		PromedioExchange: "promedio",
-		SumQuantity:      3,
-	}, input, filters)
+	join := newJoin(t, 3, input, filters)
 
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -75,12 +70,7 @@ func TestJoinReceivesPartialSsFromNSums(t *testing.T) {
 func TestJoinIgnoresDuplicatedPartialFromSameSum(t *testing.T) {
 	input := middlewaretest.New()
 	filters := middlewaretest.New()
-	join := NewJoin(JoinConfig{
-		Id:               1,
-		JoinPrefix:       "agg",
-		PromedioExchange: "promedio",
-		SumQuantity:      2,
-	}, input, filters)
+	join := newJoin(t, 2, input, filters)
 
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -115,12 +105,7 @@ func TestJoinRequeuesPartialWhenSendFailsAndSendsAverageOnce(t *testing.T) {
 	input := middlewaretest.New()
 	filters := middlewaretest.New()
 	filters.FailSends(1)
-	join := NewJoin(JoinConfig{
-		Id:               1,
-		JoinPrefix:       "agg",
-		PromedioExchange: "promedio",
-		SumQuantity:      2,
-	}, input, filters)
+	join := newJoin(t, 2, input, filters)
 
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -159,8 +144,13 @@ func handle(t *testing.T, join *Join, msgs ...middleware.Message) {
 	}
 }
 
-func newJoin(sumQuantity int, filters middleware.Middleware) *Join {
-	return NewJoin(JoinConfig{Id: 1, JoinPrefix: "agg", PromedioExchange: "promedio", SumQuantity: sumQuantity}, middlewaretest.New(), filters)
+func newJoin(t *testing.T, sumQuantity int, input, filters middleware.Middleware) *Join {
+	t.Helper()
+	join, err := NewJoin(JoinConfig{Id: 1, JoinPrefix: "agg", PromedioExchange: "promedio", SumQuantity: sumQuantity}, input, filters)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return join
 }
 
 // a sum_q5 replica that died after sending its partial sends it again: the
@@ -168,7 +158,7 @@ func newJoin(sumQuantity int, filters middleware.Middleware) *Join {
 func TestJoinIgnoresAPartialAfterSendingTheAverage(t *testing.T) {
 	t.Setenv("STATE_DIR", t.TempDir())
 	filters := middlewaretest.New()
-	join := newJoin(2, filters)
+	join := newJoin(t, 2, middlewaretest.New(), filters)
 
 	handle(t, join, q5Partial(t, "c1", 1, 10, 2), q5Partial(t, "c1", 2, 20, 3), q5Partial(t, "c1", 1, 10, 2))
 
@@ -187,7 +177,7 @@ func TestJoinIgnoresAPartialAfterSendingTheAverage(t *testing.T) {
 func TestJoinSendsTheAverageOnceWithOneSum(t *testing.T) {
 	t.Setenv("STATE_DIR", t.TempDir())
 	filters := middlewaretest.New()
-	join := newJoin(1, filters)
+	join := newJoin(t, 1, middlewaretest.New(), filters)
 
 	handle(t, join, q5Partial(t, "c1", 1, 10, 2), q5Partial(t, "c1", 1, 10, 2))
 
@@ -199,10 +189,10 @@ func TestJoinSendsTheAverageOnceWithOneSum(t *testing.T) {
 // the finished clients survive a restart
 func TestJoinIgnoresAPartialOfAFinishedClientAfterARestart(t *testing.T) {
 	t.Setenv("STATE_DIR", t.TempDir())
-	handle(t, newJoin(2, middlewaretest.New()), q5Partial(t, "c1", 1, 10, 2), q5Partial(t, "c1", 2, 20, 3))
+	handle(t, newJoin(t, 2, middlewaretest.New(), middlewaretest.New()), q5Partial(t, "c1", 1, 10, 2), q5Partial(t, "c1", 2, 20, 3))
 
 	filters := middlewaretest.New()
-	join := newJoin(2, filters)
+	join := newJoin(t, 2, middlewaretest.New(), filters)
 	handle(t, join, q5Partial(t, "c1", 1, 10, 2))
 
 	if sent := filters.GetSent(); len(sent) != 0 {
@@ -227,7 +217,7 @@ func abort(t *testing.T, clientId string) middleware.Message {
 func TestJoinAbortDropsTheClientWithoutForwardingIt(t *testing.T) {
 	t.Setenv("STATE_DIR", t.TempDir())
 	filters := middlewaretest.New()
-	join := newJoin(2, filters)
+	join := newJoin(t, 2, middlewaretest.New(), filters)
 
 	handle(t, join, q5Partial(t, "c1", 1, 10, 2), abort(t, "c1"), q5Partial(t, "c1", 2, 20, 3))
 
@@ -243,13 +233,13 @@ func TestJoinAbortDropsTheClientWithoutForwardingIt(t *testing.T) {
 // drops them instead of keeping them forever
 func TestJoinDropsThePartialsLeftByAFinishedClientOnStart(t *testing.T) {
 	t.Setenv("STATE_DIR", t.TempDir())
-	first := newJoin(2, middlewaretest.New())
+	first := newJoin(t, 2, middlewaretest.New(), middlewaretest.New())
 	handle(t, first, q5Partial(t, "c1", 1, 10, 2))
 	if err := first.finished.AddPersisted("c1"); err != nil {
 		t.Fatal(err)
 	}
 
-	join := newJoin(2, middlewaretest.New())
+	join := newJoin(t, 2, middlewaretest.New(), middlewaretest.New())
 
 	if _, ok := join.clientPartials["c1"]; ok {
 		t.Error("c1 loaded although it is finished")
@@ -263,6 +253,7 @@ func TestJoinDropsThePartialsLeftByAFinishedClientOnStart(t *testing.T) {
 func TestJoinRequeuesAPartialItCouldNotSave(t *testing.T) {
 	base := t.TempDir()
 	t.Setenv("STATE_DIR", base)
+	join := newJoin(t, 2, middlewaretest.New(), middlewaretest.New())
 	// a file where the partials dir goes: saving fails
 	blocker := filepath.Join(base, "avg_joiner_1", "partials")
 	if err := os.MkdirAll(filepath.Dir(blocker), 0o755); err != nil {
@@ -271,7 +262,6 @@ func TestJoinRequeuesAPartialItCouldNotSave(t *testing.T) {
 	if err := os.WriteFile(blocker, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	join := newJoin(2, middlewaretest.New())
 
 	acked, nacked := false, false
 	join.handleMessage(q5Partial(t, "c1", 1, 10, 2), func() { acked = true }, func() { nacked = true })
@@ -287,5 +277,26 @@ func TestJoinRequeuesAPartialItCouldNotSave(t *testing.T) {
 	saved, _ := join.partialsStore.LoadAll()
 	if p, ok := saved["c1"]; !ok || !p.Replicas[1] || p.Sum != 10 || p.N != 2 {
 		t.Errorf("saved partials = %v, want c1 with replica 1, sum 10 and n 2", saved)
+	}
+}
+
+// a node that cannot read its state does not start, instead of forgetting its clients
+func TestNewJoinFailsWhenItCannotReadItsState(t *testing.T) {
+	for _, file := range []string{"finished_clients.bin", filepath.Join("partials", "state_6331.bin")} {
+		t.Run(file, func(t *testing.T) {
+			base := t.TempDir()
+			t.Setenv("STATE_DIR", base)
+			path := filepath.Join(base, "avg_joiner_1", file)
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte{1}, 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := NewJoin(JoinConfig{Id: 1, SumQuantity: 2}, middlewaretest.New(), middlewaretest.New()); err == nil {
+				t.Error("NewJoin started with a corrupt state file")
+			}
+		})
 	}
 }

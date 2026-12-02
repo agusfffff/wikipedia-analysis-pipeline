@@ -2,6 +2,9 @@ package join
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -36,7 +39,10 @@ func startJoin(t *testing.T, reducersAmount int) (*middlewaretest.FakeMiddleware
 	t.Helper()
 	input := middlewaretest.New()
 	results := middlewaretest.New()
-	join := NewJoin(JoinConfig{Id: 1, ReducersAmount: reducersAmount}, input, results)
+	join, err := NewJoin(JoinConfig{Id: 1, ReducersAmount: reducersAmount}, input, results)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -267,5 +273,65 @@ func TestJoinRemembersAFinishedClientAfterARestart(t *testing.T) {
 	got := tops(t, middlewaretest.WaitForSent(t, results, 2))
 	if len(got) != 1 || got[0].clientId != "c2" {
 		t.Errorf("expected c1 not to be sent again after the restart, got %v", got)
+	}
+}
+
+// writes a file that cannot be decoded at path
+func corrupt(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte{1}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// a node that cannot read its state does not start, instead of forgetting its clients
+func TestNewJoinFailsWhenItCannotReadItsState(t *testing.T) {
+	for _, file := range []string{"finished_clients.bin", filepath.Join("partials", "state_6331.bin")} {
+		t.Run(file, func(t *testing.T) {
+			base := t.TempDir()
+			t.Setenv("STATE_DIR", base)
+			corrupt(t, filepath.Join(base, "top20_joiner_1", file))
+
+			if _, err := NewJoin(JoinConfig{Id: 1, ReducersAmount: 2}, middlewaretest.New(), middlewaretest.New()); err == nil {
+				t.Error("NewJoin started with a corrupt state file")
+			}
+		})
+	}
+}
+
+// a top that could not be saved is requeued, and saved when it comes again
+func TestJoinRequeuesATopItCouldNotSave(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("STATE_DIR", base)
+	join, err := NewJoin(JoinConfig{Id: 1, ReducersAmount: 2}, middlewaretest.New(), middlewaretest.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// a file where the partials dir goes: saving fails
+	blocker := filepath.Join(base, "top20_joiner_1", "partials")
+	if err := os.MkdirAll(filepath.Dir(blocker), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(blocker, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	acked, nacked := false, false
+	join.handleMessage(localTop(t, "c1", 1, word("x", 1)), func() { acked = true }, func() { nacked = true })
+	if acked || !nacked {
+		t.Fatalf("acked = %v, nacked = %v; want requeued", acked, nacked)
+	}
+
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	join.handleMessage(localTop(t, "c1", 1, word("x", 1)), func() {}, func() { t.Fatal("nacked after the blocker was removed") })
+
+	saved, _ := join.partialsStore.LoadAll()
+	if p, ok := saved["c1"]; !ok || !slices.Equal(p.Replicates, []int{1}) || p.WordsCount["x"] != 1 {
+		t.Errorf("saved partials = %v, want c1 with reducer 1 and x=1", saved)
 	}
 }
