@@ -68,7 +68,7 @@ func TestSaveAtomicAndLoad(t *testing.T) {
 		t.Fatalf("loaded state = %+v, want %+v", got, second)
 	}
 
-	if err := Remove(path); err != nil {
+	if err := removeFile(path); err != nil {
 		t.Fatalf("Remove failed: %v", err)
 	}
 	_, ok, err = Load(path, decodeSampleState)

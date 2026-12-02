@@ -35,34 +35,9 @@ func ResolveDir(node string, replicaID int) string {
 	return dir
 }
 
-// Built-in codecs for map-only stores.
-func EncodeMapStringUint32(w *Writer, m map[string]uint32) {
-	w.WriteMapStringUint32(m)
-}
-
-func DecodeMapStringUint32(r *Reader) map[string]uint32 {
-	return r.ReadMapStringUint32()
-}
-
-func EncodeMapStringBool(w *Writer, m map[string]bool) {
-	w.WriteMapStringBool(m)
-}
-
-func DecodeMapStringBool(r *Reader) map[string]bool {
-	return r.ReadMapStringBool()
-}
-
-func EncodeMapIntUint32(w *Writer, m map[int]uint32) {
-	w.WriteMapIntUint32(m)
-}
-
-func DecodeMapIntUint32(r *Reader) map[int]uint32 {
-	return r.ReadMapIntUint32()
-}
-
-// WriteAtomic writes data to path atomically by writing to a temporary file in the
+// writeAtomic writes data to path atomically by writing to a temporary file in the
 // same directory, syncing it to disk, and renaming it over path.
-func WriteAtomic(path string, data []byte) error {
+func writeAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("creating state directory: %w", err)
@@ -102,7 +77,7 @@ func WriteAtomic(path string, data []byte) error {
 func SaveAtomic[T any](path string, v T, encode func(*Writer, T)) error {
 	w := binio.NewWriter()
 	encode(w, v)
-	return WriteAtomic(path, w.Bytes())
+	return writeAtomic(path, w.Bytes())
 }
 
 // Load reads and decodes a binary snapshot from path using decode.
@@ -124,8 +99,8 @@ func Load[T any](path string, decode func(*Reader) T) (T, bool, error) {
 	return val, true, nil
 }
 
-// Remove deletes a snapshot file if it exists.
-func Remove(path string) error {
+// removeFile deletes a snapshot file if it exists.
+func removeFile(path string) error {
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -165,7 +140,7 @@ func (s *ClientStore[T]) Load(clientID string) (T, bool, error) {
 
 // Drop deletes the persisted state of clientID from disk.
 func (s *ClientStore[T]) Drop(clientID string) error {
-	return Remove(s.filePath(clientID))
+	return removeFile(s.filePath(clientID))
 }
 
 // LoadAll scans the directory and loads all persisted client states, ignoring any
