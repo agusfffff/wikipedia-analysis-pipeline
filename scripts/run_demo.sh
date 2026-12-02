@@ -19,7 +19,10 @@
 #   --interval <dur>    CHAOS_INTERVAL for 'chaos' (default: 1s)
 #   --dup-rate <float>  DUP_INJECT_RATE for 'duplication' (default: 0.25)
 #   --kill-at <sec>     Seconds before mass kill in 'catastrophe' (default: 60)
-#   --clients <N>       Number of concurrent clients (default: 3)
+#   --clients <N>       Number of concurrent clients (default: 1)
+#   --replicas <N>      Number of replicas per worker/router/gateway (default: 3)
+#   --partitions <N>    Number of Q3/Q4 sharding partitions PARTITIONS_R (default: 2)
+#   --split             Split dataset parquets evenly across the N clients (hardlinks)
 #   --build             Rebuild Docker images before starting
 #   --keep-up           Keep containers running after scenario finishes
 #   --skip-checker      Skip tp-wikimedia-checker validation
@@ -37,7 +40,7 @@ fi
 
 SCENARIO="${1:-}"
 if [ -z "$SCENARIO" ] || [ "$SCENARIO" = "-h" ] || [ "$SCENARIO" = "--help" ]; then
-    sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
     exit 0
 fi
 shift || true
@@ -48,6 +51,9 @@ CHAOS_INTERVAL="1s"
 DUP_RATE="0.25"
 KILL_AT=60
 CLIENT_QTY=1
+REPLICAS=3
+PARTITIONS_R=2
+SPLIT=0
 DO_BUILD=0
 KEEP_UP=0
 SKIP_CHECKER=0
@@ -60,6 +66,9 @@ while [ $# -gt 0 ]; do
         --dup-rate)     DUP_RATE="$2"; shift 2 ;;
         --kill-at)      KILL_AT="$2"; shift 2 ;;
         --clients)      CLIENT_QTY="$2"; shift 2 ;;
+        --replicas)     REPLICAS="$2"; shift 2 ;;
+        --partitions)   PARTITIONS_R="$2"; shift 2 ;;
+        --split)        SPLIT=1; shift ;;
         --build)        DO_BUILD=1; shift ;;
         --keep-up)      KEEP_UP=1; shift ;;
         --skip-checker) SKIP_CHECKER=1; shift ;;
@@ -69,6 +78,8 @@ done
 
 TMP_ENV=".demo_run.env"
 TMP_SUBSET_DIR=""
+TMP_SPLIT_DIRS=()
+SPLIT_RELS=()
 CHECKER_MODE=""
 CHECKER_ARG=""
 
@@ -77,6 +88,11 @@ cleanup() {
     if [ -n "$TMP_SUBSET_DIR" ] && [ -d "$TMP_SUBSET_DIR" ]; then
         rm -rf "$TMP_SUBSET_DIR"
     fi
+    for d in "${TMP_SPLIT_DIRS[@]}"; do
+        if [ -n "$d" ] && [ -d "$d" ]; then
+            rm -rf "$d"
+        fi
+    done
 }
 trap cleanup EXIT
 
@@ -101,7 +117,7 @@ prepare_dataset() {
         DATA_DIR="/data/$name"
         CHECKER_MODE="dir"
         CHECKER_ARG="../datasets/$name"
-        echo "=== Prepared hardlink subset: $count parquets ($DATA_DIR) ==="
+        echo "[demo] subset: $count parquets ($DATA_DIR)"
     else
         local rel="${DATA_DIR#/data/}"
         if [ -d "$ROOT_DIR/tp-wikimedia-checker/expected/$rel" ]; then
@@ -114,26 +130,68 @@ prepare_dataset() {
     fi
 }
 
+prepare_split_dirs() {
+    SPLIT_RELS=()
+    if [ "$SPLIT" -eq 0 ] || [ "$CLIENT_QTY" -le 1 ]; then
+        return 0
+    fi
+    # Reuse pre-balanced datasets/full_p1..p3 when splitting /data/full across 3 clients
+    if [ "$DATA_DIR" = "/data/full" ] && [ "$CLIENT_QTY" -eq 3 ] \
+        && [ -d "$ROOT_DIR/datasets/full_p1" ] \
+        && [ -d "$ROOT_DIR/datasets/full_p2" ] \
+        && [ -d "$ROOT_DIR/datasets/full_p3" ]; then
+        SPLIT_RELS=("full_p1" "full_p2" "full_p3")
+        echo "[demo] split: reusing pre-balanced datasets/full_p1..p3"
+        return 0
+    fi
+    for d in "${TMP_SPLIT_DIRS[@]}"; do
+        [ -n "$d" ] && [ -d "$d" ] && rm -rf "$d"
+    done
+    TMP_SPLIT_DIRS=()
+    local src_rel="${DATA_DIR#/data/}"
+    local src_dir="$ROOT_DIR/datasets/$src_rel"
+    for i in $(seq 1 "$CLIENT_QTY"); do
+        local name="_demo_split_p${i}"
+        local dir="$ROOT_DIR/datasets/$name"
+        rm -rf "$dir"
+        mkdir -p "$dir"
+        TMP_SPLIT_DIRS+=("$dir")
+        SPLIT_RELS+=("$name")
+    done
+    local idx=0
+    while IFS= read -r f; do
+        local slot=$((idx % CLIENT_QTY))
+        ln "$f" "${TMP_SPLIT_DIRS[$slot]}/$(basename "$f")"
+        idx=$((idx + 1))
+    done < <(find "$src_dir" -maxdepth 1 -name '*.parquet' | sort)
+    if [ "$idx" -eq 0 ]; then
+        echo "ERROR: no .parquet files found in $src_dir to split" >&2
+        exit 1
+    fi
+    echo "[demo] split: $idx parquets across $CLIENT_QTY clients"
+}
+
 generate_compose() {
     local chaos_qty="$1"
     local dup_rate="$2"
+    prepare_split_dirs
     cat > "$TMP_ENV" <<EOF
-ROUTER_QUANTITY=3
-GATEWAY_QUANTITY=3
-PARSER_QUANTITY=3
-RESULTS_Q1_QUANTITY=3
-RESULTS_Q2_QUANTITY=3
-TOKENIZER_QUANTITY=3
-IMAGES_DOWNLOADER_QUANTITY=3
-SPLIT_WORDS_QUANTITY=3
-SUM_Q4_QUANTITY=3
-TOP20_JOINER_QUANTITY=3
-COUNT_WORDS_QUANTITY=3
-SUM_Q5_QUANTITY=3
-AVG_JOINER_QUANTITY=3
-FILTER_Q5_QUANTITY=3
+ROUTER_QUANTITY=$REPLICAS
+GATEWAY_QUANTITY=$REPLICAS
+PARSER_QUANTITY=$REPLICAS
+RESULTS_Q1_QUANTITY=$REPLICAS
+RESULTS_Q2_QUANTITY=$REPLICAS
+TOKENIZER_QUANTITY=$REPLICAS
+IMAGES_DOWNLOADER_QUANTITY=$REPLICAS
+SPLIT_WORDS_QUANTITY=$REPLICAS
+SUM_Q4_QUANTITY=$REPLICAS
+TOP20_JOINER_QUANTITY=$REPLICAS
+COUNT_WORDS_QUANTITY=$REPLICAS
+SUM_Q5_QUANTITY=$REPLICAS
+AVG_JOINER_QUANTITY=$REPLICAS
+FILTER_Q5_QUANTITY=$REPLICAS
 CLIENT_QUANTITY=$CLIENT_QTY
-PARTITIONS_R=2
+PARTITIONS_R=$PARTITIONS_R
 CLIENT_DATA_DIR=$DATA_DIR
 MOCK_IMAGE_DOWNLOAD=true
 CHAOS_MONKEY_QUANTITY=$chaos_qty
@@ -144,6 +202,11 @@ CHAOS_SIGNAL=SIGKILL
 CHAOS_EXCLUDE=rabbitmq,client,chaos_monkey,gateway,watchdog_1
 DUP_INJECT_RATE=$dup_rate
 EOF
+    if [ "${#SPLIT_RELS[@]}" -gt 0 ]; then
+        for i in $(seq 1 "$CLIENT_QTY"); do
+            echo "CLIENT_${i}_DATA_DIR=/data/${SPLIT_RELS[$((i - 1))]}" >> "$TMP_ENV"
+        done
+    fi
     "$PYTHON_BIN" scripts/gen_scenario.py "$TMP_ENV" docker-compose.yaml
 }
 
@@ -156,14 +219,14 @@ reset_cluster() {
 }
 
 start_infra() {
-    echo "=== Stage 1: Starting pipeline up to router ==="
+    echo "[demo] starting pipeline + router"
     if [ "$DO_BUILD" -eq 1 ]; then
         docker compose up -d --build router
         DO_BUILD=0
     else
         docker compose up -d router
     fi
-    echo "=== Stage 2: Starting watchdogs (1..3) ==="
+    echo "[demo] starting watchdogs (1..3)"
     docker compose up -d watchdog_1 watchdog_2 watchdog_3
     sleep 3
 }
@@ -178,33 +241,46 @@ client_names() {
 
 run_checker() {
     if [ "$SKIP_CHECKER" -eq 1 ]; then
-        echo "=== Skipping tp-wikimedia-checker (--skip-checker) ==="
+        echo "[checker] skipped (--skip-checker)"
         return 0
     fi
     if [ ! -d "$ROOT_DIR/tp-wikimedia-checker" ]; then
-        echo "WARN: tp-wikimedia-checker not found, skipping validation" >&2
+        echo "[checker] not found, skipping" >&2
         return 0
     fi
-    echo "=== Running tp-wikimedia-checker ==="
+    echo "[checker] running..."
     local rc=0
-    (
-        cd "$ROOT_DIR/tp-wikimedia-checker"
-        if [ "$CHECKER_MODE" = "expected" ]; then
-            go run . -e "$CHECKER_ARG" --check-images ../output
-        else
-            go run . -d "$CHECKER_ARG" --check-images ../output
-        fi
-    ) || rc=$?
-    echo "=== Checker exit code: $rc ==="
+    if [ "${#SPLIT_RELS[@]}" -gt 0 ]; then
+        for i in $(seq 1 "$CLIENT_QTY"); do
+            if [ ! -d "$ROOT_DIR/output/client_$i" ]; then
+                continue
+            fi
+            local rel="${SPLIT_RELS[$((i - 1))]}"
+            (
+                cd "$ROOT_DIR/tp-wikimedia-checker"
+                go run . -d "../datasets/$rel" --check-images "../output/client_$i"
+            ) || rc=$?
+        done
+    else
+        (
+            cd "$ROOT_DIR/tp-wikimedia-checker"
+            if [ "$CHECKER_MODE" = "expected" ]; then
+                go run . -e "$CHECKER_ARG" --check-images ../output
+            else
+                go run . -d "$CHECKER_ARG" --check-images ../output
+            fi
+        ) || rc=$?
+    fi
+    echo "[checker] exit=$rc"
     return "$rc"
 }
 
 teardown_if_needed() {
     if [ "$KEEP_UP" -eq 0 ]; then
-        echo "=== Tearing down cluster ==="
+        echo "[demo] tearing down cluster"
         docker compose down -v --remove-orphans >/dev/null 2>&1 || true
     else
-        echo "=== Keeping cluster up (--keep-up) ==="
+        echo "[demo] keeping cluster up (--keep-up)"
     fi
 }
 
@@ -216,24 +292,30 @@ print_wd_summary() {
         restarts=$((restarts + $(printf '%s\n' "$l" | grep -c 'event=WD_RESTART_EXECUTED' || true)))
         leaders=$((leaders + $(printf '%s\n' "$l" | grep -c 'event=WD_LEADER_CHANGED' || true)))
     done
-    echo "=== Watchdog stats: WDRestarts=$restarts | LeaderChanges=$leaders ==="
+    echo "[wd] restarts=$restarts leader_changes=$leaders"
 }
 
 print_rabbit_evidence() {
     local qout non_zero orphan_results
-    qout=$(docker compose exec -T rabbitmq rabbitmqctl list_queues -q name messages 2>/dev/null || true)
-    non_zero=$(printf '%s\n' "$qout" | awk '$2+0 > 0 { print "  " $1 " = " $2 " msgs" }')
-    orphan_results=$(printf '%s\n' "$qout" | awk '$1 ~ /^results\./ { print "  " $1 " (" $2 " msgs)" }')
+    for _ in $(seq 1 15); do
+        qout=$(docker compose exec -T rabbitmq rabbitmqctl list_queues -q name messages 2>/dev/null || true)
+        non_zero=$(printf '%s\n' "$qout" | awk '$2+0 > 0 { print "  " $1 " = " $2 " msgs" }')
+        orphan_results=$(printf '%s\n' "$qout" | awk '$1 ~ /^results\./ { print "  " $1 " (" $2 " msgs)" }')
+        if [ -z "$non_zero" ] && [ -z "$orphan_results" ]; then
+            break
+        fi
+        sleep 2
+    done
     if [ -z "$non_zero" ]; then
-        echo "=== RabbitMQ evidence: 0 queues with pending messages ==="
+        echo "[rabbit] pending_queues=0"
     else
-        echo "=== RabbitMQ evidence (non-zero queues): ==="
+        echo "[rabbit] non-zero queues:"
         printf '%s\n' "$non_zero"
     fi
     if [ -z "$orphan_results" ]; then
-        echo "=== RabbitMQ results.* queues: 0 remaining (all cleaned up) ==="
+        echo "[rabbit] results.*_queues=0"
     else
-        echo "=== RabbitMQ results.* queues still present: ==="
+        echo "[rabbit] results.* queues remaining:"
         printf '%s\n' "$orphan_results"
     fi
 }
@@ -242,17 +324,17 @@ print_rabbit_evidence() {
 # Scenario 1: Bajas al azar (Chaos Monkey)
 # -----------------------------------------------------------------------------
 run_chaos() {
-    echo "============================================================"
-    echo "  SCENARIO: BAJAS AL AZAR (SIGKILL every $CHAOS_INTERVAL)"
-    echo "============================================================"
+    echo "------------------------------------------------------------"
+    echo "scenario: chaos (interval=$CHAOS_INTERVAL)"
+    echo "------------------------------------------------------------"
     generate_compose 1 ""
     reset_cluster
     start_infra
 
     local clients
     read -r -a clients <<< "$(client_names)"
-    echo "=== Stage 3: Starting ${clients[*]} + chaos_monkey ==="
-    echo "TIP: In another terminal run: ./scripts/watch_failures.sh"
+    echo "[demo] starting ${clients[*]} + chaos_monkey"
+    echo "[demo] watch_failures: ./scripts/watch_failures.sh"
     local t0 t1
     t0=$(date +%s)
     docker compose up -d "${clients[@]}" chaos_monkey
@@ -260,12 +342,12 @@ run_chaos() {
     local codes
     codes=$(docker wait "${clients[@]}")
     t1=$(date +%s)
-    echo "=== Clients exited ($((t1 - t0))s) with codes: $(echo "$codes" | tr '\n' ' ') ==="
+    echo "[demo] clients exited ($((t1 - t0))s) codes=$(echo "$codes" | tr '\n' ' ')"
 
     sleep 3
     local kills
     kills=$(docker logs chaos_monkey 2>&1 | grep -c 'msg="killing container"' || true)
-    echo "=== Chaos stats: SIGKILLs=$kills ==="
+    echo "[chaos] sigkills=$kills"
     print_wd_summary
     print_rabbit_evidence
 
@@ -279,22 +361,22 @@ run_chaos() {
 # Scenario 2: Catástrofe
 # -----------------------------------------------------------------------------
 run_catastrophe() {
-    echo "============================================================"
-    echo "  SCENARIO: CATASTROFE (Mass SIGKILL at t=${KILL_AT}s)"
-    echo "============================================================"
+    echo "------------------------------------------------------------"
+    echo "scenario: catastrophe (kill_at=${KILL_AT}s)"
+    echo "------------------------------------------------------------"
     generate_compose 0 ""
     reset_cluster
     start_infra
 
     local clients
     read -r -a clients <<< "$(client_names)"
-    echo "=== Stage 3: Starting ${clients[*]} ==="
-    echo "TIP: In another terminal run: ./scripts/watch_failures.sh"
+    echo "[demo] starting ${clients[*]}"
+    echo "[demo] watch_failures: ./scripts/watch_failures.sh"
     local t0 t1
     t0=$(date +%s)
     docker compose up -d "${clients[@]}"
 
-    echo "=== Running normally for ${KILL_AT}s before catastrophic failure ==="
+    echo "[catastrophe] waiting ${KILL_AT}s before mass kill..."
     sleep "$KILL_AT"
 
     local victims=()
@@ -305,9 +387,9 @@ run_catastrophe() {
         esac
     done < <(docker ps --format '{{.Names}}')
 
-    echo "=== CATASTROPHE: Sending SIGKILL to ${#victims[@]} containers simultaneously ==="
+    echo "[catastrophe] sending SIGKILL to ${#victims[@]} containers"
     docker kill -s SIGKILL "${victims[@]}" >/dev/null
-    echo "=== Surviving containers immediately after kill: ==="
+    echo "[catastrophe] surviving containers:"
     docker ps --format "  {{.Names}}  ({{.Status}})" | sort
 
     for tick in $(seq 1 18); do
@@ -318,7 +400,7 @@ run_catastrophe() {
                 alive=$((alive + 1))
             fi
         done
-        echo "=== +$((tick * 5))s after kill: recovered $alive/${#victims[@]} containers ==="
+        echo "[catastrophe] +$((tick * 5))s recovered=$alive/${#victims[@]}"
         if [ "$alive" -ge "${#victims[@]}" ]; then
             break
         fi
@@ -327,7 +409,7 @@ run_catastrophe() {
     local codes
     codes=$(docker wait "${clients[@]}")
     t1=$(date +%s)
-    echo "=== Clients exited ($((t1 - t0))s) with codes: $(echo "$codes" | tr '\n' ' ') ==="
+    echo "[demo] clients exited ($((t1 - t0))s) codes=$(echo "$codes" | tr '\n' ' ')"
     sleep 3
     print_wd_summary
     print_rabbit_evidence
@@ -342,41 +424,41 @@ run_catastrophe() {
 # Scenario 3: Elección de líder (Bully)
 # -----------------------------------------------------------------------------
 run_leader() {
-    echo "============================================================"
-    echo "  SCENARIO: ELECCION DE LIDER (Bully 3 -> 2 -> 1)"
-    echo "============================================================"
+    echo "------------------------------------------------------------"
+    echo "scenario: leader (bully 3 -> 2 -> 1)"
+    echo "------------------------------------------------------------"
     generate_compose 0 ""
     reset_cluster
     start_infra
 
     local clients
     read -r -a clients <<< "$(client_names)"
-    echo "=== Stage 3: Starting ${clients[*]} ==="
-    echo "TIP: In another terminal run: ./scripts/watch_failures.sh"
+    echo "[demo] starting ${clients[*]}"
+    echo "[demo] watch_failures: ./scripts/watch_failures.sh"
     local t0 t1
     t0=$(date +%s)
     docker compose up -d "${clients[@]}"
 
     sleep 15
-    echo "=== Step 1: Killing initial leader watchdog_3 ==="
+    echo "[leader] killing watchdog_3 (expecting watchdog_2)"
     docker kill -s SIGKILL watchdog_3 >/dev/null
     sleep 6
-    echo "=== Killing parser_1 to verify watchdog_2 acts as leader ==="
+    echo "[leader] killing parser_1 (checking watchdog_2 restarts it)"
     docker kill -s SIGKILL parser_1 >/dev/null
     sleep 8
 
-    echo "=== Step 2: Killing watchdog_3 and watchdog_2 (forcing watchdog_1 leadership) ==="
+    echo "[leader] killing watchdog_3 + watchdog_2 (expecting watchdog_1)"
     docker kill -s SIGKILL watchdog_3 watchdog_2 >/dev/null
     sleep 6
-    echo "=== Killing words_shared_0 to verify watchdog_1 acts as leader ==="
+    echo "[leader] killing words_shared_0 (checking watchdog_1 restarts it)"
     docker kill -s SIGKILL words_shared_0 >/dev/null
 
     local codes
     codes=$(docker wait "${clients[@]}")
     t1=$(date +%s)
-    echo "=== Clients exited ($((t1 - t0))s) with codes: $(echo "$codes" | tr '\n' ' ') ==="
+    echo "[demo] clients exited ($((t1 - t0))s) codes=$(echo "$codes" | tr '\n' ' ')"
 
-    echo "=== Leadership & Restart timeline (chronological) ==="
+    echo "[leader] timeline:"
     {
         for w in watchdog_1 watchdog_2 watchdog_3; do
             docker logs "$w" 2>&1 \
@@ -397,7 +479,11 @@ run_leader() {
 # -----------------------------------------------------------------------------
 count_state_files() {
     local total=0
-    for n in gateway_1 gateway_2 gateway_3 parser_1 words_shared_0 top20_reducer_0 avg_joiner_1 filter_q5_1; do
+    local nodes=("parser_1" "words_shared_0" "top20_reducer_0" "avg_joiner_1" "filter_q5_1")
+    for i in $(seq 1 "$REPLICAS"); do
+        nodes+=("gateway_$i")
+    done
+    for n in "${nodes[@]}"; do
         local c
         c=$(docker exec "$n" sh -c 'find /var/lib/tp-state -type f 2>/dev/null | wc -l' 2>/dev/null || echo 0)
         c=$(echo "$c" | tr -d '[:space:]')
@@ -407,9 +493,9 @@ count_state_files() {
 }
 
 run_client_drop() {
-    echo "============================================================"
-    echo "  SCENARIO: CAIDA DE CLIENTES / LIMPIEZA Y AISLAMIENTO"
-    echo "============================================================"
+    echo "------------------------------------------------------------"
+    echo "scenario: client-drop (abort cleanup & isolation)"
+    echo "------------------------------------------------------------"
     if [ "$CLIENT_QTY" -lt 3 ]; then
         CLIENT_QTY=3
     fi
@@ -417,31 +503,31 @@ run_client_drop() {
     reset_cluster
     start_infra
 
-    echo "=== Starting client_1 and client_2 (holding client_3 for isolation test) ==="
+    echo "[demo] starting client_1 client_2 (holding client_3)"
     local t0 t1
     t0=$(date +%s)
     docker compose up -d client_1 client_2
 
-    echo "=== Running client_1 + client_2 for 40s ==="
+    echo "[client-drop] running 40s before killing client_1..."
     sleep 40
-    echo "=== State files BEFORE kill (across 8 probed nodes): $(count_state_files) ==="
-    echo "=== Sample per-client files on disk BEFORE kill: ==="
+    echo "[audit] state_files before kill (8 nodes): $(count_state_files)"
+    echo "[audit] sample files before kill:"
     for n in gateway_1 gateway_2 parser_1 words_shared_0 top20_reducer_0 filter_q5_1; do
         docker exec "$n" sh -c 'find /var/lib/tp-state -type f 2>/dev/null' 2>/dev/null \
             | head -n 4 | sed "s/^/  [$n] /" || true
     done
-    echo "=== Active RabbitMQ results.* queues BEFORE kill: ==="
+    echo "[rabbit] active results.* queues before kill:"
     docker compose exec -T rabbitmq rabbitmqctl list_queues -q name messages 2>/dev/null \
         | awk '$1 ~ /^results\./ { print "  " $1 " (" $2 " msgs)" }' || true
 
-    echo "=== Killing client_1 with SIGKILL ==="
+    echo "[client-drop] killing client_1 (SIGKILL)"
     docker kill -s SIGKILL client_1 >/dev/null
 
     for t in 1 2 3 4 5 6; do
         sleep 5
-        echo "=== +$((t * 5))s after kill: state_files=$(count_state_files) ==="
+        echo "[client-drop] +$((t * 5))s state_files=$(count_state_files)"
         if [ "$t" -eq 3 ]; then
-            echo "=== Starting NEW isolated client_3 at +15s ==="
+            echo "[client-drop] +15s starting isolated client_3"
             docker compose up -d client_3
         fi
     done
@@ -449,11 +535,11 @@ run_client_drop() {
     local codes
     codes=$(docker wait client_2 client_3)
     t1=$(date +%s)
-    echo "=== client_2 & client_3 exited ($((t1 - t0))s) with codes: $(echo "$codes" | tr '\n' ' ') ==="
+    echo "[demo] client_2 & client_3 exited ($((t1 - t0))s) codes=$(echo "$codes" | tr '\n' ' ')"
 
     sleep 5
-    echo "=== State files AFTER completion (across 8 probed nodes): $(count_state_files) ==="
-    echo "=== Full disk audit of /var/lib/tp-state across ALL pipeline/gateway nodes: ==="
+    echo "[audit] state_files after completion (8 nodes): $(count_state_files)"
+    echo "[audit] /var/lib/tp-state:"
     local leftover_client_files=0
     while IFS= read -r n; do
         case "$n" in
@@ -468,10 +554,11 @@ run_client_drop() {
             printf '%s\n' "$files" | sed "s/^/  [$n] /"
         fi
     done < <(docker ps --format '{{.Names}}' | sort)
-    echo "=== Leftover per-client state/record files: $leftover_client_files (expected: 0; only global TTL sets remain) ==="
+    echo "[audit] leftover client files: $leftover_client_files"
     print_rabbit_evidence
-    echo "=== Gateway abort logs ==="
-    for g in gateway_1 gateway_2 gateway_3; do
+    echo "[audit] gateway abort logs:"
+    for i in $(seq 1 "$REPLICAS"); do
+        g="gateway_$i"
         docker logs "$g" 2>&1 | grep -E 'aborting|ClientAbort|disconnected' | head -n 5 | sed "s/^/[$g] /" || true
     done
 
@@ -488,16 +575,16 @@ run_client_drop() {
 # Scenario 5: Duplicación de mensajes
 # -----------------------------------------------------------------------------
 run_duplication() {
-    echo "============================================================"
-    echo "  SCENARIO: DUPLICACION DE MENSAJES (DUP_INJECT_RATE=$DUP_RATE)"
-    echo "============================================================"
+    echo "------------------------------------------------------------"
+    echo "scenario: duplication (rate=$DUP_RATE)"
+    echo "------------------------------------------------------------"
     generate_compose 0 "$DUP_RATE"
     reset_cluster
     start_infra
 
     local clients
     read -r -a clients <<< "$(client_names)"
-    echo "=== Stage 3: Starting ${clients[*]} ==="
+    echo "[demo] starting ${clients[*]}"
     local t0 t1
     t0=$(date +%s)
     docker compose up -d "${clients[@]}"
@@ -505,7 +592,7 @@ run_duplication() {
     local codes
     codes=$(docker wait "${clients[@]}")
     t1=$(date +%s)
-    echo "=== Clients exited ($((t1 - t0))s) with codes: $(echo "$codes" | tr '\n' ' ') ==="
+    echo "[demo] clients exited ($((t1 - t0))s) codes=$(echo "$codes" | tr '\n' ' ')"
 
     sleep 3
     local dup_total=0 dup_nodes=0 dup_lines=""
@@ -525,8 +612,8 @@ run_duplication() {
             fi
         fi
     done < <(docker ps --format '{{.Names}}')
-    echo "=== Duplication stats: >=${dup_total} duplicates injected across ${dup_nodes} nodes ==="
-    echo "=== Top nodes by injected duplicates: ==="
+    echo "[dup] injected>=${dup_total} across ${dup_nodes} nodes"
+    echo "[dup] top nodes:"
     printf '%s' "$dup_lines" | sort -rn | head -n 15 | sed 's/^/  /'
     print_rabbit_evidence
 
@@ -549,15 +636,15 @@ case "$SCENARIO" in
         summary=""
         for sc in chaos catastrophe leader client-drop duplication; do
             if "run_${sc//-/_}"; then
-                summary+="$(printf '  %-14s PASS\n' "$sc")"
+                summary+="$(printf '  %-14s PASS' "$sc")"$'\n'
             else
-                summary+="$(printf '  %-14s FAIL\n' "$sc")"
+                summary+="$(printf '  %-14s FAIL' "$sc")"$'\n'
                 overall=1
             fi
         done
-        echo "============================================================"
-        echo "  DEMO SUITE SUMMARY"
-        echo "============================================================"
+        echo "------------------------------------------------------------"
+        echo "summary"
+        echo "------------------------------------------------------------"
         printf '%s\n' "$summary"
         exit "$overall"
         ;;
