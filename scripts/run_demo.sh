@@ -23,6 +23,7 @@
 #   --replicas <N>      Number of replicas per worker/router/gateway (default: 3)
 #   --partitions <N>    Number of Q3/Q4 sharding partitions PARTITIONS_R (default: 2)
 #   --split             Split dataset parquets evenly across the N clients (hardlinks)
+#   --real-images       Use real Wikimedia API with automatic mock failover (MOCK_IMAGE_DOWNLOAD=false)
 #   --build             Rebuild Docker images before starting
 #   --keep-up           Keep containers running after scenario finishes
 #   --skip-checker      Skip tp-wikimedia-checker validation
@@ -40,7 +41,7 @@ fi
 
 SCENARIO="${1:-}"
 if [ -z "$SCENARIO" ] || [ "$SCENARIO" = "-h" ] || [ "$SCENARIO" = "--help" ]; then
-    sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
     exit 0
 fi
 shift || true
@@ -54,6 +55,7 @@ CLIENT_QTY=1
 REPLICAS=3
 PARTITIONS_R=2
 SPLIT=0
+MOCK_IMAGES="true"
 DO_BUILD=0
 KEEP_UP=0
 SKIP_CHECKER=0
@@ -69,6 +71,7 @@ while [ $# -gt 0 ]; do
         --replicas)     REPLICAS="$2"; shift 2 ;;
         --partitions)   PARTITIONS_R="$2"; shift 2 ;;
         --split)        SPLIT=1; shift ;;
+        --real-images)  MOCK_IMAGES="false"; shift ;;
         --build)        DO_BUILD=1; shift ;;
         --keep-up)      KEEP_UP=1; shift ;;
         --skip-checker) SKIP_CHECKER=1; shift ;;
@@ -193,7 +196,7 @@ FILTER_Q5_QUANTITY=$REPLICAS
 CLIENT_QUANTITY=$CLIENT_QTY
 PARTITIONS_R=$PARTITIONS_R
 CLIENT_DATA_DIR=$DATA_DIR
-MOCK_IMAGE_DOWNLOAD=true
+MOCK_IMAGE_DOWNLOAD=$MOCK_IMAGES
 CHAOS_MONKEY_QUANTITY=$chaos_qty
 CHAOS_INTERVAL=$CHAOS_INTERVAL
 CHAOS_INITIAL_DELAY=5s
