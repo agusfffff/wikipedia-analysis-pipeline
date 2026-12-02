@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -221,7 +222,10 @@ func (s *Log) Drop(clientID string) error {
 	}
 
 	path := s.filePath(clientID)
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	err := os.Remove(path)
+	if err == nil {
+		slog.Info("state file deleted", "event", "CLIENT_STATE_DELETED", "client", clientID, "file", filepath.Base(path))
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return closeErr

@@ -555,6 +555,7 @@ run_client_drop() {
     start_infra
 
     echo "[demo] starting client_1 client_2 (holding client_3)"
+    echo "[demo] watch_abort: .\\scripts\\watch_abort.ps1"
     local t0 t1
     t0=$(date +%s)
     docker compose up -d client_1 client_2
@@ -608,10 +609,33 @@ run_client_drop() {
     done < <(docker ps --format '{{.Names}}' | sort)
     echo "[audit] leftover client files: $leftover_client_files"
     print_rabbit_evidence
-    echo "[audit] gateway abort logs:"
-    for i in $(seq 1 "$REPLICAS"); do
-        g="gateway_$i"
-        docker logs "$g" 2>&1 | grep -E 'aborting|ClientAbort|disconnected' | head -n 5 | sed "s/^/[$g] /" || true
+    echo "[audit] ClientAbort propagation & state file deletion summary:"
+    local stages=(gateway parser results_q1 images_downloader results_q2 tokenizer split_words words_shared sum_q4 top20_reducer top20_joiner count_words sum_q5 avg_joiner filter_q5)
+    local all_ps
+    all_ps=$(docker ps --format '{{.Names}}' | tr -d '\r' | sort)
+    for st in "${stages[@]}"; do
+        local abort_hits=0 del_hits=0 sample=""
+        while IFS= read -r n; do
+            case "$n" in
+                "${st}_"*|"$st")
+                    local logs
+                    logs=$(docker logs "$n" 2>&1 | grep -E 'event=(CLIENT_ABORT_STARTED|CLIENT_ABORT_PROPAGATED|CLIENT_ABORT_APPLIED|CLIENT_STATE_DELETED)' || true)
+                    if [ -n "$logs" ]; then
+                        local ah dh
+                        ah=$(printf '%s\n' "$logs" | grep -cE 'event=CLIENT_ABORT_' || true)
+                        dh=$(printf '%s\n' "$logs" | grep -cE 'event=CLIENT_STATE_DELETED' || true)
+                        abort_hits=$((abort_hits + ah))
+                        del_hits=$((del_hits + dh))
+                        if [ -z "$sample" ]; then
+                            sample=$(printf '%s\n' "$logs" | grep -m1 -E 'event=CLIENT_ABORT_' || printf '%s\n' "$logs" | head -n 1)
+                        fi
+                    fi
+                    ;;
+            esac
+        done <<< "$all_ps"
+        if [ "$abort_hits" -gt 0 ] || [ "$del_hits" -gt 0 ]; then
+            printf '  %-18s abort_events=%-3d files_deleted=%-3d\n' "$st" "$abort_hits" "$del_hits"
+        fi
     done
 
     # Remove partial output/client_1 so checker validates client_2 and client_3 cleanly

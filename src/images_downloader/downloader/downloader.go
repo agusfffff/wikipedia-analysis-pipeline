@@ -198,7 +198,7 @@ func (downloader *Downloader) handleAbort(msg middleware.Message) error {
 		return fmt.Errorf("%w: deserializing ClientAbort: %w", inner.ErrMalformed, err)
 	}
 
-	slog.Info("ClientAbort received, forwarding", "client", clientId)
+	slog.Info("ClientAbort received, forwarding", "event", "CLIENT_ABORT_PROPAGATED", "client", clientId, "targets", "results_q2")
 	for r := 1; r <= downloader.resultsQ2Quantity; r++ {
 		if err := downloader.resultsQueue.SendWithKey(msg, strconv.Itoa(r)); err != nil {
 			return fmt.Errorf("forwarding ClientAbort of client %s to results_q2 %d: %w", clientId, r, err)

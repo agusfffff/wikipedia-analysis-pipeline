@@ -185,6 +185,9 @@ func (m *SessionManager) ApplyRemoteSync(snap PersistedSession) {
 		return
 	}
 	if snap.Aborted {
+		if !m.IsAborted(snap.ClientID) {
+			log.Printf("[Gateway] event=CLIENT_ABORT_APPLIED client=%s source=peer_sync", snap.ClientID)
+		}
 		m.dropAbortedLocal(snap.ClientID)
 		return
 	}

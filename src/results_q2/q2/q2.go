@@ -122,7 +122,7 @@ func (r *ResultsQ2) handleAbort(msg middleware.Message) error {
 	if err != nil {
 		return fmt.Errorf("%w: deserializing ClientAbort: %w", inner.ErrMalformed, err)
 	}
-	slog.Info("aborting client in results_q2", "client", clientID)
+	slog.Info("aborting client in results_q2", "event", "CLIENT_ABORT_APPLIED", "client", clientID)
 	return r.log.Finish(clientID)
 }
 
