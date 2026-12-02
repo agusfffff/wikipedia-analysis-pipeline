@@ -28,7 +28,12 @@ func gatewayAddrs(info *GatewayInfo) []string {
 	addrs := make([]string, 0, len(hosts))
 	for _, host := range hosts {
 		host = strings.TrimSpace(host)
-		if host != "" {
+		if host == "" {
+			continue
+		}
+		if strings.Contains(host, ":") {
+			addrs = append(addrs, host)
+		} else {
 			addrs = append(addrs, fmt.Sprintf("%s:%d", host, info.Port))
 		}
 	}
