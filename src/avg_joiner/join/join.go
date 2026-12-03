@@ -171,7 +171,7 @@ func (join *Join) sendToFilters(clientId string) error {
 
 // filter_q5 gets the abort from count_words: here the client is only dropped
 func (join *Join) abortClient(clientId string) error {
-	slog.Info("aborting client in avg_joiner", "client", clientId)
+	slog.Info("aborting client in avg_joiner", "event", "CLIENT_ABORT_APPLIED", "client", clientId)
 	return join.finish(clientId)
 }
 

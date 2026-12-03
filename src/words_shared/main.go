@@ -116,7 +116,13 @@ func run() int {
 		return 1
 	}
 
-	if err := logging.Init("words_shared", config.PartitionID); err != nil {
+	logID := config.PartitionID + 1
+	if replStr := os.Getenv("REPLICA_ID"); replStr != "" {
+		if id, err := strconv.Atoi(replStr); err == nil && id > 0 {
+			logID = id
+		}
+	}
+	if err := logging.Init("words_shared", logID); err != nil {
 		slog.Error("While initializing logs", "err", err)
 		return 1
 	}

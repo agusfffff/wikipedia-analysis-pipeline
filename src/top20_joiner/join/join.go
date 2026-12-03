@@ -153,7 +153,7 @@ func (join *Join) closeIfDone(clientId string, res batchlog.Result) error {
 }
 
 func (join *Join) abortClient(clientId string) error {
-	slog.Info("aborting client in top20_joiner", "client", clientId)
+	slog.Info("aborting client in top20_joiner", "event", "CLIENT_ABORT_APPLIED", "client", clientId)
 	return join.finish(clientId)
 }
 

@@ -105,7 +105,7 @@ func (t *Tokenizer) forwardAbort(msg *middleware.Message) error {
 		slog.Error("undecodable ClientAbort, dropping", "err", err)
 		return nil
 	}
-	slog.Info("ClientAbort received, forwarding", "client", clientID)
+	slog.Info("ClientAbort received, forwarding", "event", "CLIENT_ABORT_PROPAGATED", "client", clientID, "targets", "split_words,sum_q4,count_words")
 	for _, target := range t.targets {
 		for r := 1; r <= target.Quantity; r++ {
 			if err := target.Middleware.SendWithKey(*msg, strconv.Itoa(r)); err != nil {

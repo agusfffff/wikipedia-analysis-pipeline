@@ -238,7 +238,7 @@ func (reducer *Reducer) closeIfDone(clientId string, res batchlog.Result) error 
 }
 
 func (reducer *Reducer) abortClient(clientId string) error {
-	slog.Info("aborting client in top20_reducer", "client", clientId)
+	slog.Info("aborting client in top20_reducer", "event", "CLIENT_ABORT_PROPAGATED", "client", clientId, "targets", "top20_joiner")
 	if err := reducer.log.Finish(clientId); err != nil {
 		return err
 	}

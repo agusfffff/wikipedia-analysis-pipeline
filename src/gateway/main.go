@@ -166,7 +166,12 @@ func (s *Server) AbortClient(clientID string) {
 	if !s.sessionManager.MarkAborted(clientID) {
 		return
 	}
-	log.Printf("[Gateway %s] Client %s disconnected; aborting and cleaning up pipeline", s.config.GatewayID, clientID)
+	nParsers := s.config.ParserQuantity
+	if nParsers <= 0 {
+		nParsers = 1
+	}
+	log.Printf("[Gateway %s] event=CLIENT_ABORT_STARTED client=%s targets=parser(1..%d) msg=\"Client disconnected; aborting and cleaning up pipeline\"",
+		s.config.GatewayID, clientID, nParsers)
 
 	if s.config.RabbitHost != "" && s.config.ResultsExchange != "" {
 		connSettings := middleware.ConnSettings{Hostname: s.config.RabbitHost, Port: s.config.RabbitPort}
@@ -178,10 +183,6 @@ func (s *Server) AbortClient(clientID string) {
 		if err != nil {
 			log.Printf("[Gateway %s] Failed to serialize ClientAbort for %s: %v", s.config.GatewayID, clientID, err)
 			return
-		}
-		nParsers := s.config.ParserQuantity
-		if nParsers <= 0 {
-			nParsers = 1
 		}
 		for r := 1; r <= nParsers; r++ {
 			if err := s.articlesProducer.SendWithKey(*abortMsg, strconv.Itoa(r)); err != nil {

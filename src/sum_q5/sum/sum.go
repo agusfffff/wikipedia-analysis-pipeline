@@ -197,7 +197,7 @@ func (sum *Sum) closeIfDone(clientId string, res batchlog.Result) error {
 }
 
 func (sum *Sum) abortClient(clientId string) error {
-	slog.Info("aborting client in sum_q5", "client", clientId)
+	slog.Info("aborting client in sum_q5", "event", "CLIENT_ABORT_PROPAGATED", "client", clientId, "targets", "avg_joiner")
 	if err := sum.log.Finish(clientId); err != nil {
 		return err
 	}

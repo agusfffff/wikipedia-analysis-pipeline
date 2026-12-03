@@ -59,6 +59,7 @@ func (sum *Sum) handleMessage(msg middleware.Message, ack func(), nack func()) {
 			ack()
 			return
 		}
+		slog.Info("ClientAbort received, forwarding", "event", "CLIENT_ABORT_PROPAGATED", "client", clientId, "targets", "top20_reducer")
 		if err := sum.forwardAbort(&msg); err != nil {
 			slog.Error("While aborting client", "client", clientId, "err", err)
 			nack()

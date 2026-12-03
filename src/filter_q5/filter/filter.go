@@ -228,7 +228,7 @@ func (filter *AvgFilter) handleAverage(msg middleware.Message) error {
 }
 
 func (filter *AvgFilter) handleAbort(clientId string) error {
-	slog.Info("aborting client in filter_q5", "client", clientId)
+	slog.Info("aborting client in filter_q5", "event", "CLIENT_ABORT_APPLIED", "client", clientId)
 	return filter.drop(clientId)
 }
 

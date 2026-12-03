@@ -53,15 +53,15 @@ services:
         condition: service_healthy
       split_words_1:
         condition: service_healthy
-      words_shared_0:
-        condition: service_healthy
       words_shared_1:
+        condition: service_healthy
+      words_shared_2:
         condition: service_healthy
       sum_q4_1:
         condition: service_healthy
-      top20_reducer_0:
-        condition: service_healthy
       top20_reducer_1:
+        condition: service_healthy
+      top20_reducer_2:
         condition: service_healthy
       top20_joiner_1:
         condition: service_healthy
@@ -387,7 +387,7 @@ services:
       - distri_net
     container_name: split_words_1
 
-  words_shared_0:
+  words_shared_1:
     image: tp-wikimedia
     pull_policy: never
     entrypoint: ["/app/words_shared"]
@@ -398,34 +398,6 @@ services:
       - PARTITION_ID=0
       - PARTITIONS_R=2
       - QUEUE_NAME=q3_0
-      - SPLIT_WORDS_EXCHANGE=split_words
-      - PARSER_QUANTITY=3
-      - RESULTS_EXCHANGE=results
-      - WD_NODE_ID=words_shared_0
-      - WD_PONG_PORT=9100
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
-      interval: 1s
-      timeout: 1s
-      retries: 60
-    networks:
-      - distri_net
-    container_name: words_shared_0
-
-  words_shared_1:
-    image: tp-wikimedia
-    pull_policy: never
-    entrypoint: ["/app/words_shared"]
-    environment:
-      - RABBIT_HOST=rabbitmq
-      - RABBIT_PORT=5672
-      - STATE_DIR=/var/lib/tp-state
-      - PARTITION_ID=1
-      - PARTITIONS_R=2
-      - QUEUE_NAME=q3_1
       - SPLIT_WORDS_EXCHANGE=split_words
       - PARSER_QUANTITY=3
       - RESULTS_EXCHANGE=results
@@ -442,6 +414,34 @@ services:
     networks:
       - distri_net
     container_name: words_shared_1
+
+  words_shared_2:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/words_shared"]
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - STATE_DIR=/var/lib/tp-state
+      - PARTITION_ID=1
+      - PARTITIONS_R=2
+      - QUEUE_NAME=q3_1
+      - SPLIT_WORDS_EXCHANGE=split_words
+      - PARSER_QUANTITY=3
+      - RESULTS_EXCHANGE=results
+      - WD_NODE_ID=words_shared_2
+      - WD_PONG_PORT=9100
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+    container_name: words_shared_2
 
   sum_q4_1:
     image: tp-wikimedia
@@ -473,34 +473,6 @@ services:
       - distri_net
     container_name: sum_q4_1
 
-  top20_reducer_0:
-    image: tp-wikimedia
-    pull_policy: never
-    entrypoint: ["/app/top20_reducer"]
-    environment:
-      - RABBIT_HOST=rabbitmq
-      - RABBIT_PORT=5672
-      - STATE_DIR=/var/lib/tp-state
-      - REPLICA_ID=1
-      - TOP20_PREFIX=top20
-      - PARSER_QUANTITY=3
-      - JOIN_PREFIX=top20_join
-      - JOIN_AMOUNT=1
-      - LOG_LEVEL=info
-      - WD_NODE_ID=top20_reducer_0
-      - WD_PONG_PORT=9100
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
-      interval: 1s
-      timeout: 1s
-      retries: 60
-    networks:
-      - distri_net
-    container_name: top20_reducer_0
-
   top20_reducer_1:
     image: tp-wikimedia
     pull_policy: never
@@ -509,7 +481,7 @@ services:
       - RABBIT_HOST=rabbitmq
       - RABBIT_PORT=5672
       - STATE_DIR=/var/lib/tp-state
-      - REPLICA_ID=2
+      - REPLICA_ID=1
       - TOP20_PREFIX=top20
       - PARSER_QUANTITY=3
       - JOIN_PREFIX=top20_join
@@ -528,6 +500,34 @@ services:
     networks:
       - distri_net
     container_name: top20_reducer_1
+
+  top20_reducer_2:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/top20_reducer"]
+    environment:
+      - RABBIT_HOST=rabbitmq
+      - RABBIT_PORT=5672
+      - STATE_DIR=/var/lib/tp-state
+      - REPLICA_ID=2
+      - TOP20_PREFIX=top20
+      - PARSER_QUANTITY=3
+      - JOIN_PREFIX=top20_join
+      - JOIN_AMOUNT=1
+      - LOG_LEVEL=info
+      - WD_NODE_ID=top20_reducer_2
+      - WD_PONG_PORT=9100
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+    container_name: top20_reducer_2
 
   top20_joiner_1:
     image: tp-wikimedia
@@ -700,7 +700,7 @@ services:
     environment:
       - WD_ID=1
       - "WD_PEERS=watchdog_1:9101,watchdog_2:9101,watchdog_3:9101"
-      - "WD_NODES=avg_joiner_1:9100,count_words_1:9100,filter_q5_1:9100,gateway_1:9100,images_downloader_1:9100,parser_1:9100,parser_2:9100,parser_3:9100,results_q1_1:9100,results_q1_2:9100,results_q2_1:9100,router:9100,split_words_1:9100,sum_q4_1:9100,sum_q5_1:9100,tokenizer_1:9100,top20_joiner_1:9100,top20_reducer_0:9100,top20_reducer_1:9100,words_shared_0:9100,words_shared_1:9100"
+      - "WD_NODES=avg_joiner_1:9100,count_words_1:9100,filter_q5_1:9100,gateway_1:9100,images_downloader_1:9100,parser_1:9100,parser_2:9100,parser_3:9100,results_q1_1:9100,results_q1_2:9100,results_q2_1:9100,router:9100,split_words_1:9100,sum_q4_1:9100,sum_q5_1:9100,tokenizer_1:9100,top20_joiner_1:9100,top20_reducer_1:9100,top20_reducer_2:9100,words_shared_1:9100,words_shared_2:9100"
       - WD_RECONNECT_INTERVAL=1s
       - WD_TCP_KEEPALIVE=5s
       - WD_ELECTION_TIMEOUT=5s
@@ -733,7 +733,7 @@ services:
     environment:
       - WD_ID=2
       - "WD_PEERS=watchdog_1:9101,watchdog_2:9101,watchdog_3:9101"
-      - "WD_NODES=avg_joiner_1:9100,count_words_1:9100,filter_q5_1:9100,gateway_1:9100,images_downloader_1:9100,parser_1:9100,parser_2:9100,parser_3:9100,results_q1_1:9100,results_q1_2:9100,results_q2_1:9100,router:9100,split_words_1:9100,sum_q4_1:9100,sum_q5_1:9100,tokenizer_1:9100,top20_joiner_1:9100,top20_reducer_0:9100,top20_reducer_1:9100,words_shared_0:9100,words_shared_1:9100"
+      - "WD_NODES=avg_joiner_1:9100,count_words_1:9100,filter_q5_1:9100,gateway_1:9100,images_downloader_1:9100,parser_1:9100,parser_2:9100,parser_3:9100,results_q1_1:9100,results_q1_2:9100,results_q2_1:9100,router:9100,split_words_1:9100,sum_q4_1:9100,sum_q5_1:9100,tokenizer_1:9100,top20_joiner_1:9100,top20_reducer_1:9100,top20_reducer_2:9100,words_shared_1:9100,words_shared_2:9100"
       - WD_RECONNECT_INTERVAL=1s
       - WD_TCP_KEEPALIVE=5s
       - WD_ELECTION_TIMEOUT=5s
@@ -766,7 +766,7 @@ services:
     environment:
       - WD_ID=3
       - "WD_PEERS=watchdog_1:9101,watchdog_2:9101,watchdog_3:9101"
-      - "WD_NODES=avg_joiner_1:9100,count_words_1:9100,filter_q5_1:9100,gateway_1:9100,images_downloader_1:9100,parser_1:9100,parser_2:9100,parser_3:9100,results_q1_1:9100,results_q1_2:9100,results_q2_1:9100,router:9100,split_words_1:9100,sum_q4_1:9100,sum_q5_1:9100,tokenizer_1:9100,top20_joiner_1:9100,top20_reducer_0:9100,top20_reducer_1:9100,words_shared_0:9100,words_shared_1:9100"
+      - "WD_NODES=avg_joiner_1:9100,count_words_1:9100,filter_q5_1:9100,gateway_1:9100,images_downloader_1:9100,parser_1:9100,parser_2:9100,parser_3:9100,results_q1_1:9100,results_q1_2:9100,results_q2_1:9100,router:9100,split_words_1:9100,sum_q4_1:9100,sum_q5_1:9100,tokenizer_1:9100,top20_joiner_1:9100,top20_reducer_1:9100,top20_reducer_2:9100,words_shared_1:9100,words_shared_2:9100"
       - WD_RECONNECT_INTERVAL=1s
       - WD_TCP_KEEPALIVE=5s
       - WD_ELECTION_TIMEOUT=5s

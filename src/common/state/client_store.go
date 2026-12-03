@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -47,7 +48,16 @@ func (s *ClientStore[T]) Load(clientID string) (T, bool, error) {
 
 // Drop deletes the persisted state of clientID from disk.
 func (s *ClientStore[T]) Drop(clientID string) error {
-	return removeFile(s.filePath(clientID))
+	path := s.filePath(clientID)
+	err := os.Remove(path)
+	if err == nil {
+		slog.Info("state file deleted", "event", "CLIENT_STATE_DELETED", "client", clientID, "file", filepath.Base(path))
+		return nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 // LoadAll scans the directory and loads all persisted client states, ignoring any
