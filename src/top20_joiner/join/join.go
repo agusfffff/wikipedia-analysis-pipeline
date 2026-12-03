@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
-	"slices"
 	"tp-wikimedia/common/batchlog"
 	"tp-wikimedia/common/binio"
 	"tp-wikimedia/common/messageprotocol/external"
@@ -169,23 +168,7 @@ func (join *Join) finish(clientId string) error {
 }
 
 func (join *Join) sendTop20(clientId string, words map[string]uint32) error {
-	const topSize = 20
-	top := make([]model.Q4Result, 0, topSize+1)
-	for word, count := range words {
-		if len(top) == topSize && isSmaller(top[topSize-1], word, count) {
-			continue
-		}
-		i := slices.IndexFunc(top, func(e model.Q4Result) bool { return !isSmaller(e, word, count) })
-		if i == -1 {
-			i = len(top)
-		}
-
-		top = slices.Insert(top, i, model.Q4Result{Word: word, Count: count})
-
-		if len(top) > topSize {
-			top = top[:topSize]
-		}
-	}
+	top := model.Top(words, 20)
 
 	var payload bytes.Buffer
 	for _, item := range top {
@@ -207,13 +190,6 @@ func (join *Join) sendTop20(clientId string, words map[string]uint32) error {
 		return err
 	}
 	return join.resultsExchange.SendWithKey(*endMsg, clientId)
-}
-
-func isSmaller(a model.Q4Result, bWord string, bCount uint32) bool {
-	if a.Count != bCount {
-		return a.Count > bCount
-	}
-	return a.Word < bWord
 }
 
 func (join *Join) closeAll() {
