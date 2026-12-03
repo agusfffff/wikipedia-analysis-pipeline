@@ -24,11 +24,10 @@ type JoinConfig struct {
 	ReducersAmount  int
 }
 
-// Join is the top20_joiner of a group of clients (the reducers pick it by hash
-// of the client): it gets the local top 20 of every reducer (each one of its
-// own partition of words) and saves it in batchlog with k = the reducer id.
-// once every reducer sent its own, it merges them and sends the top 20 and the
-// end of Q4 of the client to the results.
+// Join: it gets the local top 20 of every reducer and saves it in batchlog
+// with k = the reducer id.
+// once every reducer sent its own, it merges them and sends the top 20 and
+// the end of Q4 of the client to the results.
 // the tops are rebuilt from the log after a restart.
 type Join struct {
 	inputExchange   middleware.Middleware

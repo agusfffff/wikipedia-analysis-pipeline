@@ -27,11 +27,10 @@ type partial struct {
 	N   int64
 }
 
-// Join is the avg_joiner of a group of clients (sum_q5 picks it by hash of
-// the client): it gets the partial of every sum_q5 replica (the sum of words
-// and the articles of its batches) and saves it in batchlog with k = the
-// replica id. once every replica sent its own, it broadcasts the average of
-// the client to the filters.
+// Join: it gets the partial of every sum_q5 replica (the sum of words and the
+// articles of its batches) and saves it in batchlog with k = the replica id.
+// once every replica sent its own, it broadcasts the average of the client
+// to the filters.
 // the partials are rebuilt from the log after a restart.
 type Join struct {
 	inputExchange   middleware.Middleware

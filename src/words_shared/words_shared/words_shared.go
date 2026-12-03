@@ -37,10 +37,10 @@ type WordsSharedConfig struct {
 	StateDir           string
 }
 
-// WordsShared is one partition of Q3: it gets every batch k of Abstract (with
-// the words of its partition, maybe none) and saves it in batchlog. once every
-// parser replica sent its ParsedEOF and all of them arrived, it publishes
-// the words seen in both languages
+// WordsShared: it gets every batch k of Abstract, with the words of its
+// partition (maybe none), and saves it in batchlog.
+// once every parser replica sent its ParsedEOF and all of them arrived, it
+// publishes the words seen in both languages
 type WordsShared struct {
 	partitionID     int
 	partitionsR     int

@@ -37,11 +37,12 @@ type client struct {
 	hasAverage bool
 }
 
-// AvgFilter is one replica of filter_q5: it gets the batches k of 2021
-// articles with shard.Replica(k, FilterQuantity) == its id and saves each one
-// in batchlog. once every parser replica sent its ParsedEOF, all of the
-// batches arrived and the average of the client is here, it publishes the
-// articles above the average to the client
+// AvgFilter: it gets batches k of articles from 2021 on, with the word count
+// of each one, and saves each one in batchlog. it also gets the average of
+// the client from avg_joiner.
+// once every parser replica sent its ParsedEOF, all of the batches arrived
+// and the average is here, it publishes the articles above the average to
+// the client
 type AvgFilter struct {
 	id               int
 	replicas         int // replicas of this stage

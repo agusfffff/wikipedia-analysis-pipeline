@@ -34,8 +34,8 @@ type partial struct {
 	wordsCount map[string]uint32
 }
 
-// Reducer is one partition of Q4: it gets every batch k of Abstract (the
-// counts of the words of its partition) and saves it in batchlog.
+// Reducer: it gets every batch k of Abstract, with the counts of the words of
+// its partition, and saves it in batchlog.
 // once every parser replica sent its ParsedEOF and all of the batches arrived,
 // it sends its local top 20 to the join of the client.
 // the counts are rebuilt from the last snapshot and the log after it.

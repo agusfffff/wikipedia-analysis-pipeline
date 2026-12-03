@@ -23,6 +23,11 @@ type SplitWordsConfig struct {
 	PartitionsR        int
 }
 
+// SplitWords is stateless. it gets every batch k of words of the tokenizer and
+// keeps the en/fr ones, each with the languages it was seen in. a word goes to
+// the words_shared partition picked by hash of the word and the client.
+// every partition gets its part of the batch with the same k, maybe empty.
+
 type SplitWords struct {
 	id                 int
 	partitionsR        int
