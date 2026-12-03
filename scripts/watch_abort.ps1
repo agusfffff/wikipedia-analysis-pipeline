@@ -9,7 +9,7 @@
 param(
     [double]$Interval = 1,
     [switch]$Once,
-    [int]$MaxEvents = 30
+    [int]$MaxEvents = 45
 )
 
 $esc = [char]27
@@ -533,6 +533,25 @@ function Render-Frame {
                 }
                 [void]$sb.AppendLine("$row$esc[K")
             }
+
+            # TOTAL row per client
+            [void]$sb.AppendLine("${DIM}$rule${RST}$esc[K")
+            $totRow = "${BOLD}" + ('TOTAL'.PadRight($stageW)) + "${RST}"
+            foreach ($cid in $orderedClients) {
+                $sum = 0
+                foreach ($st in $STATEFUL_STAGES) {
+                    if ($counts[$st].ContainsKey($cid)) { $sum += $counts[$st][$cid] }
+                }
+                $isAborted = $script:AbortedSet.Contains($cid)
+                $lbl = if ($sum -eq 1) { '1 file' } else { "$sum files" }
+                if ($sum -eq 0) {
+                    $tColor = if ($isAborted) { "${BOLD}${CYN}" } else { "${BOLD}${GRN}" }
+                } else {
+                    $tColor = if ($isAborted) { "${BOLD}${YEL}" } else { "${BOLD}${WHT}" }
+                }
+                $totRow += " ${DIM}|${RST} ${tColor}$($lbl.PadRight($colW))${RST}"
+            }
+            [void]$sb.AppendLine("$totRow$esc[K")
         }
 
         [void]$sb.AppendLine("$esc[K")
@@ -597,8 +616,17 @@ function Render-Frame {
                 $sorted = @($grouped.Values | Sort-Object @{Expression={
                     if ($script:ClientAlias.ContainsKey($_.ClientId)) { $script:ClientAlias[$_.ClientId] } else { "zzz_$($_.ClientId)" }
                 }}, @{Expression={$_.StageRank}}, @{Expression={$evPriority[$_.Event]}}, Time | Select-Object -First $MaxEvents)
+                $prevClient = ''
                 foreach ($ev in $sorted) {
                     $alias = if ($script:ClientAlias.ContainsKey($ev.ClientId)) { $script:ClientAlias[$ev.ClientId] } else { Short-ClientId -Cid $ev.ClientId }
+                    if ($ev.ClientId -ne $prevClient) {
+                        if ($prevClient -ne '') {
+                            [void]$sb.AppendLine("$esc[K")
+                        }
+                        $hdrTag = if ($script:AbortedSet.Contains($ev.ClientId)) { "${BOLD}${RED}$alias (ABORTED)${RST}" } else { "${BOLD}${GRN}$alias (EOF)${RST}" }
+                        [void]$sb.AppendLine("${DIM}--${RST} $hdrTag ${DIM}--${RST}$esc[K")
+                        $prevClient = $ev.ClientId
+                    }
                     $stagePad = $ev.Stage.PadRight(18)
                     $tsPad = $ev.Time.PadRight(12)
                     $nNodes = $ev.Nodes.Count
@@ -606,31 +634,31 @@ function Render-Frame {
                     switch ($ev.Event) {
                         'CLIENT_ABORT_STARTED' {
                             $badge = "${BOLD}${RED}[ABORT  ]${RST}"
-                            $detail = "$nLabel -> $($ev.Targets)  (client=$alias)"
+                            $detail = "$nLabel -> $($ev.Targets)"
                             $dColor = $RED
                         }
                         'CLIENT_ABORT_PROPAGATED' {
                             $badge = "${YEL}[PROPAG ]${RST}"
-                            $detail = "$nLabel -> $($ev.Targets)  (client=$alias)"
+                            $detail = "$nLabel -> $($ev.Targets)"
                             $dColor = $YEL
                         }
                         'CLIENT_ABORT_APPLIED' {
                             $badge = "${MAG}[APPLIED]${RST}"
-                            $detail = "$nLabel dropped state  (client=$alias)"
+                            $detail = "$nLabel dropped state"
                             $dColor = $MAG
                         }
                         'CLIENT_STATE_DELETED' {
                             $isAbortedEv = $script:AbortedSet.Contains($ev.ClientId)
                             $nFiles = $ev.Files.Count
                             $fLabel = if ($nFiles -eq 1) { "(1 file) " } else { "($nFiles files)" }
-                            $shortFile = if ($ev.SampleFile.Length -gt 28) { $ev.SampleFile.Substring(0, 25) + '...' } else { $ev.SampleFile }
+                            $shortFile = if ($ev.SampleFile.Length -gt 44) { $ev.SampleFile.Substring(0, 41) + '...' } else { $ev.SampleFile }
                             if ($isAbortedEv) {
                                 $badge = "${CYN}[DELETED]${RST}"
-                                $detail = "$fLabel rm $shortFile  (client=$alias)"
+                                $detail = "$fLabel rm $shortFile"
                                 $dColor = $CYN
                             } else {
                                 $badge = "${GRN}[EOF-DEL]${RST}"
-                                $detail = "$fLabel rm $shortFile  (client=$alias)"
+                                $detail = "$fLabel rm $shortFile"
                                 $dColor = $GRN
                             }
                         }

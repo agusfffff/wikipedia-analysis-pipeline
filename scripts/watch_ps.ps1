@@ -73,6 +73,9 @@ function Split-ContainerName {
 function Get-StatusStyle {
     param([string]$Status)
 
+    if ($Status -match '^Exited \(0\)') {
+        return @{ Color = $CYN; Tag = 'DONE '; Kind = 'done' }
+    }
     if ($Status -match '^(Exited|Dead|Removal)' -or $Status -match 'unhealthy') {
         return @{ Color = $RED; Tag = 'DOWN '; Kind = 'down' }
     }
@@ -272,6 +275,9 @@ function Render-Frame {
                     $shortStatus = "$uptime (follower -> #$($wd.LeaderId))"
                 }
             }
+        } elseif ($meta.Cluster -eq 'chaos_monkey' -and ($st.Kind -eq 'up' -or $st.Kind -eq 'new')) {
+            $st = @{ Color = "${BOLD}${YEL}"; Tag = 'CHAOS'; Kind = $st.Kind }
+            $shortStatus = (Format-CompactUptime -Status $status) + ' (active)'
         }
 
         $items += [PSCustomObject]@{
@@ -294,6 +300,7 @@ function Render-Frame {
     $nNew   = @($items | Where-Object { $_.Kind -eq 'new' }).Count
     $nAwait = @($items | Where-Object { $_.Kind -eq 'await' }).Count
     $nInit  = @($items | Where-Object { $_.Kind -eq 'init' }).Count
+    $nDone  = @($items | Where-Object { $_.Kind -eq 'done' }).Count
     $nDown  = @($items | Where-Object { $_.Kind -eq 'down' }).Count
 
     try {
@@ -402,7 +409,8 @@ function Render-Frame {
     if (-not $Once) {
         [void]$sb.Append("$esc[H")
     }
-    [void]$sb.AppendLine("${BOLD}containers${RST}  ${DIM}$now${RST}  |  total: ${BOLD}$total${RST}  ${GRN}up: $nUp${RST}  ${CYN}new: $nNew${RST}  ${BLU}await: $nAwait${RST}  ${YEL}init: $nInit${RST}  ${RED}down: $nDown${RST}$wdBadge  ${DIM}(ctrl+c)${RST}$esc[K")
+    $doneSeg = if ($nDone -gt 0) { "  ${CYN}done: $nDone${RST}" } else { '' }
+    [void]$sb.AppendLine("${BOLD}containers${RST}  ${DIM}$now${RST}  |  total: ${BOLD}$total${RST}  ${GRN}up: $nUp${RST}  ${CYN}new: $nNew${RST}  ${BLU}await: $nAwait${RST}  ${YEL}init: $nInit${RST}$doneSeg  ${RED}down: $nDown${RST}$wdBadge  ${DIM}(ctrl+c)${RST}$esc[K")
     [void]$sb.AppendLine("${DIM}$sep${RST}$esc[K")
 
     if ($total -eq 0) {
