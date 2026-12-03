@@ -1,6 +1,7 @@
 package join
 
 import (
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"sync"
@@ -168,9 +169,6 @@ func TestJoinIgnoresAPartialAfterSendingTheAverage(t *testing.T) {
 	if _, ok := join.clientPartials["c1"]; ok {
 		t.Error("c1 kept in memory after its average")
 	}
-	if saved, _ := join.partialsStore.LoadAll(); len(saved) != 0 {
-		t.Errorf("saved partials = %v, want none", saved)
-	}
 }
 
 // with one sum_q5 replica the repeated partial would complete the client again
@@ -183,23 +181,6 @@ func TestJoinSendsTheAverageOnceWithOneSum(t *testing.T) {
 
 	if sent := filters.GetSent(); len(sent) != 1 {
 		t.Errorf("sent %d averages, want 1", len(sent))
-	}
-}
-
-// the finished clients survive a restart
-func TestJoinIgnoresAPartialOfAFinishedClientAfterARestart(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
-	handle(t, newJoin(t, 2, middlewaretest.New(), middlewaretest.New()), q5Partial(t, "c1", 1, 10, 2), q5Partial(t, "c1", 2, 20, 3))
-
-	filters := middlewaretest.New()
-	join := newJoin(t, 2, middlewaretest.New(), filters)
-	handle(t, join, q5Partial(t, "c1", 1, 10, 2))
-
-	if sent := filters.GetSent(); len(sent) != 0 {
-		t.Errorf("sent %d averages after the restart, want 0", len(sent))
-	}
-	if saved, _ := join.partialsStore.LoadAll(); len(saved) != 0 {
-		t.Errorf("saved partials = %v, want none", saved)
 	}
 }
 
@@ -224,42 +205,20 @@ func TestJoinAbortDropsTheClientWithoutForwardingIt(t *testing.T) {
 	if sent := filters.GetSent(); len(sent) != 0 {
 		t.Errorf("sent %d messages to the filters, want 0", len(sent))
 	}
-	if saved, _ := join.partialsStore.LoadAll(); len(saved) != 0 {
-		t.Errorf("saved partials = %v, want none", saved)
-	}
-}
-
-// died after the tombstone but before dropping the partials: the next start
-// drops them instead of keeping them forever
-func TestJoinDropsThePartialsLeftByAFinishedClientOnStart(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
-	first := newJoin(t, 2, middlewaretest.New(), middlewaretest.New())
-	handle(t, first, q5Partial(t, "c1", 1, 10, 2))
-	if err := first.finished.AddPersisted("c1"); err != nil {
-		t.Fatal(err)
-	}
-
-	join := newJoin(t, 2, middlewaretest.New(), middlewaretest.New())
-
 	if _, ok := join.clientPartials["c1"]; ok {
-		t.Error("c1 loaded although it is finished")
-	}
-	if saved, _ := join.partialsStore.LoadAll(); len(saved) != 0 {
-		t.Errorf("saved partials = %v, want none", saved)
+		t.Error("c1 kept in memory after its abort")
 	}
 }
 
-// a partial that could not be saved is requeued, and saved when it comes again
+// a partial that could not be saved is requeued, and counted when it comes again
 func TestJoinRequeuesAPartialItCouldNotSave(t *testing.T) {
 	base := t.TempDir()
 	t.Setenv("STATE_DIR", base)
-	join := newJoin(t, 2, middlewaretest.New(), middlewaretest.New())
-	// a file where the partials dir goes: saving fails
-	blocker := filepath.Join(base, "avg_joiner_1", "partials")
-	if err := os.MkdirAll(filepath.Dir(blocker), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(blocker, nil, 0o644); err != nil {
+	filters := middlewaretest.New()
+	join := newJoin(t, 2, middlewaretest.New(), filters)
+	// a dir where the log of c1 goes: saving fails
+	blocker := filepath.Join(base, "avg_joiner_1", "client_record_"+hex.EncodeToString([]byte("c1"))+".bin")
+	if err := os.MkdirAll(blocker, 0o755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -272,31 +231,39 @@ func TestJoinRequeuesAPartialItCouldNotSave(t *testing.T) {
 	if err := os.Remove(blocker); err != nil {
 		t.Fatal(err)
 	}
-	handle(t, join, q5Partial(t, "c1", 1, 10, 2))
+	handle(t, join, q5Partial(t, "c1", 1, 10, 2), q5Partial(t, "c1", 2, 20, 3))
 
-	saved, _ := join.partialsStore.LoadAll()
-	if p, ok := saved["c1"]; !ok || !p.Replicas[1] || p.Sum != 10 || p.N != 2 {
-		t.Errorf("saved partials = %v, want c1 with replica 1, sum 10 and n 2", saved)
+	assertAverage(t, filters, "c1", 6)
+}
+
+func assertAverage(t *testing.T, filters *middlewaretest.FakeMiddleware, clientId string, want float64) {
+	t.Helper()
+	sent := filters.GetSent()
+	if len(sent) != 1 {
+		t.Fatalf("sent %d averages, want 1", len(sent))
+	}
+	gotClient, got, err := inner.DeserializeAverageBroadcast(&sent[0].Msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotClient != clientId || got != want {
+		t.Errorf("sent %s=%v, want %s=%v", gotClient, got, clientId, want)
 	}
 }
 
 // a node that cannot read its state does not start, instead of forgetting its clients
 func TestNewJoinFailsWhenItCannotReadItsState(t *testing.T) {
-	for _, file := range []string{"finished_clients.bin", filepath.Join("partials", "state_6331.bin")} {
-		t.Run(file, func(t *testing.T) {
-			base := t.TempDir()
-			t.Setenv("STATE_DIR", base)
-			path := filepath.Join(base, "avg_joiner_1", file)
-			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(path, []byte{1}, 0o644); err != nil {
-				t.Fatal(err)
-			}
+	base := t.TempDir()
+	t.Setenv("STATE_DIR", base)
+	path := filepath.Join(base, "avg_joiner_1", "finished.bin")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte{1}, 0o644); err != nil {
+		t.Fatal(err)
+	}
 
-			if _, err := NewJoin(JoinConfig{Id: 1, SumQuantity: 2}, middlewaretest.New(), middlewaretest.New()); err == nil {
-				t.Error("NewJoin started with a corrupt state file")
-			}
-		})
+	if _, err := NewJoin(JoinConfig{Id: 1, SumQuantity: 2}, middlewaretest.New(), middlewaretest.New()); err == nil {
+		t.Error("NewJoin started with a corrupt state file")
 	}
 }
