@@ -27,6 +27,7 @@ import sys
 import yaml
 
 DEFAULTS = {
+    "ROUTER_QUANTITY": 1,
     "GATEWAY_QUANTITY": 3,
     "PARSER_QUANTITY": 3,
     "RESULTS_Q1_QUANTITY": 3,
@@ -171,7 +172,7 @@ def node(name, env, ports=None, depends_on_rabbit=True, healthcheck=True):
     return service
 
 
-def watchdogs(cfg, monitored):
+def watchdogs(cfg, monitored, routers):
     """Three fixed bully-election replicas (M1: the count is not
     configurable). They monitor every worker/gateway/router over UDP pongs
     (port 9100) and reach each other over distri_net on port 9101; the leader
@@ -212,7 +213,7 @@ def watchdogs(cfg, monitored):
         service = node("watchdog", env, ports=None, depends_on_rabbit=False, healthcheck=True)
         service["container_name"] = f"watchdog_{i}"
         service["volumes"] = ["/var/run/docker.sock:/var/run/docker.sock"]
-        service["depends_on"] = {"router": {"condition": "service_healthy"}}
+        service["depends_on"] = {r: {"condition": "service_healthy"} for r in routers}
         services[f"watchdog_{i}"] = service
     return services
 
@@ -233,15 +234,14 @@ def rabbitmq():
     }
 
 
-def router(gateway_addrs):
-    return {
+def router(replica_id, gateway_addrs, build_image=False):
+    name = f"router_{replica_id}"
+    service = {
         **go_service("router"),
-        "build": {"context": "./src"},
-        "pull_policy": "missing",
-        "container_name": "router",
-        "ports": ["8000:8000"],
+        "container_name": name,
         "environment": [
             "ROUTER_PORT=8000",
+            f"REPLICA_ID={replica_id}",
             f"GATEWAY_HOSTS={','.join(gateway_addrs)}",
             "STATE_DIR=/var/lib/tp-state",
         ],
@@ -249,6 +249,11 @@ def router(gateway_addrs):
         "healthcheck": ready_healthcheck(),
         "networks": [NETWORK],
     }
+    if build_image:
+        service["build"] = {"context": "./src"}
+        service["pull_policy"] = "missing"
+        service["ports"] = ["8000:8000"]
+    return service
 
 
 def build_services(cfg):
@@ -269,7 +274,10 @@ def build_services(cfg):
             "CONTROL_EXCHANGE=gateway_control",
             f"PARSER_QUANTITY={cfg['PARSER_QUANTITY']}",
         ])
-    services["router"] = router(gateway_addrs)
+
+    routers = [f"router_{i}" for i in range(1, cfg["ROUTER_QUANTITY"] + 1)]
+    for i, name in enumerate(routers, start=1):
+        services[name] = router(i, gateway_addrs, build_image=(i == 1))
 
     for i in range(1, cfg["PARSER_QUANTITY"] + 1):
         services[f"parser_{i}"] = node("parser", RABBIT_ENV + [
@@ -431,18 +439,26 @@ def build_services(cfg):
             "LOG_LEVEL=info",
         ])
 
-    # startup chain: nodes -> gateways -> router -> clients. A gateway starts
+    # startup chain: nodes -> gateways -> routers -> clients. A gateway starts
     # only once every node is healthy (ready to consume), so no client can
     # send data before the pipeline is up.
     healthy = {"condition": "service_healthy"}
-    nodes = [n for n in services if n not in gateways and n != "router"]
+    nodes = [n for n in services if n not in gateways and n not in routers]
     for name in gateways:
         services[name]["depends_on"] = {n: dict(healthy) for n in nodes}
-    services["router"]["depends_on"] = {name: dict(healthy) for name in gateways}
+    for rname in routers:
+        services[rname]["depends_on"] = {name: dict(healthy) for name in gateways}
+    router_hosts = ",".join(f"{rname}:8000" for rname in routers)
+    router_and_wd_deps = {
+        **{rname: dict(healthy) for rname in routers},
+        "watchdog_1": dict(healthy),
+        "watchdog_2": dict(healthy),
+        "watchdog_3": dict(healthy),
+    }
     for i in range(1, cfg["CLIENT_QUANTITY"] + 1):
         data_dir = cfg.get(f"CLIENT_{i}_DATA_DIR") or cfg["CLIENT_DATA_DIR"]
         client = node("client", [
-            "ROUTER_HOST=router",
+            f"ROUTER_HOST={router_hosts}",
             "ROUTER_PORT=8000",
             f"DATA_DIR={data_dir}",
             "OUTPUT_DIR=/output",
@@ -451,12 +467,7 @@ def build_services(cfg):
         # each client gets its own output directory so their CSVs never collide
         client["container_name"] = f"client_{i}"
         client["volumes"] = ["./datasets:/data:ro", f"./output/client_{i}:/output:rw"]
-        client["depends_on"] = {
-            "router": dict(healthy),
-            "watchdog_1": dict(healthy),
-            "watchdog_2": dict(healthy),
-            "watchdog_3": dict(healthy),
-        }
+        client["depends_on"] = dict(router_and_wd_deps)
         services[f"client_{i}"] = client
 
     if cfg["CHAOS_MONKEY_QUANTITY"] >= 1:
@@ -480,15 +491,10 @@ def build_services(cfg):
         )
         chaos["container_name"] = "chaos_monkey"
         chaos["volumes"] = ["/var/run/docker.sock:/var/run/docker.sock"]
-        chaos["depends_on"] = {
-            "router": dict(healthy),
-            "watchdog_1": dict(healthy),
-            "watchdog_2": dict(healthy),
-            "watchdog_3": dict(healthy),
-        }
+        chaos["depends_on"] = dict(router_and_wd_deps)
         services["chaos_monkey"] = chaos
 
-    # monitored targets: every worker plus the router, with stable container
+    # monitored targets: every worker plus the routers, with stable container
     # names (the watchdog restarts them by name). rabbitmq, clients and the
     # chaos monkey are not monitored, and no target mounts the Docker socket.
     excluded = {"rabbitmq", "chaos_monkey"}
@@ -506,7 +512,7 @@ def build_services(cfg):
         if cfg.get("DUP_INJECT_RATE"):
             services[name]["environment"].append(f"DUP_INJECT_RATE={cfg['DUP_INJECT_RATE']}")
 
-    services.update(watchdogs(cfg, monitored))
+    services.update(watchdogs(cfg, monitored, routers))
 
     return services
 

@@ -32,6 +32,7 @@ services:
       - PARSER_QUANTITY=3
       - WD_NODE_ID=gateway_1
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -140,6 +141,7 @@ services:
       - PARSER_QUANTITY=3
       - WD_NODE_ID=gateway_2
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -248,6 +250,7 @@ services:
       - PARSER_QUANTITY=3
       - WD_NODE_ID=gateway_3
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -340,21 +343,79 @@ services:
       - distri_net
     container_name: gateway_3
 
-  router:
+  router_1:
     image: tp-wikimedia
     pull_policy: missing
     entrypoint: ["/app/router"]
-    build:
-      context: ./src
-    container_name: router
-    ports:
-      - "8000:8000"
+    container_name: router_1
     environment:
       - ROUTER_PORT=8000
+      - REPLICA_ID=1
       - "GATEWAY_HOSTS=gateway_1:8001,gateway_2:8002,gateway_3:8003"
       - STATE_DIR=/var/lib/tp-state
-      - WD_NODE_ID=router
+      - WD_NODE_ID=router_1
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
+    depends_on:
+      gateway_1:
+        condition: service_healthy
+      gateway_2:
+        condition: service_healthy
+      gateway_3:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+    build:
+      context: ./src
+    ports:
+      - "8000:8000"
+
+  router_2:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/router"]
+    container_name: router_2
+    environment:
+      - ROUTER_PORT=8000
+      - REPLICA_ID=2
+      - "GATEWAY_HOSTS=gateway_1:8001,gateway_2:8002,gateway_3:8003"
+      - STATE_DIR=/var/lib/tp-state
+      - WD_NODE_ID=router_2
+      - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
+    depends_on:
+      gateway_1:
+        condition: service_healthy
+      gateway_2:
+        condition: service_healthy
+      gateway_3:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 60
+    networks:
+      - distri_net
+
+  router_3:
+    image: tp-wikimedia
+    pull_policy: never
+    entrypoint: ["/app/router"]
+    container_name: router_3
+    environment:
+      - ROUTER_PORT=8000
+      - REPLICA_ID=3
+      - "GATEWAY_HOSTS=gateway_1:8001,gateway_2:8002,gateway_3:8003"
+      - STATE_DIR=/var/lib/tp-state
+      - WD_NODE_ID=router_3
+      - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       gateway_1:
         condition: service_healthy
@@ -397,6 +458,7 @@ services:
       - REPLICA_ID=1
       - WD_NODE_ID=parser_1
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -436,6 +498,7 @@ services:
       - REPLICA_ID=2
       - WD_NODE_ID=parser_2
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -475,6 +538,7 @@ services:
       - REPLICA_ID=3
       - WD_NODE_ID=parser_3
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -502,6 +566,7 @@ services:
       - REPLICA_ID=1
       - WD_NODE_ID=results_q1_1
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -529,6 +594,7 @@ services:
       - REPLICA_ID=2
       - WD_NODE_ID=results_q1_2
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -556,6 +622,7 @@ services:
       - REPLICA_ID=3
       - WD_NODE_ID=results_q1_3
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -586,6 +653,7 @@ services:
       - REPLICA_ID=1
       - WD_NODE_ID=tokenizer_1
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -616,6 +684,7 @@ services:
       - REPLICA_ID=2
       - WD_NODE_ID=tokenizer_2
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -646,6 +715,7 @@ services:
       - REPLICA_ID=3
       - WD_NODE_ID=tokenizer_3
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -676,6 +746,7 @@ services:
       - MOCK_IMAGE_DOWNLOAD=true
       - WD_NODE_ID=images_downloader_1
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -706,6 +777,7 @@ services:
       - MOCK_IMAGE_DOWNLOAD=true
       - WD_NODE_ID=images_downloader_2
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -736,6 +808,7 @@ services:
       - MOCK_IMAGE_DOWNLOAD=true
       - WD_NODE_ID=images_downloader_3
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -763,6 +836,7 @@ services:
       - REPLICA_ID=1
       - WD_NODE_ID=results_q2_1
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -790,6 +864,7 @@ services:
       - REPLICA_ID=2
       - WD_NODE_ID=results_q2_2
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -817,6 +892,7 @@ services:
       - REPLICA_ID=3
       - WD_NODE_ID=results_q2_3
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -844,6 +920,7 @@ services:
       - REPLICA_ID=1
       - WD_NODE_ID=split_words_1
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -871,6 +948,7 @@ services:
       - REPLICA_ID=2
       - WD_NODE_ID=split_words_2
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -898,6 +976,7 @@ services:
       - REPLICA_ID=3
       - WD_NODE_ID=split_words_3
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -927,6 +1006,7 @@ services:
       - RESULTS_EXCHANGE=results
       - WD_NODE_ID=words_shared_1
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -956,6 +1036,7 @@ services:
       - RESULTS_EXCHANGE=results
       - WD_NODE_ID=words_shared_2
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -986,6 +1067,7 @@ services:
       - LOG_LEVEL=info
       - WD_NODE_ID=sum_q4_1
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1016,6 +1098,7 @@ services:
       - LOG_LEVEL=info
       - WD_NODE_ID=sum_q4_2
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1046,6 +1129,7 @@ services:
       - LOG_LEVEL=info
       - WD_NODE_ID=sum_q4_3
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1074,6 +1158,7 @@ services:
       - LOG_LEVEL=info
       - WD_NODE_ID=top20_reducer_1
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1102,6 +1187,7 @@ services:
       - LOG_LEVEL=info
       - WD_NODE_ID=top20_reducer_2
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1129,6 +1215,7 @@ services:
       - LOG_LEVEL=info
       - WD_NODE_ID=top20_joiner_1
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1156,6 +1243,7 @@ services:
       - LOG_LEVEL=info
       - WD_NODE_ID=top20_joiner_2
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1183,6 +1271,7 @@ services:
       - LOG_LEVEL=info
       - WD_NODE_ID=top20_joiner_3
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1215,6 +1304,7 @@ services:
       - LOG_LEVEL=info
       - WD_NODE_ID=count_words_1
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1247,6 +1337,7 @@ services:
       - LOG_LEVEL=info
       - WD_NODE_ID=count_words_2
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1279,6 +1370,7 @@ services:
       - LOG_LEVEL=info
       - WD_NODE_ID=count_words_3
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1308,6 +1400,7 @@ services:
       - REPLICA_ID=1
       - WD_NODE_ID=sum_q5_1
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1337,6 +1430,7 @@ services:
       - REPLICA_ID=2
       - WD_NODE_ID=sum_q5_2
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1366,6 +1460,7 @@ services:
       - REPLICA_ID=3
       - WD_NODE_ID=sum_q5_3
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1393,6 +1488,7 @@ services:
       - REPLICA_ID=1
       - WD_NODE_ID=avg_joiner_1
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1420,6 +1516,7 @@ services:
       - REPLICA_ID=2
       - WD_NODE_ID=avg_joiner_2
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1447,6 +1544,7 @@ services:
       - REPLICA_ID=3
       - WD_NODE_ID=avg_joiner_3
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1476,6 +1574,7 @@ services:
       - LOG_LEVEL=info
       - WD_NODE_ID=filter_q5_1
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1505,6 +1604,7 @@ services:
       - LOG_LEVEL=info
       - WD_NODE_ID=filter_q5_2
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1534,6 +1634,7 @@ services:
       - LOG_LEVEL=info
       - WD_NODE_ID=filter_q5_3
       - WD_PONG_PORT=9100
+      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1551,9 +1652,9 @@ services:
     pull_policy: never
     entrypoint: ["/app/client"]
     environment:
-      - ROUTER_HOST=router
+      - "ROUTER_HOST=router_1:8000,router_2:8000,router_3:8000"
       - ROUTER_PORT=8000
-      - DATA_DIR=/data/full_p1
+      - DATA_DIR=/data/_demo_subset_50
       - OUTPUT_DIR=/output
       - BATCH_SIZE=500
     networks:
@@ -1563,13 +1664,17 @@ services:
       - "./datasets:/data:ro"
       - "./output/client_1:/output:rw"
     depends_on:
-      router:
+      router_1: &id001
         condition: service_healthy
-      watchdog_1:
+      router_2: &id002
         condition: service_healthy
-      watchdog_2:
+      router_3: &id003
         condition: service_healthy
-      watchdog_3:
+      watchdog_1: &id004
+        condition: service_healthy
+      watchdog_2: &id005
+        condition: service_healthy
+      watchdog_3: &id006
         condition: service_healthy
 
   client_2:
@@ -1577,9 +1682,9 @@ services:
     pull_policy: never
     entrypoint: ["/app/client"]
     environment:
-      - ROUTER_HOST=router
+      - "ROUTER_HOST=router_1:8000,router_2:8000,router_3:8000"
       - ROUTER_PORT=8000
-      - DATA_DIR=/data/full_p2
+      - DATA_DIR=/data/_demo_subset_50
       - OUTPUT_DIR=/output
       - BATCH_SIZE=500
     networks:
@@ -1589,23 +1694,21 @@ services:
       - "./datasets:/data:ro"
       - "./output/client_2:/output:rw"
     depends_on:
-      router:
-        condition: service_healthy
-      watchdog_1:
-        condition: service_healthy
-      watchdog_2:
-        condition: service_healthy
-      watchdog_3:
-        condition: service_healthy
+      router_1: *id001
+      router_2: *id002
+      router_3: *id003
+      watchdog_1: *id004
+      watchdog_2: *id005
+      watchdog_3: *id006
 
   client_3:
     image: tp-wikimedia
     pull_policy: never
     entrypoint: ["/app/client"]
     environment:
-      - ROUTER_HOST=router
+      - "ROUTER_HOST=router_1:8000,router_2:8000,router_3:8000"
       - ROUTER_PORT=8000
-      - DATA_DIR=/data/full_p3
+      - DATA_DIR=/data/_demo_subset_50
       - OUTPUT_DIR=/output
       - BATCH_SIZE=500
     networks:
@@ -1615,14 +1718,12 @@ services:
       - "./datasets:/data:ro"
       - "./output/client_3:/output:rw"
     depends_on:
-      router:
-        condition: service_healthy
-      watchdog_1:
-        condition: service_healthy
-      watchdog_2:
-        condition: service_healthy
-      watchdog_3:
-        condition: service_healthy
+      router_1: *id001
+      router_2: *id002
+      router_3: *id003
+      watchdog_1: *id004
+      watchdog_2: *id005
+      watchdog_3: *id006
 
   chaos_monkey:
     image: tp-wikimedia
@@ -1647,14 +1748,12 @@ services:
     volumes:
       - "/var/run/docker.sock:/var/run/docker.sock"
     depends_on:
-      router:
-        condition: service_healthy
-      watchdog_1:
-        condition: service_healthy
-      watchdog_2:
-        condition: service_healthy
-      watchdog_3:
-        condition: service_healthy
+      router_1: *id001
+      router_2: *id002
+      router_3: *id003
+      watchdog_1: *id004
+      watchdog_2: *id005
+      watchdog_3: *id006
 
   watchdog_1:
     image: tp-wikimedia
@@ -1663,7 +1762,7 @@ services:
     environment:
       - WD_ID=1
       - "WD_PEERS=watchdog_1:9101,watchdog_2:9101,watchdog_3:9101"
-      - "WD_NODES=avg_joiner_1:9100,avg_joiner_2:9100,avg_joiner_3:9100,count_words_1:9100,count_words_2:9100,count_words_3:9100,filter_q5_1:9100,filter_q5_2:9100,filter_q5_3:9100,gateway_1:9100,gateway_2:9100,gateway_3:9100,images_downloader_1:9100,images_downloader_2:9100,images_downloader_3:9100,parser_1:9100,parser_2:9100,parser_3:9100,results_q1_1:9100,results_q1_2:9100,results_q1_3:9100,results_q2_1:9100,results_q2_2:9100,results_q2_3:9100,router:9100,split_words_1:9100,split_words_2:9100,split_words_3:9100,sum_q4_1:9100,sum_q4_2:9100,sum_q4_3:9100,sum_q5_1:9100,sum_q5_2:9100,sum_q5_3:9100,tokenizer_1:9100,tokenizer_2:9100,tokenizer_3:9100,top20_joiner_1:9100,top20_joiner_2:9100,top20_joiner_3:9100,top20_reducer_1:9100,top20_reducer_2:9100,words_shared_1:9100,words_shared_2:9100"
+      - "WD_NODES=avg_joiner_1:9100,avg_joiner_2:9100,avg_joiner_3:9100,count_words_1:9100,count_words_2:9100,count_words_3:9100,filter_q5_1:9100,filter_q5_2:9100,filter_q5_3:9100,gateway_1:9100,gateway_2:9100,gateway_3:9100,images_downloader_1:9100,images_downloader_2:9100,images_downloader_3:9100,parser_1:9100,parser_2:9100,parser_3:9100,results_q1_1:9100,results_q1_2:9100,results_q1_3:9100,results_q2_1:9100,results_q2_2:9100,results_q2_3:9100,router_1:9100,router_2:9100,router_3:9100,split_words_1:9100,split_words_2:9100,split_words_3:9100,sum_q4_1:9100,sum_q4_2:9100,sum_q4_3:9100,sum_q5_1:9100,sum_q5_2:9100,sum_q5_3:9100,tokenizer_1:9100,tokenizer_2:9100,tokenizer_3:9100,top20_joiner_1:9100,top20_joiner_2:9100,top20_joiner_3:9100,top20_reducer_1:9100,top20_reducer_2:9100,words_shared_1:9100,words_shared_2:9100"
       - WD_RECONNECT_INTERVAL=1s
       - WD_TCP_KEEPALIVE=5s
       - WD_ELECTION_TIMEOUT=5s
@@ -1690,7 +1789,11 @@ services:
     volumes:
       - "/var/run/docker.sock:/var/run/docker.sock"
     depends_on:
-      router:
+      router_1:
+        condition: service_healthy
+      router_2:
+        condition: service_healthy
+      router_3:
         condition: service_healthy
 
   watchdog_2:
@@ -1700,7 +1803,7 @@ services:
     environment:
       - WD_ID=2
       - "WD_PEERS=watchdog_1:9101,watchdog_2:9101,watchdog_3:9101"
-      - "WD_NODES=avg_joiner_1:9100,avg_joiner_2:9100,avg_joiner_3:9100,count_words_1:9100,count_words_2:9100,count_words_3:9100,filter_q5_1:9100,filter_q5_2:9100,filter_q5_3:9100,gateway_1:9100,gateway_2:9100,gateway_3:9100,images_downloader_1:9100,images_downloader_2:9100,images_downloader_3:9100,parser_1:9100,parser_2:9100,parser_3:9100,results_q1_1:9100,results_q1_2:9100,results_q1_3:9100,results_q2_1:9100,results_q2_2:9100,results_q2_3:9100,router:9100,split_words_1:9100,split_words_2:9100,split_words_3:9100,sum_q4_1:9100,sum_q4_2:9100,sum_q4_3:9100,sum_q5_1:9100,sum_q5_2:9100,sum_q5_3:9100,tokenizer_1:9100,tokenizer_2:9100,tokenizer_3:9100,top20_joiner_1:9100,top20_joiner_2:9100,top20_joiner_3:9100,top20_reducer_1:9100,top20_reducer_2:9100,words_shared_1:9100,words_shared_2:9100"
+      - "WD_NODES=avg_joiner_1:9100,avg_joiner_2:9100,avg_joiner_3:9100,count_words_1:9100,count_words_2:9100,count_words_3:9100,filter_q5_1:9100,filter_q5_2:9100,filter_q5_3:9100,gateway_1:9100,gateway_2:9100,gateway_3:9100,images_downloader_1:9100,images_downloader_2:9100,images_downloader_3:9100,parser_1:9100,parser_2:9100,parser_3:9100,results_q1_1:9100,results_q1_2:9100,results_q1_3:9100,results_q2_1:9100,results_q2_2:9100,results_q2_3:9100,router_1:9100,router_2:9100,router_3:9100,split_words_1:9100,split_words_2:9100,split_words_3:9100,sum_q4_1:9100,sum_q4_2:9100,sum_q4_3:9100,sum_q5_1:9100,sum_q5_2:9100,sum_q5_3:9100,tokenizer_1:9100,tokenizer_2:9100,tokenizer_3:9100,top20_joiner_1:9100,top20_joiner_2:9100,top20_joiner_3:9100,top20_reducer_1:9100,top20_reducer_2:9100,words_shared_1:9100,words_shared_2:9100"
       - WD_RECONNECT_INTERVAL=1s
       - WD_TCP_KEEPALIVE=5s
       - WD_ELECTION_TIMEOUT=5s
@@ -1727,7 +1830,11 @@ services:
     volumes:
       - "/var/run/docker.sock:/var/run/docker.sock"
     depends_on:
-      router:
+      router_1:
+        condition: service_healthy
+      router_2:
+        condition: service_healthy
+      router_3:
         condition: service_healthy
 
   watchdog_3:
@@ -1737,7 +1844,7 @@ services:
     environment:
       - WD_ID=3
       - "WD_PEERS=watchdog_1:9101,watchdog_2:9101,watchdog_3:9101"
-      - "WD_NODES=avg_joiner_1:9100,avg_joiner_2:9100,avg_joiner_3:9100,count_words_1:9100,count_words_2:9100,count_words_3:9100,filter_q5_1:9100,filter_q5_2:9100,filter_q5_3:9100,gateway_1:9100,gateway_2:9100,gateway_3:9100,images_downloader_1:9100,images_downloader_2:9100,images_downloader_3:9100,parser_1:9100,parser_2:9100,parser_3:9100,results_q1_1:9100,results_q1_2:9100,results_q1_3:9100,results_q2_1:9100,results_q2_2:9100,results_q2_3:9100,router:9100,split_words_1:9100,split_words_2:9100,split_words_3:9100,sum_q4_1:9100,sum_q4_2:9100,sum_q4_3:9100,sum_q5_1:9100,sum_q5_2:9100,sum_q5_3:9100,tokenizer_1:9100,tokenizer_2:9100,tokenizer_3:9100,top20_joiner_1:9100,top20_joiner_2:9100,top20_joiner_3:9100,top20_reducer_1:9100,top20_reducer_2:9100,words_shared_1:9100,words_shared_2:9100"
+      - "WD_NODES=avg_joiner_1:9100,avg_joiner_2:9100,avg_joiner_3:9100,count_words_1:9100,count_words_2:9100,count_words_3:9100,filter_q5_1:9100,filter_q5_2:9100,filter_q5_3:9100,gateway_1:9100,gateway_2:9100,gateway_3:9100,images_downloader_1:9100,images_downloader_2:9100,images_downloader_3:9100,parser_1:9100,parser_2:9100,parser_3:9100,results_q1_1:9100,results_q1_2:9100,results_q1_3:9100,results_q2_1:9100,results_q2_2:9100,results_q2_3:9100,router_1:9100,router_2:9100,router_3:9100,split_words_1:9100,split_words_2:9100,split_words_3:9100,sum_q4_1:9100,sum_q4_2:9100,sum_q4_3:9100,sum_q5_1:9100,sum_q5_2:9100,sum_q5_3:9100,tokenizer_1:9100,tokenizer_2:9100,tokenizer_3:9100,top20_joiner_1:9100,top20_joiner_2:9100,top20_joiner_3:9100,top20_reducer_1:9100,top20_reducer_2:9100,words_shared_1:9100,words_shared_2:9100"
       - WD_RECONNECT_INTERVAL=1s
       - WD_TCP_KEEPALIVE=5s
       - WD_ELECTION_TIMEOUT=5s
@@ -1764,7 +1871,11 @@ services:
     volumes:
       - "/var/run/docker.sock:/var/run/docker.sock"
     depends_on:
-      router:
+      router_1:
+        condition: service_healthy
+      router_2:
+        condition: service_healthy
+      router_3:
         condition: service_healthy
 networks:
 
