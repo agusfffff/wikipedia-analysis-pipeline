@@ -10,6 +10,16 @@ func Replica(k uint32, r int) int {
 	return int((k-1)%uint32(r)) + 1
 }
 
+// returns the position of batch k among the batches its replica receives:
+// replica j of r gets k = j, j+r, j+2r... as 1, 2, 3...
+// k == 0 (no seq) is 0 and r <= 1 keeps k as is
+func LocalIndex(k uint32, r int) uint32 {
+	if k == 0 || r <= 1 {
+		return k
+	}
+	return (k-1)/uint32(r) + 1
+}
+
 // returns how many batches k in [1, n] Replica sends to replica
 // r <= 1 is treated as a single replica
 func CountFor(n uint32, r, replica int) uint32 {

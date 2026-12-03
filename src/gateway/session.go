@@ -11,9 +11,11 @@ import (
 	"tp-wikimedia/common/binio"
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/model"
-	"tp-wikimedia/common/stagesync"
 	"tp-wikimedia/common/state"
 )
+
+// sessionFlushEvery is how many sent batches trigger persisting the session.
+const sessionFlushEvery uint32 = 1
 
 // PersistedSession holds the serializable progress of a client session across
 // gateway restarts and cross-gateway failovers.
@@ -337,7 +339,7 @@ func (s *ClientSession) RecordBatchSentBy(gatewayID string, batchBytes ...uint64
 	}
 
 	s.dirtyBatches++
-	if s.dirtyBatches >= stagesync.DefaultFlushEvery {
+	if s.dirtyBatches >= sessionFlushEvery {
 		s.dirtyBatches = 0
 		return s.state.SentBatches, true
 	}

@@ -1,7 +1,11 @@
 package join
 
 import (
+	"encoding/hex"
 	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -29,7 +33,10 @@ func createJoin(t *testing.T, reducersAmount int) (*middlewaretest.FakeMiddlewar
 	t.Helper()
 	input := middlewaretest.New()
 	results := middlewaretest.New()
-	join := NewJoin(JoinConfig{Id: 1, ReducersAmount: reducersAmount}, input, results)
+	join, err := NewJoin(JoinConfig{Id: 1, ReducersAmount: reducersAmount}, input, results)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -218,5 +225,78 @@ func TestJoinSendsTheTopAndThenTheEndByClientID(t *testing.T) {
 	clientId, queryId, isEnd, _, err := inner.DeserializeQueryResult(&sent[1].Msg)
 	if err != nil || clientId != "gw1:c1" || queryId != model.Query4 || !isEnd {
 		t.Errorf("expected end of query 4 for gw1:c1, got client %q query %v end %v err %v", clientId, queryId, isEnd, err)
+	}
+}
+
+func abort(t *testing.T, clientId string) middleware.Message {
+	t.Helper()
+	msg, err := inner.SerializeClientAbort(clientId)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return *msg
+}
+
+func TestJoinDropsTheTopsOfAnAbortedClient(t *testing.T) {
+	input, results := createJoin(t, 2)
+
+	input.Deliver(localTop(t, "c1", 1, word("x", 1)))
+	input.Deliver(abort(t, "c1"))
+	input.Deliver(localTop(t, "c1", 2, word("y", 1)))
+
+	input.Deliver(localTop(t, "c2", 1, word("z", 1)))
+	input.Deliver(localTop(t, "c2", 2, word("w", 1)))
+	got := tops(t, middlewaretest.WaitForSent(t, results, 2))
+	if len(got) != 1 || got[0].clientId != "c2" {
+		t.Errorf("expected only c2 to be sent, got %v", got)
+	}
+}
+
+// a top that could not be saved is requeued, and counted when it comes again
+func TestJoinRequeuesATopItCouldNotSave(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("STATE_DIR", base)
+	results := middlewaretest.New()
+	join := newJoin(t, 2, results)
+	// a dir where the log of c1 goes: saving fails
+	blocker := filepath.Join(base, "top20_joiner_1", "client_record_"+hex.EncodeToString([]byte("c1"))+".bin")
+	if err := os.MkdirAll(blocker, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	acked, nacked := false, false
+	join.handleMessage(localTop(t, "c1", 1, word("x", 1)), func() { acked = true }, func() { nacked = true })
+	if acked || !nacked {
+		t.Fatalf("acked = %v, nacked = %v; want requeued", acked, nacked)
+	}
+
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	for _, msg := range []middleware.Message{localTop(t, "c1", 1, word("x", 1)), localTop(t, "c1", 2, word("y", 1))} {
+		join.handleMessage(msg, func() {}, func() { t.Fatal("nacked after the blocker was removed") })
+	}
+
+	got := tops(t, results.GetSent())
+	want := []model.Q4Result{word("x", 1), word("y", 1)}
+	if len(got) != 1 || !slices.Equal(got[0].items, want) {
+		t.Errorf("expected c1 with %v, got %v", want, got)
+	}
+}
+
+// a node that cannot read its state does not start, instead of forgetting its clients
+func TestNewJoinFailsWhenItCannotReadItsState(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("STATE_DIR", base)
+	path := filepath.Join(base, "top20_joiner_1", "finished.bin")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte{1}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := NewJoin(JoinConfig{Id: 1, ReducersAmount: 2}, middlewaretest.New(), middlewaretest.New()); err == nil {
+		t.Error("NewJoin started with a corrupt state file")
 	}
 }

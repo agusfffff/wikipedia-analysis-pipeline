@@ -32,7 +32,6 @@ services:
       - PARSER_QUANTITY=3
       - WD_NODE_ID=gateway_1
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -141,7 +140,6 @@ services:
       - PARSER_QUANTITY=3
       - WD_NODE_ID=gateway_2
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -250,7 +248,6 @@ services:
       - PARSER_QUANTITY=3
       - WD_NODE_ID=gateway_3
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -355,7 +352,6 @@ services:
       - STATE_DIR=/var/lib/tp-state
       - WD_NODE_ID=router_1
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       gateway_1:
         condition: service_healthy
@@ -387,7 +383,6 @@ services:
       - STATE_DIR=/var/lib/tp-state
       - WD_NODE_ID=router_2
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       gateway_1:
         condition: service_healthy
@@ -415,7 +410,6 @@ services:
       - STATE_DIR=/var/lib/tp-state
       - WD_NODE_ID=router_3
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       gateway_1:
         condition: service_healthy
@@ -458,7 +452,6 @@ services:
       - REPLICA_ID=1
       - WD_NODE_ID=parser_1
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -498,7 +491,6 @@ services:
       - REPLICA_ID=2
       - WD_NODE_ID=parser_2
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -538,7 +530,6 @@ services:
       - REPLICA_ID=3
       - WD_NODE_ID=parser_3
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -566,7 +557,6 @@ services:
       - REPLICA_ID=1
       - WD_NODE_ID=results_q1_1
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -594,7 +584,6 @@ services:
       - REPLICA_ID=2
       - WD_NODE_ID=results_q1_2
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -622,7 +611,6 @@ services:
       - REPLICA_ID=3
       - WD_NODE_ID=results_q1_3
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -653,7 +641,6 @@ services:
       - REPLICA_ID=1
       - WD_NODE_ID=tokenizer_1
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -684,7 +671,6 @@ services:
       - REPLICA_ID=2
       - WD_NODE_ID=tokenizer_2
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -715,7 +701,6 @@ services:
       - REPLICA_ID=3
       - WD_NODE_ID=tokenizer_3
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -746,7 +731,6 @@ services:
       - MOCK_IMAGE_DOWNLOAD=true
       - WD_NODE_ID=images_downloader_1
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -777,7 +761,6 @@ services:
       - MOCK_IMAGE_DOWNLOAD=true
       - WD_NODE_ID=images_downloader_2
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -808,7 +791,6 @@ services:
       - MOCK_IMAGE_DOWNLOAD=true
       - WD_NODE_ID=images_downloader_3
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -836,7 +818,6 @@ services:
       - REPLICA_ID=1
       - WD_NODE_ID=results_q2_1
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -864,7 +845,6 @@ services:
       - REPLICA_ID=2
       - WD_NODE_ID=results_q2_2
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -892,7 +872,6 @@ services:
       - REPLICA_ID=3
       - WD_NODE_ID=results_q2_3
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -920,7 +899,6 @@ services:
       - REPLICA_ID=1
       - WD_NODE_ID=split_words_1
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -948,7 +926,6 @@ services:
       - REPLICA_ID=2
       - WD_NODE_ID=split_words_2
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -976,7 +953,6 @@ services:
       - REPLICA_ID=3
       - WD_NODE_ID=split_words_3
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1006,7 +982,6 @@ services:
       - RESULTS_EXCHANGE=results
       - WD_NODE_ID=words_shared_1
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1036,7 +1011,6 @@ services:
       - RESULTS_EXCHANGE=results
       - WD_NODE_ID=words_shared_2
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1067,7 +1041,6 @@ services:
       - LOG_LEVEL=info
       - WD_NODE_ID=sum_q4_1
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1098,7 +1071,6 @@ services:
       - LOG_LEVEL=info
       - WD_NODE_ID=sum_q4_2
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1129,7 +1101,6 @@ services:
       - LOG_LEVEL=info
       - WD_NODE_ID=sum_q4_3
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1158,7 +1129,6 @@ services:
       - LOG_LEVEL=info
       - WD_NODE_ID=top20_reducer_1
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1187,7 +1157,6 @@ services:
       - LOG_LEVEL=info
       - WD_NODE_ID=top20_reducer_2
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1215,7 +1184,6 @@ services:
       - LOG_LEVEL=info
       - WD_NODE_ID=top20_joiner_1
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1243,7 +1211,6 @@ services:
       - LOG_LEVEL=info
       - WD_NODE_ID=top20_joiner_2
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1271,7 +1238,6 @@ services:
       - LOG_LEVEL=info
       - WD_NODE_ID=top20_joiner_3
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1304,7 +1270,6 @@ services:
       - LOG_LEVEL=info
       - WD_NODE_ID=count_words_1
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1337,7 +1302,6 @@ services:
       - LOG_LEVEL=info
       - WD_NODE_ID=count_words_2
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1370,7 +1334,6 @@ services:
       - LOG_LEVEL=info
       - WD_NODE_ID=count_words_3
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1400,7 +1363,6 @@ services:
       - REPLICA_ID=1
       - WD_NODE_ID=sum_q5_1
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1430,7 +1392,6 @@ services:
       - REPLICA_ID=2
       - WD_NODE_ID=sum_q5_2
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1460,7 +1421,6 @@ services:
       - REPLICA_ID=3
       - WD_NODE_ID=sum_q5_3
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1488,7 +1448,6 @@ services:
       - REPLICA_ID=1
       - WD_NODE_ID=avg_joiner_1
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1516,7 +1475,6 @@ services:
       - REPLICA_ID=2
       - WD_NODE_ID=avg_joiner_2
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1544,7 +1502,6 @@ services:
       - REPLICA_ID=3
       - WD_NODE_ID=avg_joiner_3
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1574,7 +1531,6 @@ services:
       - LOG_LEVEL=info
       - WD_NODE_ID=filter_q5_1
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1604,7 +1560,6 @@ services:
       - LOG_LEVEL=info
       - WD_NODE_ID=filter_q5_2
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1634,7 +1589,6 @@ services:
       - LOG_LEVEL=info
       - WD_NODE_ID=filter_q5_3
       - WD_PONG_PORT=9100
-      - DUP_INJECT_RATE=0.25
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -1654,7 +1608,7 @@ services:
     environment:
       - "ROUTER_HOST=router_1:8000,router_2:8000,router_3:8000"
       - ROUTER_PORT=8000
-      - DATA_DIR=/data/_demo_subset_50
+      - DATA_DIR=/data/full_p1
       - OUTPUT_DIR=/output
       - BATCH_SIZE=500
     networks:
@@ -1684,7 +1638,7 @@ services:
     environment:
       - "ROUTER_HOST=router_1:8000,router_2:8000,router_3:8000"
       - ROUTER_PORT=8000
-      - DATA_DIR=/data/_demo_subset_50
+      - DATA_DIR=/data/full_p2
       - OUTPUT_DIR=/output
       - BATCH_SIZE=500
     networks:
@@ -1708,7 +1662,7 @@ services:
     environment:
       - "ROUTER_HOST=router_1:8000,router_2:8000,router_3:8000"
       - ROUTER_PORT=8000
-      - DATA_DIR=/data/_demo_subset_50
+      - DATA_DIR=/data/full_p3
       - OUTPUT_DIR=/output
       - BATCH_SIZE=500
     networks:

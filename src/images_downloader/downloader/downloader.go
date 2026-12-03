@@ -71,8 +71,7 @@ type FallbackController interface {
 
 // Downloader is stateless: for every batch the parser published for Q2 it
 // pushes one results message with the downloaded images, with the same k, to
-// the results_q2 replica of that k. the parser sends the ParsedEOF straight
-// to results_q2, so it does not go through here
+// the results_q2 replica of that k
 type Downloader struct {
 	id                int
 	userAgent         string

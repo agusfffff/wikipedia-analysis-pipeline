@@ -67,3 +67,25 @@ func TestCountForMatchesReplica(t *testing.T) {
 		}
 	}
 }
+
+// the batches Replica sends to each replica get local indexes 1, 2, 3... in
+// order, so a replica's batches have no gaps once indexed
+func TestLocalIndexNumbersEachReplicaWithoutGaps(t *testing.T) {
+	for r := 1; r <= 4; r++ {
+		next := map[int]uint32{}
+		for k := uint32(1); k <= 20; k++ {
+			replica := Replica(k, r)
+			next[replica]++
+			if got := LocalIndex(k, r); got != next[replica] {
+				t.Fatalf("LocalIndex(%d, %d) = %d, want %d (batch %d of replica %d)",
+					k, r, got, next[replica], next[replica], replica)
+			}
+		}
+	}
+}
+
+func TestLocalIndexWithoutSeqIsZero(t *testing.T) {
+	if got := LocalIndex(0, 3); got != 0 {
+		t.Fatalf("LocalIndex(0, 3) = %d, want 0", got)
+	}
+}

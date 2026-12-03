@@ -1,9 +1,10 @@
-package clientstate
+package batchlog
 
 import (
 	"slices"
 	"sort"
 	"tp-wikimedia/common/binio"
+	"tp-wikimedia/common/shard"
 )
 
 type interval struct{ start, end uint32 }
@@ -11,7 +12,7 @@ type interval struct{ start, end uint32 }
 // guarda los ids recibidos como intervalos ordenados, disjuntos y no adyacentes
 // 1 2 3 5 queda [1,3] [5,5]
 //
-// con r replicas guarda el indice local (k-1)/r + 1: la replica j de r recibe
+// con r replicas guarda shard.LocalIndex(k, r): la replica j de r recibe
 // k = j, j+r, j+2r... y asi quedan seguidos. todos los k de un set tienen que
 // ser del mismo shard (si no, dos k distintos caen en el mismo indice).
 // con r = 1 guarda k tal cual. k = 0 (sin seq) no se guarda nunca
@@ -31,7 +32,7 @@ func NewIntervalSet(replicas int) *IntervalSet {
 }
 
 func (is *IntervalSet) index(k uint32) uint32 {
-	return (k-1)/is.replicas + 1
+	return shard.LocalIndex(k, int(is.replicas))
 }
 
 // devuelve el priemr intervalo cuyo end sea mayor o igual a k

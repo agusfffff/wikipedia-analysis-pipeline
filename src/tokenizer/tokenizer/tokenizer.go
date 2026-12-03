@@ -10,14 +10,14 @@ import (
 	"tp-wikimedia/tokenizer/tokenize"
 )
 
-// Tokenizer consumes the parser's abstracts queue (articles with abstract in
-// en/fr, already filtered by the parser) and tokenizes them into word items.
-
 type OutputTarget struct {
 	Middleware middleware.Middleware
 	Quantity   int
 }
 
+// Tokenizer is stateless: for every batch k of abstracts the parser published
+// (en/fr, already filtered) it splits each abstract into its words and sends
+// the batch to count_words, split_words and sum_q4.
 type Tokenizer struct {
 	id      int
 	input   middleware.Middleware

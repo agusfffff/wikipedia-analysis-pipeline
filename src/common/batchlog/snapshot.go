@@ -4,7 +4,6 @@ import (
 	"fmt"
 
 	"tp-wikimedia/common/binio"
-	"tp-wikimedia/common/clientstate"
 )
 
 func (c *clientState) encode(w *binio.Writer) {
@@ -15,8 +14,8 @@ func (c *clientState) encode(w *binio.Writer) {
 
 func decodeClientState(r *binio.Reader) clientState {
 	return clientState{
-		seen:       clientstate.DecodeIntervalSet(r),
-		sent:       clientstate.DecodeIntervalSet(r),
+		seen:       DecodeIntervalSet(r),
+		sent:       DecodeIntervalSet(r),
 		sentCounts: r.ReadMapStringUint32(),
 	}
 }

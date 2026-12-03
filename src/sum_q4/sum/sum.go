@@ -19,6 +19,10 @@ type SumConfig struct {
 	Top20Prefix   string
 }
 
+// Sum is stateless: for every batch k of words of the tokenizer it counts each
+// word and sends the counts, with the same k, to the top20_reducer partition
+// of the word (by hash of the word and the client): every partition gets the
+// batch, maybe without words
 type Sum struct {
 	id            int
 	inputExchange middleware.Middleware
