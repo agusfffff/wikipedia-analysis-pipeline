@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"hash/fnv"
 	"log/slog"
-	"slices"
 	"strconv"
 	"tp-wikimedia/common/batchlog"
 	"tp-wikimedia/common/binio"
@@ -35,8 +34,8 @@ type partial struct {
 	wordsCount map[string]uint32
 }
 
-// Reducer is one partition of Q4: it gets every batch k of Abstract (the
-// counts of the words of its partition) and saves it in batchlog.
+// Reducer: it gets every batch k of Abstract, with the counts of the words of
+// its partition, and saves it in batchlog.
 // once every parser replica sent its ParsedEOF and all of the batches arrived,
 // it sends its local top 20 to the join of the client.
 // the counts are rebuilt from the last snapshot and the log after it.
@@ -260,24 +259,7 @@ func (reducer *Reducer) abortClient(clientId string) error {
 }
 
 func (reducer *Reducer) sendTop20(clientId string, p *partial) error {
-	const topSize = 20
-	words := p.wordsCount
-	top := make([]model.Q4Result, 0, topSize+1)
-	for word, count := range words {
-		if len(top) == topSize && isSmaller(top[topSize-1], word, count) {
-			continue
-		}
-		i := slices.IndexFunc(top, func(e model.Q4Result) bool { return !isSmaller(e, word, count) })
-		if i == -1 {
-			i = len(top)
-		}
-
-		top = slices.Insert(top, i, model.Q4Result{Word: word, Count: count})
-
-		if len(top) > topSize {
-			top = top[:topSize]
-		}
-	}
+	top := model.Top(p.wordsCount, 20)
 
 	msg, err := inner.SerializeTop20LocalBatch(clientId, reducer.id, top, true)
 	if err != nil {
@@ -293,13 +275,6 @@ func (reducer *Reducer) joinKey(clientId string) string {
 	h := fnv.New32a()
 	h.Write([]byte(clientId))
 	return fmt.Sprintf("%s_%d", reducer.joinPrefix, h.Sum32()%uint32(reducer.joinAmount)+1)
-}
-
-func isSmaller(a model.Q4Result, bWord string, bCount uint32) bool {
-	if a.Count != bCount {
-		return a.Count > bCount
-	}
-	return a.Word < bWord
 }
 
 func (reducer *Reducer) getPartial(clientId string) *partial {

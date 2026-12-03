@@ -33,11 +33,10 @@ type partial struct {
 	N   int64
 }
 
-// Sum is one replica of sum_q5: it gets the batches k of Abstract with
-// shard.Replica(k, SumQuantity) == its id (count_words routes them that way)
-// and saves each one in batchlog. once every parser replica sent its
-// ParsedEOF and all of the batches arrived, it sends its partial to the
-// avg_joiner of the client
+// Sum: it gets batches k from count_words, with the sum of words and the
+// articles up to 2020, and saves each one in batchlog.
+// once every parser replica sent its ParsedEOF and all of the batches
+// arrived, it sends its partial to the avg_joiner of the client
 type Sum struct {
 	id             int
 	log            *batchlog.Log

@@ -86,6 +86,12 @@ type Partitions struct {
 	Keys        []string // routing key of each partition, the same its router uses
 }
 
+// Parser: it gets batches k of articles of the gateway and saves each one in batchlog.
+// it publishes the articles of each query: the Q1 ones (en, up to 2020) to results_q1, the bios
+// (up to 2020) to images_downloader and the abstracts (en/fr) to the tokenizer.
+// once the gateway sent its EOF and all of the batches arrived, it sends its
+// ParsedEOF to every final node, with how many batches each one got.
+// the counts are rebuilt from the log after a restart.
 type Parser struct {
 	queues            [ClassCount]middleware.Middleware
 	finals            Finals

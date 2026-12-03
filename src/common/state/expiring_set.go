@@ -76,7 +76,7 @@ func (s *ExpiringSet) persistLocked() error {
 		return nil
 	}
 	if len(s.entries) == 0 {
-		return Remove(s.path)
+		return removeFile(s.path)
 	}
 	return SaveAtomic(s.path, s.entries, func(w *Writer, m map[string]int64) {
 		w.WriteUint32(uint32(len(m)))
@@ -134,6 +134,7 @@ func (s *ExpiringSet) AddPersisted(id string) error {
 	}
 	return nil
 }
+
 // Has reports whether id is present and has not expired yet.
 func (s *ExpiringSet) Has(id string) bool {
 	s.mu.Lock()
@@ -162,14 +163,4 @@ func (s *ExpiringSet) Remove(id string) {
 	}
 	delete(s.entries, id)
 	_ = s.persistLocked()
-}
-
-// CleanExpired deletes all expired entries and removes the file if nothing is left.
-func (s *ExpiringSet) CleanExpired() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if s.cleanExpiredLocked(s.now().UnixNano()) {
-		_ = s.persistLocked()
-	}
 }

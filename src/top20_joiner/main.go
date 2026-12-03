@@ -97,7 +97,11 @@ func run() int {
 		return 1
 	}
 
-	server := join.NewJoin(config, inputExchange, resultsExchange)
+	server, err := join.NewJoin(config, inputExchange, resultsExchange)
+	if err != nil {
+		slog.Error("While creating join", "err", err)
+		return 1
+	}
 
 	slog.Info("node started")
 

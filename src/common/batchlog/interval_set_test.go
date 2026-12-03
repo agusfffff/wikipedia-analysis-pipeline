@@ -1,10 +1,11 @@
-package clientstate
+package batchlog
 
 import (
 	"slices"
 	"testing"
 
 	"tp-wikimedia/common/binio"
+	"tp-wikimedia/common/shard"
 )
 
 func setWith(ks ...uint32) *IntervalSet {
@@ -117,5 +118,24 @@ func TestEncodeKeepsTheReplicas(t *testing.T) {
 	}
 	if !decoded.IsComplete(3) {
 		t.Fatal("decoded set lost the replicas: k 2, 5, 8 are not the first 3 of the shard")
+	}
+}
+
+// routed with shard.Replica, the batches of each replica form one interval:
+// the set and the routing agree on which k belong together
+func TestRoutedBatchesFormOneIntervalPerReplica(t *testing.T) {
+	const replicas, n = 3, 20
+	sets := map[int]*IntervalSet{}
+	for r := 1; r <= replicas; r++ {
+		sets[r] = NewIntervalSet(replicas)
+	}
+	for k := uint32(1); k <= n; k++ {
+		if !sets[shard.Replica(k, replicas)].Add(k) {
+			t.Fatalf("Add(%d) = false, want true", k)
+		}
+	}
+	for r, is := range sets {
+		want := shard.CountFor(n, replicas, r)
+		assertIntervals(t, is, []interval{{1, want}})
 	}
 }

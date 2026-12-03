@@ -4,7 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"path/filepath"
+	"tp-wikimedia/common/batchlog"
+	"tp-wikimedia/common/binio"
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
 	"tp-wikimedia/common/shutdown"
@@ -20,69 +21,36 @@ type JoinConfig struct {
 	SumQuantity      int
 }
 
+// sum and articles of the sum_q5 replicas that sent their partial
 type partial struct {
-	Sum      int64
-	N        int64
-	Replicas map[int]bool
+	Sum int64
+	N   int64
 }
 
-func encodePartial(w *state.Writer, p partial) {
-	w.WriteInt64(p.Sum)
-	w.WriteInt64(p.N)
-	w.WriteMapIntBool(p.Replicas)
-}
-
-func decodePartial(r *state.Reader) partial {
-	return partial{
-		Sum:      r.ReadInt64(),
-		N:        r.ReadInt64(),
-		Replicas: r.ReadMapIntBool(),
-	}
-}
-
+// Join: it gets the partial of every sum_q5 replica (the sum of words and the
+// articles of its batches) and saves it in batchlog with k = the replica id.
+// once every replica sent its own, it broadcasts the average of the client
+// to the filters.
+// the partials are rebuilt from the log after a restart.
 type Join struct {
 	inputExchange   middleware.Middleware
 	filtersExchange middleware.Middleware
-	sumQuantity     int
-	partialsStore   *state.ClientStore[partial]
-	finished        *state.ExpiringSet // average sent or aborted: a late partial is dropped
+	log             *batchlog.Log
 	clientPartials  map[string]*partial
 }
 
-func NewJoin(config JoinConfig, inputExchange, filtersExchange middleware.Middleware) *Join {
-	dir := state.ResolveDir("avg_joiner", config.Id)
-	partialsStore := state.NewClientStore(filepath.Join(dir, "partials"), encodePartial, decodePartial)
-	finished, err := state.NewExpiringSet(filepath.Join(dir, "finished_clients.bin"), state.DefaultEntryTTL)
-	if err != nil {
-		finished, _ = state.NewExpiringSet("", state.DefaultEntryTTL)
-	}
-
-	clientPartials := make(map[string]*partial)
-	if loaded, err := partialsStore.LoadAll(); err == nil {
-		for cid, snap := range loaded {
-			// died before between the tombstone and dropping them
-			if finished.Has(cid) {
-				_ = partialsStore.Drop(cid)
-				continue
-			}
-			s := snap
-			if s.Replicas == nil {
-				s.Replicas = make(map[int]bool)
-			}
-			clientPartials[cid] = &s
-		}
-		if len(clientPartials) > 0 {
-			slog.Info("recovered avg_joiner partials from disk", "clients", len(clientPartials))
-		}
-	}
-	return &Join{
+func NewJoin(config JoinConfig, inputExchange, filtersExchange middleware.Middleware) (*Join, error) {
+	join := &Join{
 		inputExchange:   inputExchange,
 		filtersExchange: filtersExchange,
-		sumQuantity:     config.SumQuantity,
-		partialsStore:   partialsStore,
-		finished:        finished,
-		clientPartials:  clientPartials,
+		clientPartials:  make(map[string]*partial),
 	}
+	log, err := batchlog.OpenOnePerUpstream(state.ResolveDir("avg_joiner", config.Id), config.SumQuantity, join.add)
+	if err != nil {
+		return nil, fmt.Errorf("opening batchlog: %w", err)
+	}
+	join.log = log
+	return join, nil
 }
 
 func (join *Join) Run() error {
@@ -134,15 +102,17 @@ func (join *Join) handlePartial(msg middleware.Message) error {
 	if err != nil {
 		return fmt.Errorf("%w: deserializing sum partial: %w", inner.ErrMalformed, err)
 	}
-	if join.finished.Has(clientId) {
-		return nil
-	}
 	slog.Debug("partial received", "client", clientId, "origin", replicaId, "sum", sum, "n", n)
 
-	if err := join.addPartial(clientId, replicaId, sum, n); err != nil {
+	effect := encodeEffect(sum, n)
+	res, err := join.log.Batch(clientId, uint32(replicaId), effect)
+	if err != nil {
 		return fmt.Errorf("saving partial of client %s: %w", clientId, err)
 	}
-	if !join.partialsComplete(clientId) {
+	if !res.Duplicate {
+		join.add(clientId, effect)
+	}
+	if !res.Complete {
 		return nil
 	}
 	if err := join.sendToFilters(clientId); err != nil {
@@ -151,33 +121,31 @@ func (join *Join) handlePartial(msg middleware.Message) error {
 	return nil
 }
 
-// a repeated partial from the same sum replica is ignored. it is saved before
-// it counts: if saving fails the partial is requeued and counted when it comes again
-func (join *Join) addPartial(clientId string, replicaId int, sum int64, n int64) error {
-	p := partial{Replicas: make(map[int]bool)}
-	if current, ok := join.clientPartials[clientId]; ok {
-		if current.Replicas[replicaId] {
-			return nil
-		}
-		p.Sum, p.N = current.Sum, current.N
-		for r := range current.Replicas {
-			p.Replicas[r] = true
-		}
-	}
-	p.Replicas[replicaId] = true
-	p.Sum += sum
-	p.N += n
-
-	if err := join.partialsStore.Save(clientId, p); err != nil {
-		return err
-	}
-	join.clientPartials[clientId] = &p
-	return nil
+// effect of a partial: its sum of words and its articles
+func encodeEffect(sum, n int64) []byte {
+	w := binio.NewWriter()
+	w.WriteInt64(sum)
+	w.WriteInt64(n)
+	return w.Bytes()
 }
 
-// true when every sum replica sent its partial -> each one sends one per client
-func (join *Join) partialsComplete(clientId string) bool {
-	return len(join.clientPartials[clientId].Replicas) == join.sumQuantity
+// adds a saved partial to the client
+func (join *Join) add(clientId string, effect []byte) {
+	r := binio.NewReader(effect)
+	sum := r.ReadInt64()
+	n := r.ReadInt64()
+	if err := r.Err(); err != nil {
+		slog.Error("corrupt avg_joiner effect, skipping", "client", clientId, "err", err)
+		return
+	}
+
+	p, ok := join.clientPartials[clientId]
+	if !ok {
+		p = &partial{}
+		join.clientPartials[clientId] = p
+	}
+	p.Sum += sum
+	p.N += n
 }
 
 // a client without articles up to 2020 has average 0
@@ -188,7 +156,7 @@ func (join *Join) sendToFilters(clientId string) error {
 		average = float64(p.Sum) / float64(p.N)
 	}
 
-	slog.Info("client flushed", "client", clientId, "partials", len(p.Replicas), "sum", p.Sum, "n", p.N, "average", average)
+	slog.Info("client flushed", "client", clientId, "sum", p.Sum, "n", p.N, "average", average)
 
 	message, err := inner.SerializeAverageBroadcast(clientId, average)
 	if err != nil {
@@ -198,27 +166,28 @@ func (join *Join) sendToFilters(clientId string) error {
 	if err := join.filtersExchange.Send(*message); err != nil {
 		return err
 	}
-	if err := join.finished.AddPersisted(clientId); err != nil {
-		return err
-	}
-
-	_ = join.partialsStore.Drop(clientId)
-	delete(join.clientPartials, clientId)
-	return nil
+	return join.finish(clientId)
 }
 
 // filter_q5 gets the abort from count_words: here the client is only dropped
 func (join *Join) abortClient(clientId string) error {
 	slog.Info("aborting client in avg_joiner", "event", "CLIENT_ABORT_APPLIED", "client", clientId)
-	if err := join.finished.AddPersisted(clientId); err != nil {
+	return join.finish(clientId)
+}
+
+// tombstones the client and drops its log: a late partial is a duplicate
+func (join *Join) finish(clientId string) error {
+	if err := join.log.Finish(clientId); err != nil {
 		return err
 	}
-	_ = join.partialsStore.Drop(clientId)
 	delete(join.clientPartials, clientId)
 	return nil
 }
 
 func (join *Join) closeAll() {
+	if err := join.log.Close(); err != nil {
+		slog.Error("Closing batchlog", "err", err)
+	}
 	middlewares := []middleware.Middleware{join.inputExchange, join.filtersExchange}
 
 	for _, m := range middlewares {

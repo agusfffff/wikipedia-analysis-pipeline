@@ -23,6 +23,10 @@ type CountWordsConfig struct {
 	FilterQ5Quantity int
 }
 
+// CountWords is stateless: for every batch k of words of the tokenizer it
+// counts the words of each article and sends two messages: the sum of words
+// and the articles up to 2020 to sum_q5, and the word count of each article
+// from 2021 on to filter_q5.
 type CountWords struct {
 	id               int
 	sumQ5Quantity    int

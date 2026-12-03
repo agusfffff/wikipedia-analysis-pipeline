@@ -116,66 +116,69 @@ function Format-CompactUptime {
     return $s
 }
 
-function Get-WatchdogState {
-    param(
-        [string]$ContainerName,
-        [int]$SelfId
-    )
-    # 1. Forward-compatible check: if healthcheck emits state tokens (LEADER/ELECTION/OBSERVER/FOLLOWER:N)
-    $hcOut = docker inspect --format "{{if .State.Health}}{{range .State.Health.Log}}{{.Output}}`n{{end}}{{end}}" $ContainerName 2>$null
-    if ($hcOut) {
-        $hcLines = @($hcOut -split "`r?`n" | Where-Object { $_.Trim() -ne '' })
-        if ($hcLines.Count -gt 0) {
-            $lastHc = $hcLines[$hcLines.Count - 1].Trim()
-            if ($lastHc -eq 'LEADER') {
-                return @{ Role = 'leader'; LeaderId = $SelfId }
-            }
-            if ($lastHc -eq 'ELECTION') {
-                return @{ Role = 'election'; LeaderId = 0 }
-            }
-            if ($lastHc -eq 'OBSERVER') {
-                return @{ Role = 'observer'; LeaderId = 0 }
-            }
-            if ($lastHc -match '^FOLLOWER:(\d+)$') {
-                return @{ Role = 'follower'; LeaderId = [int]$Matches[1] }
-            }
-        }
-    }
+$script:WdPool = [RunspaceFactory]::CreateRunspacePool(1, 4)
+$script:WdPool.Open()
 
-    # 2. Fallback: infer live Bully state from the latest watchdog log event
-    $logs = @(docker logs --tail 250 $ContainerName 2>&1)
+$script:WdProbeScript = {
+    param([string]$ContainerName, [int]$SelfId)
+    $logs = @(docker logs --tail 200 $ContainerName 2>&1)
     if ($logs.Count -eq 0) {
-        return @{ Role = 'unknown'; LeaderId = 0 }
+        return [PSCustomObject]@{ Name = $ContainerName; Role = 'unknown'; LeaderId = 0 }
     }
     for ($i = $logs.Count - 1; $i -ge 0; $i--) {
         $line = [string]$logs[$i]
         if ($line -match 'event=WD_LEADER_CHANGED\b' -and $line -match 'new_leader=(\d+)') {
             $lid = [int]$Matches[1]
-            if ($lid -eq $SelfId) { return @{ Role = 'leader'; LeaderId = $lid } }
-            return @{ Role = 'follower'; LeaderId = $lid }
+            if ($lid -eq $SelfId) { return [PSCustomObject]@{ Name = $ContainerName; Role = 'leader'; LeaderId = $lid } }
+            return [PSCustomObject]@{ Name = $ContainerName; Role = 'follower'; LeaderId = $lid }
         }
         if ($line -match 'event=WD_LEADERSHIP_ASSUMED\b') {
-            return @{ Role = 'leader'; LeaderId = $SelfId }
+            return [PSCustomObject]@{ Name = $ContainerName; Role = 'leader'; LeaderId = $SelfId }
         }
         if ($line -match 'event=WD_COORDINATOR_ANNOUNCED\b' -and $line -match 'leader_id=(\d+)') {
             $lid = [int]$Matches[1]
-            if ($lid -eq $SelfId) { return @{ Role = 'leader'; LeaderId = $lid } }
-            return @{ Role = 'follower'; LeaderId = $lid }
+            if ($lid -eq $SelfId) { return [PSCustomObject]@{ Name = $ContainerName; Role = 'leader'; LeaderId = $lid } }
+            return [PSCustomObject]@{ Name = $ContainerName; Role = 'follower'; LeaderId = $lid }
         }
         if ($line -match 'event=(WD_ELECTION_STARTED|WD_ELECTION_OK_RECV)\b') {
-            return @{ Role = 'election'; LeaderId = 0 }
+            return [PSCustomObject]@{ Name = $ContainerName; Role = 'election'; LeaderId = 0 }
         }
         if ($line -match 'event=WD_REJOIN_OBSERVER\b') {
-            return @{ Role = 'observer'; LeaderId = 0 }
+            return [PSCustomObject]@{ Name = $ContainerName; Role = 'observer'; LeaderId = 0 }
         }
         if ($line -match 'event=(WD_NODE_SUSPECTED|WD_NODE_DOWN|WD_NODE_STALLED|WD_RESTART_EXECUTED|WD_NODE_UP|WD_TARGET_BACKOFF|WD_TARGET_ELIGIBLE)\b') {
-            return @{ Role = 'leader'; LeaderId = $SelfId }
+            return [PSCustomObject]@{ Name = $ContainerName; Role = 'leader'; LeaderId = $SelfId }
         }
         if ($line -match 'event=WD_STARTED\b') {
-            return @{ Role = 'observer'; LeaderId = 0 }
+            return [PSCustomObject]@{ Name = $ContainerName; Role = 'observer'; LeaderId = 0 }
         }
     }
-    return @{ Role = 'unknown'; LeaderId = 0 }
+    return [PSCustomObject]@{ Name = $ContainerName; Role = 'unknown'; LeaderId = 0 }
+}
+
+function Get-AllWatchdogStates {
+    param([object[]]$Watchdogs)
+    $result = @{}
+    if ($Watchdogs.Count -eq 0) { return $result }
+    $handles = @()
+    foreach ($w in $Watchdogs) {
+        $ps = [PowerShell]::Create()
+        $ps.RunspacePool = $script:WdPool
+        [void]$ps.AddScript($script:WdProbeScript).AddArgument($w.Name).AddArgument($w.NodeNum)
+        $handles += [PSCustomObject]@{ PS = $ps; Async = $ps.BeginInvoke() }
+    }
+    foreach ($h in $handles) {
+        try {
+            $out = $h.PS.EndInvoke($h.Async)
+            if ($out -and $out.Count -gt 0) {
+                $r = $out[0]
+                $result[$r.Name] = @{ Role = $r.Role; LeaderId = $r.LeaderId }
+            }
+        } finally {
+            $h.PS.Dispose()
+        }
+    }
+    return $result
 }
 
 function New-RenderLine {
@@ -204,9 +207,8 @@ function Pad-RenderLine {
 
 function Render-Frame {
     $raw = @(docker ps -a --format "{{.Names}}|{{.Status}}" 2>$null)
-    $items = @()
-    $detectedLeader = 0
-    $anyElection = $false
+    $parsed = @()
+    $runningWatchdogs = @()
 
     foreach ($line in $raw) {
         $parts = $line -split '\|', 2
@@ -215,53 +217,75 @@ function Render-Frame {
             $status = $parts[1].Trim()
             $meta = Split-ContainerName -Name $name
             $st = Get-StatusStyle -Status $status
-            $shortStatus = Format-ShortStatus -Status $status
-            $wdRole = ''
-
+            $parsed += [PSCustomObject]@{
+                Name   = $name
+                Status = $status
+                Meta   = $meta
+                Style  = $st
+            }
             if ($meta.Cluster -eq 'watchdog' -and ($st.Kind -eq 'up' -or $st.Kind -eq 'new')) {
-                $wd = Get-WatchdogState -ContainerName $name -SelfId $meta.NodeNum
-                $uptime = Format-CompactUptime -Status $status
-                switch ($wd.Role) {
-                    'leader' {
-                        $wdRole = 'leader'
-                        $detectedLeader = $meta.NodeNum
-                        $st = @{ Color = "${BOLD}${MAG}"; Tag = 'LDR  '; Kind = $st.Kind }
-                        $shortStatus = "$uptime * LEADER"
+                $runningWatchdogs += [PSCustomObject]@{ Name = $name; NodeNum = $meta.NodeNum }
+            }
+        }
+    }
+
+    $wdStates = Get-AllWatchdogStates -Watchdogs $runningWatchdogs
+
+    $items = @()
+    $detectedLeader = 0
+    $anyElection = $false
+
+    foreach ($p in $parsed) {
+        $name = $p.Name
+        $status = $p.Status
+        $meta = $p.Meta
+        $st = $p.Style
+        $shortStatus = Format-ShortStatus -Status $status
+        $wdRole = ''
+
+        if ($wdStates.ContainsKey($name)) {
+            $wd = $wdStates[$name]
+            $uptime = Format-CompactUptime -Status $status
+            switch ($wd.Role) {
+                'leader' {
+                    $wdRole = 'leader'
+                    $detectedLeader = $meta.NodeNum
+                    $st = @{ Color = "${BOLD}${MAG}"; Tag = 'LDR  '; Kind = $st.Kind }
+                    $shortStatus = "$uptime * LEADER"
+                }
+                'election' {
+                    $wdRole = 'election'
+                    $anyElection = $true
+                    $st = @{ Color = "${BOLD}${YEL}"; Tag = 'ELEC '; Kind = $st.Kind }
+                    $shortStatus = 'UNDERGOING ELECTION'
+                }
+                'observer' {
+                    $wdRole = 'observer'
+                    $st = @{ Color = $CYN; Tag = 'OBS  '; Kind = $st.Kind }
+                    $shortStatus = "$uptime (observer)"
+                }
+                'follower' {
+                    $wdRole = 'follower'
+                    if ($detectedLeader -eq 0 -and $wd.LeaderId -gt 0) {
+                        $detectedLeader = $wd.LeaderId
                     }
-                    'election' {
-                        $wdRole = 'election'
-                        $anyElection = $true
-                        $st = @{ Color = "${BOLD}${YEL}"; Tag = 'ELEC '; Kind = $st.Kind }
-                        $shortStatus = 'UNDERGOING ELECTION'
-                    }
-                    'observer' {
-                        $wdRole = 'observer'
-                        $st = @{ Color = $CYN; Tag = 'OBS  '; Kind = $st.Kind }
-                        $shortStatus = "$uptime (observer)"
-                    }
-                    'follower' {
-                        $wdRole = 'follower'
-                        if ($detectedLeader -eq 0 -and $wd.LeaderId -gt 0) {
-                            $detectedLeader = $wd.LeaderId
-                        }
-                        $shortStatus = "$uptime (follower -> #$($wd.LeaderId))"
-                    }
+                    $shortStatus = "$uptime (follower -> #$($wd.LeaderId))"
                 }
             }
+        }
 
-            $items += [PSCustomObject]@{
-                Name        = $name
-                Cluster     = $meta.Cluster
-                ClusterRank = Get-ClusterRank -Cluster $meta.Cluster
-                NodeNum     = $meta.NodeNum
-                Label       = $meta.Label
-                Status      = $status
-                ShortStatus = $shortStatus
-                Color       = $st.Color
-                Tag         = $st.Tag
-                Kind        = $st.Kind
-                WdRole      = $wdRole
-            }
+        $items += [PSCustomObject]@{
+            Name        = $name
+            Cluster     = $meta.Cluster
+            ClusterRank = Get-ClusterRank -Cluster $meta.Cluster
+            NodeNum     = $meta.NodeNum
+            Label       = $meta.Label
+            Status      = $status
+            ShortStatus = $shortStatus
+            Color       = $st.Color
+            Tag         = $st.Tag
+            Kind        = $st.Kind
+            WdRole      = $wdRole
         }
     }
 
@@ -415,7 +439,12 @@ function Render-Frame {
 }
 
 if ($Once) {
-    Render-Frame
+    try {
+        Render-Frame
+    } finally {
+        $script:WdPool.Close()
+        $script:WdPool.Dispose()
+    }
     exit 0
 }
 
@@ -423,10 +452,16 @@ Clear-Host
 [Console]::Write("$esc[?25l")
 
 try {
+    $intervalMs = [int]($Interval * 1000)
     while ($true) {
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
         Render-Frame
-        Start-Sleep -Milliseconds ([int]($Interval * 1000))
+        $sleepMs = $intervalMs - [int]$sw.ElapsedMilliseconds
+        if ($sleepMs -lt 50) { $sleepMs = 50 }
+        Start-Sleep -Milliseconds $sleepMs
     }
 } finally {
     [Console]::Write("$esc[?25h$RST")
+    $script:WdPool.Close()
+    $script:WdPool.Dispose()
 }
