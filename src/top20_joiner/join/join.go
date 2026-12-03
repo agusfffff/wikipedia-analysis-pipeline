@@ -5,8 +5,9 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
-	"path/filepath"
 	"slices"
+	"tp-wikimedia/common/batchlog"
+	"tp-wikimedia/common/binio"
 	"tp-wikimedia/common/messageprotocol/external"
 	"tp-wikimedia/common/messageprotocol/inner"
 	"tp-wikimedia/common/middleware"
@@ -24,73 +25,31 @@ type JoinConfig struct {
 	ReducersAmount  int
 }
 
-type partial struct {
-	WordsCount map[string]uint32
-	Replicates []int
-}
-
-func encodePartial(w *state.Writer, p partial) {
-	w.WriteMapStringUint32(p.WordsCount)
-	w.WriteUint32(uint32(len(p.Replicates)))
-	for _, rep := range p.Replicates {
-		w.WriteInt(rep)
-	}
-}
-
-func decodePartial(r *state.Reader) partial {
-	p := partial{WordsCount: r.ReadMapStringUint32()}
-	nReps := r.ReadCount()
-	p.Replicates = make([]int, nReps)
-	for i := range nReps {
-		p.Replicates[i] = r.ReadInt()
-	}
-	return p
-}
-
+// Join is the top20_joiner of a group of clients (the reducers pick it by hash
+// of the client): it gets the local top 20 of every reducer (each one of its
+// own partition of words) and saves it in batchlog with k = the reducer id.
+// once every reducer sent its own, it merges them and sends the top 20 and the
+// end of Q4 of the client to the results.
+// the tops are rebuilt from the log after a restart.
 type Join struct {
 	inputExchange   middleware.Middleware
 	resultsExchange middleware.Middleware
-	reducersAmount  int
-	partialsStore   *state.ClientStore[partial]
-	finished        *state.ExpiringSet // top sent or aborted: a late top is dropped
-	clientPartials  map[string]*partial
+	log             *batchlog.Log
+	clientWords     map[string]map[string]uint32 // client -> word -> count
 }
 
 func NewJoin(config JoinConfig, inputExchange, resultsExchange middleware.Middleware) (*Join, error) {
-	dir := state.ResolveDir("top20_joiner", config.Id)
-	partialsStore := state.NewClientStore[partial](filepath.Join(dir, "partials"), encodePartial, decodePartial)
-	finished, err := state.NewExpiringSet(filepath.Join(dir, "finished_clients.bin"), state.DefaultEntryTTL)
-	if err != nil {
-		return nil, fmt.Errorf("loading finished clients: %w", err)
-	}
-	loaded, err := partialsStore.LoadAll()
-	if err != nil {
-		return nil, fmt.Errorf("loading partials: %w", err)
-	}
-	clientPartials := make(map[string]*partial)
-	for cid, snap := range loaded {
-		// died between the tombstone and dropping them
-		if finished.Has(cid) {
-			_ = partialsStore.Drop(cid)
-			continue
-		}
-		s := snap
-		if s.WordsCount == nil {
-			s.WordsCount = make(map[string]uint32)
-		}
-		clientPartials[cid] = &s
-	}
-	if len(clientPartials) > 0 {
-		slog.Info("recovered top20_joiner partials from disk", "clients", len(clientPartials))
-	}
-	return &Join{
+	join := &Join{
 		inputExchange:   inputExchange,
 		resultsExchange: resultsExchange,
-		reducersAmount:  config.ReducersAmount,
-		partialsStore:   partialsStore,
-		finished:        finished,
-		clientPartials:  clientPartials,
-	}, nil
+		clientWords:     make(map[string]map[string]uint32),
+	}
+	log, err := batchlog.OpenOnePerUpstream(state.ResolveDir("top20_joiner", config.Id), config.ReducersAmount, join.add)
+	if err != nil {
+		return nil, fmt.Errorf("opening batchlog: %w", err)
+	}
+	join.log = log
+	return join, nil
 }
 
 func (join *Join) Run() error {
@@ -124,20 +83,16 @@ func (join *Join) handleMessage(msg middleware.Message, ack func(), nack func())
 		ack()
 		return
 	}
-	if join.finished.Has(clientId) {
-		ack()
-		return
-	}
 	slog.Debug("partial received", "client", clientId, "origin", replicaId, "wordsCount", wordsCount, "isEof", isEof)
 
-	p, err := join.addTop(clientId, replicaId, wordsCount)
+	res, err := join.addTop(clientId, replicaId, wordsCount)
 	if err != nil {
 		slog.Error("While saving top", "client", clientId, "err", err)
 		nack()
 		return
 	}
 
-	if err := join.closeIfDone(clientId, p); err != nil {
+	if err := join.closeIfDone(clientId, res); err != nil {
 		slog.Error("While closing client", "client", clientId, "err", err)
 		nack()
 		return
@@ -146,61 +101,75 @@ func (join *Join) handleMessage(msg middleware.Message, ack func(), nack func())
 	ack()
 }
 
-// a repeated top from the same reducer is ignored. it is saved before it
-// counts: if saving fails the top is requeued and counted when it comes again
-func (join *Join) addTop(clientId string, replicaId int, wordsCount []model.Q4Result) (*partial, error) {
-	current, ok := join.clientPartials[clientId]
-	if ok && slices.Contains(current.Replicates, replicaId) {
-		return current, nil
-	}
-	p := partial{WordsCount: make(map[string]uint32)}
-	if ok {
-		maps.Copy(p.WordsCount, current.WordsCount)
-		p.Replicates = slices.Clone(current.Replicates)
-	}
-	p.Replicates = append(p.Replicates, replicaId)
+// saves the top of a reducer before it counts: if saving fails the top is
+// requeued and counted when it comes again. a repeated top is a duplicate
+func (join *Join) addTop(clientId string, replicaId int, wordsCount []model.Q4Result) (batchlog.Result, error) {
+	words := make(map[string]uint32, len(wordsCount))
 	for _, wc := range wordsCount {
-		p.WordsCount[wc.Word] = wc.Count
+		words[wc.Word] = wc.Count
 	}
+	w := binio.NewWriter()
+	w.WriteMapStringUint32(words)
+	effect := w.Bytes()
 
-	if err := join.partialsStore.Save(clientId, p); err != nil {
-		return nil, err
+	res, err := join.log.Batch(clientId, uint32(replicaId), effect)
+	if err != nil {
+		return res, err
 	}
-	join.clientPartials[clientId] = &p
-	return &p, nil
+	if !res.Duplicate {
+		join.add(clientId, effect)
+	}
+	return res, nil
 }
 
-func (join *Join) closeIfDone(clientId string, p *partial) error {
-	if len(p.Replicates) < join.reducersAmount {
+// merges a saved top into the words of the client: each reducer has its own words
+func (join *Join) add(clientId string, effect []byte) {
+	r := binio.NewReader(effect)
+	top := r.ReadMapStringUint32()
+	if err := r.Err(); err != nil {
+		slog.Error("corrupt top20_joiner effect, skipping", "client", clientId, "err", err)
+		return
+	}
+	maps.Copy(join.wordsOf(clientId), top)
+}
+
+func (join *Join) wordsOf(clientId string) map[string]uint32 {
+	words, ok := join.clientWords[clientId]
+	if !ok {
+		words = make(map[string]uint32)
+		join.clientWords[clientId] = words
+	}
+	return words
+}
+
+func (join *Join) closeIfDone(clientId string, res batchlog.Result) error {
+	if !res.Complete {
 		return nil
 	}
 
-	if err := join.sendTop20(clientId, p); err != nil {
+	if err := join.sendTop20(clientId, join.wordsOf(clientId)); err != nil {
 		return err
 	}
 	slog.Info("client flushed", "client", clientId)
-	return join.dropClient(clientId)
+	return join.finish(clientId)
 }
 
 func (join *Join) abortClient(clientId string) error {
 	slog.Info("aborting client in top20_joiner", "client", clientId)
-	return join.dropClient(clientId)
+	return join.finish(clientId)
 }
 
-// tombstones the client before dropping its partial: if the tombstone fails
-// the message is nacked and nothing is lost
-func (join *Join) dropClient(clientId string) error {
-	if err := join.finished.AddPersisted(clientId); err != nil {
+// tombstones the client and drops its log: a late top is a duplicate
+func (join *Join) finish(clientId string) error {
+	if err := join.log.Finish(clientId); err != nil {
 		return err
 	}
-	_ = join.partialsStore.Drop(clientId)
-	delete(join.clientPartials, clientId)
+	delete(join.clientWords, clientId)
 	return nil
 }
 
-func (join *Join) sendTop20(clientId string, p *partial) error {
+func (join *Join) sendTop20(clientId string, words map[string]uint32) error {
 	const topSize = 20
-	words := p.WordsCount
 	top := make([]model.Q4Result, 0, topSize+1)
 	for word, count := range words {
 		if len(top) == topSize && isSmaller(top[topSize-1], word, count) {
@@ -248,6 +217,9 @@ func isSmaller(a model.Q4Result, bWord string, bCount uint32) bool {
 }
 
 func (join *Join) closeAll() {
+	if err := join.log.Close(); err != nil {
+		slog.Error("Closing batchlog", "err", err)
+	}
 	middlewares := []middleware.Middleware{join.inputExchange, join.resultsExchange}
 
 	for _, m := range middlewares {
