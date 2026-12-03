@@ -2,11 +2,13 @@ package downloader
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"math/rand"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -331,6 +333,10 @@ func (downloader *Downloader) fetchImage(imageURL string) ([]byte, error) {
 			return nil, fmt.Errorf("%w after %d attempts: %v", errDownloadFailed, maxAttempts, err)
 		}
 
+		if downloader.fallback != nil && isTimeoutError(err) {
+			return nil, fmt.Errorf("%w (timeout): %v", errDownloadFailed, err)
+		}
+
 		wait := backoff(attempt)
 
 		if limited, ok := errors.AsType[*rateLimitedError](err); ok {
@@ -363,6 +369,14 @@ func (downloader *Downloader) fetchImage(imageURL string) ([]byte, error) {
 		slog.Warn("Retrying image download", "url", imageURL, "attempt", attempt+1, "wait", wait, "err", err)
 		time.Sleep(wait)
 	}
+}
+
+func isTimeoutError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }
 
 func (downloader *Downloader) download(imageURL string) ([]byte, error) {

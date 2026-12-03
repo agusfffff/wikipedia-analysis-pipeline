@@ -18,7 +18,7 @@ import (
 	"tp-wikimedia/images_downloader/transport_mock"
 )
 
-const requestTimeout = 30 * time.Second
+const defaultRequestTimeout = 2 * time.Second
 
 var (
 	uaNameVersion = regexp.MustCompile(`^[^\s/()]+/[^\s/()]+`)
@@ -135,7 +135,13 @@ func run() int {
 		return 1
 	}
 
-	httpClient := &http.Client{Timeout: requestTimeout}
+	reqTimeout := defaultRequestTimeout
+	if raw := os.Getenv("IMAGE_REQUEST_TIMEOUT"); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			reqTimeout = d
+		}
+	}
+	httpClient := &http.Client{Timeout: reqTimeout}
 	mockCfg, threshold, duration := loadMockFallbackConfig()
 	pool := mockCfg.Pool
 	minSz, maxSz := poolSizeBounds(pool)
@@ -159,7 +165,7 @@ func run() int {
 			},
 		})
 		slog.Info("real Wikimedia downloads enabled with automatic mock failover",
-			"threshold_429", threshold, "fallback_duration", duration)
+			"request_timeout", reqTimeout, "threshold_429", threshold, "fallback_duration", duration)
 	}
 	server = downloader.NewDownloader(config, httpClient, inputQueue, controlExchange, resultsQueue)
 
