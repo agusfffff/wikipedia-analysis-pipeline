@@ -23,21 +23,22 @@ type Result struct {
 
 type clientState struct {
 	seen       *IntervalSet
-	sent       *IntervalSet // result already published
-	sentCounts map[string]uint32        // origin -> batches with data it sent
+	sent       *IntervalSet      // result already published
+	sentCounts map[string]uint32 // origin -> batches with data it sent
 	// not saved in the snapshot
 	logBytes      int // written to the log since the last snapshot
 	snapshotBytes int // node state in the last snapshot
 }
 
 type baseLog struct {
-	mu        sync.Mutex
-	upstreams int
-	replicas  int
-	records   *appendlog.Log
-	snapshots *state.ClientStore[snapshot]
-	finished  *state.ExpiringSet
-	clients   map[string]*clientState
+	mu             sync.Mutex
+	upstreams      int
+	replicas       int
+	records        *appendlog.Log
+	snapshots      *state.ClientStore[snapshot]
+	finished       *state.ExpiringSet
+	clients        map[string]*clientState
+	onePerUpstream bool // completes with one batch per upstream
 }
 
 // log of a node that publishes one result per batch
@@ -49,6 +50,18 @@ func Open(dir string, upstreams, replicas int, apply func(client string, effect 
 	if err != nil {
 		return nil, err
 	}
+	return &Log{c}, nil
+}
+
+// log of a node whose upstreams send a single batch per client, with k the
+// upstream id: the client is complete once every upstream sent its batch,
+// without sent counts
+func OpenOnePerUpstream(dir string, upstreams int, apply func(client string, effect []byte)) (*Log, error) {
+	c, err := openBaseLog(dir, upstreams, 1, nil, apply)
+	if err != nil {
+		return nil, err
+	}
+	c.onePerUpstream = true
 	return &Log{c}, nil
 }
 
@@ -207,6 +220,9 @@ func (log *baseLog) client(client string) *clientState {
 }
 
 func (log *baseLog) result(c *clientState, duplicate bool) Result {
+	if log.onePerUpstream {
+		return Result{Duplicate: duplicate, Complete: c.seen.Count() == uint32(log.upstreams)}
+	}
 	var expected uint32
 
 	for _, n := range c.sentCounts {

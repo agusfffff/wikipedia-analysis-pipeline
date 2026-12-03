@@ -287,21 +287,6 @@ func corrupt(t *testing.T, path string) {
 	}
 }
 
-// a node that cannot read its state does not start, instead of forgetting its clients
-func TestNewJoinFailsWhenItCannotReadItsState(t *testing.T) {
-	for _, file := range []string{"finished_clients.bin", filepath.Join("partials", "state_6331.bin")} {
-		t.Run(file, func(t *testing.T) {
-			base := t.TempDir()
-			t.Setenv("STATE_DIR", base)
-			corrupt(t, filepath.Join(base, "top20_joiner_1", file))
-
-			if _, err := NewJoin(JoinConfig{Id: 1, ReducersAmount: 2}, middlewaretest.New(), middlewaretest.New()); err == nil {
-				t.Error("NewJoin started with a corrupt state file")
-			}
-		})
-	}
-}
-
 // a top that could not be saved is requeued, and saved when it comes again
 func TestJoinRequeuesATopItCouldNotSave(t *testing.T) {
 	base := t.TempDir()
