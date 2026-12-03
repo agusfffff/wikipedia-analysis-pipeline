@@ -24,7 +24,7 @@
 #   --replicas <N>      Number of replicas per worker/router/gateway (default: 3)
 #   --partitions <N>    Number of Q3/Q4 sharding partitions PARTITIONS_R (default: 2)
 #   --split             Split dataset parquets evenly across the N clients (hardlinks)
-#   --real-images       Use real Wikimedia API with automatic mock failover (MOCK_IMAGE_DOWNLOAD=false)
+#   --mock-images       Use realistic mock image API directly from start (MOCK_IMAGE_DOWNLOAD=true; default: real Wikimedia API with automatic mock failover)
 #   --build             Rebuild Docker images before starting
 #   --keep-up           Keep containers running after scenario finishes
 #   --skip-checker      Skip tp-wikimedia-checker validation
@@ -57,7 +57,7 @@ CLIENT_QTY=1
 REPLICAS=3
 PARTITIONS_R=2
 SPLIT=0
-MOCK_IMAGES="true"
+MOCK_IMAGES="false"
 DO_BUILD=0
 KEEP_UP=0
 SKIP_CHECKER=0
@@ -74,7 +74,7 @@ while [ $# -gt 0 ]; do
         --replicas)     REPLICAS="$2"; shift 2 ;;
         --partitions)   PARTITIONS_R="$2"; shift 2 ;;
         --split)        SPLIT=1; shift ;;
-        --real-images)  MOCK_IMAGES="false"; shift ;;
+        --mock-images)  MOCK_IMAGES="true"; shift ;;
         --build)        DO_BUILD=1; shift ;;
         --keep-up)      KEEP_UP=1; shift ;;
         --skip-checker) SKIP_CHECKER=1; shift ;;
@@ -348,6 +348,22 @@ print_client_timings() {
     done
 }
 
+print_q2_summary() {
+    local real=0 mock=0 trips=0 i d l
+    for i in $(seq 1 "$REPLICAS"); do
+        d="images_downloader_$i"
+        l=$(docker logs "$d" 2>&1 || true)
+        real=$((real + $(printf '%s\n' "$l" | grep -cE 'event=Q2_IMAGE_DOWNLOADED.*source=real' || true)))
+        mock=$((mock + $(printf '%s\n' "$l" | grep -cE 'event=Q2_IMAGE_DOWNLOADED.*source=mock' || true)))
+        trips=$((trips + $(printf '%s\n' "$l" | grep -c 'switching to mock image API fallback' || true)))
+    done
+    local total=$((real + mock))
+    if [ "$total" -gt 0 ]; then
+        local pct=$(( (mock * 100) / total ))
+        echo "[q2] images: total=$total real=$real mock=$mock (${pct}% mock) fallback_trips=$trips"
+    fi
+}
+
 print_rabbit_evidence() {
     local qout non_zero orphan_results
     for _ in $(seq 1 15); do
@@ -397,6 +413,7 @@ run_chaos_random() {
     t1=$(date +%s)
     echo "[demo] clients exited ($((t1 - t0))s) codes=$(echo "$codes" | tr '\n' ' ')"
     print_client_timings "${clients[@]}"
+    print_q2_summary
 
     sleep 3
     local kills
@@ -475,6 +492,7 @@ run_catastrophe() {
     t1=$(date +%s)
     echo "[demo] clients exited ($((t1 - t0))s) codes=$(echo "$codes" | tr '\n' ' ')"
     print_client_timings "${clients[@]}"
+    print_q2_summary
     sleep 3
     print_chaos_after_summary
     print_wd_summary
@@ -533,6 +551,7 @@ run_leader() {
     t1=$(date +%s)
     echo "[demo] clients exited ($((t1 - t0))s) codes=$(echo "$codes" | tr '\n' ' ')"
     print_client_timings "${clients[@]}"
+    print_q2_summary
     print_chaos_after_summary
 
     echo "[leader] timeline:"
@@ -621,6 +640,7 @@ run_client_drop() {
     t1=$(date +%s)
     echo "[demo] client_2 & client_3 exited ($((t1 - t0))s) codes=$(echo "$codes" | tr '\n' ' ')"
     print_client_timings client_2 client_3
+    print_q2_summary
     print_chaos_after_summary
 
     sleep 5
@@ -708,6 +728,7 @@ run_duplication() {
     t1=$(date +%s)
     echo "[demo] clients exited ($((t1 - t0))s) codes=$(echo "$codes" | tr '\n' ' ')"
     print_client_timings "${clients[@]}"
+    print_q2_summary
 
     sleep 3
     print_chaos_after_summary
