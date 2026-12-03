@@ -31,7 +31,7 @@ cleanup() {
 }
 trap cleanup INT TERM
 
-READ_EVENTS='event=(WD_NODE_SUSPECTED|WD_NODE_DOWN|WD_NODE_STALLED|WD_RESTART_EXECUTED|WD_NODE_UP|WD_TARGET_BACKOFF|WD_TARGET_ELIGIBLE|WD_LEADER_CHANGED)'
+READ_EVENTS='event=(WD_NODE_SUSPECTED|WD_NODE_DOWN|WD_NODE_STALLED|WD_RESTART_EXECUTED|WD_NODE_UP|WD_TARGET_BACKOFF|WD_TARGET_ELIGIBLE|WD_LEADER_CHANGED|WD_ELECTION_STARTED|WD_REJOIN_OBSERVER)'
 
 format_events() {
     local RED=$'\033[31m' YEL=$'\033[33m' GRN=$'\033[32m'
@@ -52,6 +52,12 @@ format_events() {
                 attempt=*)    extra=" attempt=${field:8}" ;;
                 reason=*)     extra+=" reason=${field:7}" ;;
                 new_leader=*) subj="watchdog_${field:11}" ;;
+                initiator=*)  subj="watchdog_${field:10}" ;;
+                wd_id=*)
+                    if [ -z "$subj" ]; then
+                        subj="watchdog_${field:6}"
+                    fi
+                    ;;
                 node=*)
                     if [ "$field" != "node=watchdog" ] && [ "$field" != "node=chaos_monkey" ]; then
                         subj=${field:5}
@@ -72,6 +78,8 @@ format_events() {
                 WD_NODE_UP)          label="UP"; color=$GRN ;;
                 WD_TARGET_ELIGIBLE)  label="ELIGIBLE"; color=$CYN ;;
                 WD_LEADER_CHANGED)   label="LEADER"; color=$CYN ;;
+                WD_ELECTION_STARTED) label="ELECTION"; color=$YEL ;;
+                WD_REJOIN_OBSERVER)  label="OBSERVER"; color=$DIM ;;
                 *)                   continue ;;
             esac
         fi

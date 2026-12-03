@@ -728,7 +728,7 @@ services:
       - IMAGES_DOWNLOADER_PREFIX=images_downloader
       - LOG_LEVEL=info
       - USER_AGENT=WikimediaArticleAnalysisBot/1.0 (contact@fiuba.uba.ar)
-      - MOCK_IMAGE_DOWNLOAD=true
+      - MOCK_IMAGE_DOWNLOAD=false
       - WD_NODE_ID=images_downloader_1
       - WD_PONG_PORT=9100
     depends_on:
@@ -758,7 +758,7 @@ services:
       - IMAGES_DOWNLOADER_PREFIX=images_downloader
       - LOG_LEVEL=info
       - USER_AGENT=WikimediaArticleAnalysisBot/1.0 (contact@fiuba.uba.ar)
-      - MOCK_IMAGE_DOWNLOAD=true
+      - MOCK_IMAGE_DOWNLOAD=false
       - WD_NODE_ID=images_downloader_2
       - WD_PONG_PORT=9100
     depends_on:
@@ -788,7 +788,7 @@ services:
       - IMAGES_DOWNLOADER_PREFIX=images_downloader
       - LOG_LEVEL=info
       - USER_AGENT=WikimediaArticleAnalysisBot/1.0 (contact@fiuba.uba.ar)
-      - MOCK_IMAGE_DOWNLOAD=true
+      - MOCK_IMAGE_DOWNLOAD=false
       - WD_NODE_ID=images_downloader_3
       - WD_PONG_PORT=9100
     depends_on:
@@ -1608,7 +1608,7 @@ services:
     environment:
       - "ROUTER_HOST=router_1:8000,router_2:8000,router_3:8000"
       - ROUTER_PORT=8000
-      - DATA_DIR=/data/full_p1
+      - DATA_DIR=/data/_demo_subset_20
       - OUTPUT_DIR=/output
       - BATCH_SIZE=500
     networks:
@@ -1638,7 +1638,7 @@ services:
     environment:
       - "ROUTER_HOST=router_1:8000,router_2:8000,router_3:8000"
       - ROUTER_PORT=8000
-      - DATA_DIR=/data/full_p2
+      - DATA_DIR=/data/_demo_subset_20
       - OUTPUT_DIR=/output
       - BATCH_SIZE=500
     networks:
@@ -1662,7 +1662,7 @@ services:
     environment:
       - "ROUTER_HOST=router_1:8000,router_2:8000,router_3:8000"
       - ROUTER_PORT=8000
-      - DATA_DIR=/data/full_p3
+      - DATA_DIR=/data/_demo_subset_20
       - OUTPUT_DIR=/output
       - BATCH_SIZE=500
     networks:

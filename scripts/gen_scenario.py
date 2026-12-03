@@ -44,7 +44,7 @@ DEFAULTS = {
     "FILTER_Q5_QUANTITY": 3,
     "CLIENT_QUANTITY": 3,
     "CLIENT_DATA_DIR": "/data/demo1",
-    "MOCK_IMAGE_DOWNLOAD": "true",
+    "MOCK_IMAGE_DOWNLOAD": "false",
     "CHAOS_MONKEY_QUANTITY": 1,
     "CHAOS_INTERVAL": "1s",
     "CHAOS_INITIAL_DELAY": "1s",

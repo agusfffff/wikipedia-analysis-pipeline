@@ -300,14 +300,14 @@ func (downloader *Downloader) resolveImage(clientId string, article model.Articl
 		return nil, false, nil
 	case errors.Is(err, errImageNotFound):
 		if downloader.fallback != nil {
-			slog.Warn("Upstream image not found, substituting fallback image to preserve article", "client", clientId, "url", article.URL, "err", err)
+			slog.Warn("Upstream image not found, substituting fallback image to preserve article", "event", "Q2_IMAGE_DOWNLOADED", "source", "mock", "client", clientId, "url", article.URL, "err", err)
 			return downloader.fallback.MockImage(article.ImageURL), false, nil
 		}
 		slog.Warn("Skipping article whose image does not exist", "client", clientId, "url", article.URL, "err", err)
 		return nil, true, nil
 	case errors.Is(err, errDownloadFailed):
 		if downloader.fallback != nil {
-			slog.Warn("Upstream image download failed, substituting fallback image to preserve article", "client", clientId, "url", article.URL, "err", err)
+			slog.Warn("Upstream image download failed, substituting fallback image to preserve article", "event", "Q2_IMAGE_DOWNLOADED", "source", "mock", "client", clientId, "url", article.URL, "err", err)
 			return downloader.fallback.MockImage(article.ImageURL), false, nil
 		}
 		slog.Error("Skipping article whose image could not be downloaded", "client", clientId, "url", article.URL, "err", err)
@@ -411,7 +411,16 @@ func (downloader *Downloader) download(imageURL string) ([]byte, error) {
 
 	switch {
 	case resp.StatusCode == http.StatusOK:
-		return io.ReadAll(resp.Body)
+		data, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return nil, err
+		}
+		source := "real"
+		if resp.Header.Get("X-Image-Source") == "mock" {
+			source = "mock"
+		}
+		slog.Info("image downloaded", "event", "Q2_IMAGE_DOWNLOADED", "source", source, "bytes", len(data))
+		return data, nil
 	case resp.StatusCode == http.StatusTooManyRequests:
 		return nil, &rateLimitedError{retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"))}
 	case resp.StatusCode >= 500:
