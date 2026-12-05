@@ -34,3 +34,5 @@ go.work.sum
 
 /*.md
 /*.pdf
+!/README.md
+/tp-wikimedia-checker/

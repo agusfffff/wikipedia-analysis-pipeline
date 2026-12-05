@@ -218,7 +218,11 @@ EOF
 
 reset_cluster() {
     docker compose down -v --remove-orphans >/dev/null 2>&1 || true
-    rm -rf output/client_*
+    # On Linux the containers write output/ as root; fall back to deleting it from a container
+    if ! rm -rf output/client_* 2>/dev/null; then
+        docker run --rm -v "$ROOT_DIR/output:/output" --entrypoint sh tp-wikimedia \
+            -c 'rm -rf /output/client_*'
+    fi
     for i in $(seq 1 "$CLIENT_QTY"); do
         mkdir -p "output/client_$i"
     done
@@ -604,7 +608,7 @@ run_client_drop() {
     start_infra
 
     echo "[demo] starting client_1 client_2 (holding client_3)"
-    echo "[demo] watch_abort: .\\scripts\\watch_abort.ps1"
+    echo "[demo] watch_abort: ./scripts/watch_abort.sh"
     local t0 t1
     t0=$(date +%s)
     docker compose up -d client_1 client_2

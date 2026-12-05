@@ -1,6 +1,6 @@
 SCENARIO ?= 1
 
-.PHONY: all up up-infra up-clients up-clientes down logs build switch gen clean ps chaos-kill watch-failures demo-chaos-random demo-catastrophe demo-leader demo-client-drop demo-duplication demo-all
+.PHONY: all up up-infra up-clients up-clientes down logs build switch gen clean ps chaos-kill watch-failures watch-ps watch-abort demo-chaos-random demo-catastrophe demo-leader demo-client-drop demo-duplication demo-all
 
 all: build
 
@@ -53,6 +53,12 @@ chaos-kill:
 
 watch-failures:
 	@./scripts/watch_failures.sh $(SINCE)
+
+watch-ps:
+	@./scripts/watch_ps.sh
+
+watch-abort:
+	@./scripts/watch_abort.sh
 
 DEMO_ARGS ?=
 
