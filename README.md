@@ -1,131 +1,108 @@
-# TP Wikimedia: cómo correr las demos
+# Wikipedia Pipeline Analysis
 
-Cada demo levanta el sistema completo, corre un escenario de fallas e imprime un resumen al final.
-Todo se corre desde la raíz del repo.
+Sistema distribuido que analiza artículos de Wikipedia en inglés y en francés de acuerdo a cinco queries. Atiende a múltiples clientes en simultáneo, escala agregando réplicas en cada etapa y sigue funcionando cuando se caen nodos de forma abrupta en cualquier momento: detecta la caída, revive al nodo y al volver no se pierden ni se duplican batches ni resultados.
 
-## 1. Dataset
+Está implementado en Go, con RabbitMQ como broker y un middleware propio que abstrae la comunicación basada en grupos.
 
-Poner los archivos `.parquet` en `datasets/full/`:
+## Queries
+
+| Query | Resultado |
+|---|---|
+| Q1 | url y fecha de modificación de los artículos escritos en inglés hasta 2020 inclusive |
+| Q2 | nombre, url e imagen de los artículos hasta 2020 que tengan "biography" o "biographie" entre sus secciones. La imagen se descarga de la API de Wikimedia |
+| Q3 | palabras únicas que aparecen en algún abstract en inglés y en algún abstract en francés |
+| Q4 | top 20 de palabras más usadas entre todos los abstracts, cada palabra cuenta una vez por abstract |
+| Q5 | url y cantidad de palabras de los artículos a partir de 2021 que superan el promedio de los artículos hasta 2020 |
+
+## Arquitectura
 
 ```
-datasets/full/enwiki_namespace_0_00001.parquet
-datasets/full/frwiki_namespace_0_00001.parquet
-...
+Cliente ──► Router ──► Gateway ──► Parser ─┬─► Results Q1
+                                           ├─► Images Downloader ──► Results Q2
+                                           └─► Tokenizer ─┬─► Split Words ─► Words Shared × R          (Q3)
+                                                          ├─► Sum Q4 ─► Top 20 Reducer × R ─► Joiner  (Q4)
+                                                          └─► Count Words ─► Sum Q5 ─► Avg Joiner ─► Filter Q5         (Q5)
 ```
 
-## 2. Correr un escenario
+- El cliente le pide un Gateway al **Router**, que le asigna el menos ocupado. Después el cliente envía sus batches a ese **Gateway**, que le devuelve los resultados.
+- El **Parser** decide a qué rama va cada artículo y le manda a cada una solo los campos que usa su query.
+- El **Tokenizer** normaliza los abstracts una sola vez y publica las mismas palabras para Q3, Q4 y Q5.
+- Q3 y Q4 se particionan por `hash(client_id, palabra) mod R`: cada palabra de un cliente vive en una sola réplica.
+- Cada componente corre en su propio contenedor y todos los nodos de procesamiento se comunican a través del broker.
+
+## Tolerancia a fallos
+
+### Modelo de fallas y supuestos
+
+- **Fallas toleradas:** caída abrupta de cualquier nodo de procesamiento, de los Routers y de los watchdogs, siempre que quede al menos un watchdog vivo.
+- **RabbitMQ no falla:** no se vigila ni se revive, y lo que está en sus colas no se pierde.
+- **Mismo contenedor:** un nodo caído se revive con `docker start` del mismo contenedor, así que conserva su estado en disco.
+- **Detección solo por comunicación:** la disponibilidad de un nodo se verifica hablando con él (heartbeats).
+- **Configuración fija:** la cantidad de réplicas de cada etapa no cambia durante la vida de un cliente.
+
+### Detección y recuperación de nodos caídos
+
+- **Heartbeats:** el líder de los watchdogs le manda un ping por UDP a cada nodo. El pong trae cuántos mensajes recibió, procesó y descartó, así se detecta tanto un nodo caído (no contesta) como uno colgado (tiene mensajes nuevos pero no sube los procesados).
+- **Malla de watchdogs:** tres réplicas conectadas por TCP. Solo el líder vigila y revive, para que no se pisen.
+- **Elección de líder:** Bully con anti-flap. Un watchdog que reinicia primero espera un COORDINATOR sin disparar una elección, así no desplaza a un líder que está funcionando.
+- **Reinicio:** el líder manda `SIGKILL` y después `start` por la API de Docker, con gracia de arranque, cooldown y máximo de intentos configurables.
+
+### Procesamiento sin pérdidas ni duplicados
+
+- **ID de batch:** el cliente numera sus batches y ese número viaja en todos los mensajes internos. Es la base de la deduplicación.
+- **Una cola por réplica:** quien publica elige la réplica de destino, por sharding del número de batch o por hash de la palabra en las etapas particionadas. Un mensaje reentregado vuelve siempre a la misma réplica, que lo deduplica sola.
+- **ACK después del confirm:** el orden en todos los nodos es procesar, publicar, esperar el publisher confirm, guardar (si tiene estado) y recién ahí hacer ACK.
+- **Nodos sin estado:** Tokenizer, Split Words, Sum Q4, Count Words e Images Downloader solo transforman y son deterministas. Si caen antes del ACK, se reprocesa el batch y la copia la descarta el primer nodo con estado que la recibe.
+- **Nodos con estado (`batchlog`):** cada batch se guarda junto con su efecto en un único registro antes del ACK, en un log append-only (WAL) con snapshots atómicos. Si un `SIGKILL` corta una escritura, al reiniciar se trunca el registro incompleto y se reconstruye el estado.
+- **Exactly once hasta el cliente:** cada resultado lleva `(query, productor, número)`. El Gateway descarta los que ya entregó y el cliente deduplica cualquier paquete repetido antes de guardarlo.
+
+### Cierre de clientes con fallas (ParsedEOF)
+
+El nodo final no puede saber si un batch que falta quedó vacío o está demorado: eso solo lo sabe el Parser. Por eso cada réplica del Parser le manda a cada nodo final un **ParsedEOF** con la cantidad de batches con datos que le envió. El nodo final cierra al cliente cuando tiene el ParsedEOF de todos los Parsers y la cantidad de batches distintos coincide con la suma. Los duplicados no suman y el orden de llegada no importa.
+
+### Load balancing y failover
+
+- **Router replicado:** asigna a cada cliente el Gateway menos ocupado según los bytes que le faltan procesar y los clientes que atiende. El cliente conoce la lista de Routers y le pregunta a cualquiera que responda.
+- **Failover de Gateway:** los Gateways replican entre sí el estado de las sesiones y cada cliente tiene su propia cola de resultados en el broker. Si su Gateway cae, el cliente le pide otro al Router con su mismo ID y reenvía el batch que quedó sin confirmar.
+
+### Limpieza si un cliente cae
+
+El Gateway detecta la desconexión sin cierre normal y manda un **ClientAbort** que se propaga por todo el pipeline. Cada nodo con estado borra únicamente los archivos de ese cliente y guarda un tombstone de 5 minutos, para descartar los mensajes que lleguen fuera de tiempo.
+
+### Mock API en Q2
+
+Si se acumulan 3 errores 429 de Wikimedia dentro de una ventana de 60 segundos, los downloaders pasan todos juntos a una API mock que genera JPEGs válidos, simula latencia con jitter y elige la imagen de forma determinista por URL. Al pasar el minuto prueban de nuevo la API real y vuelven solos. Cada request real tiene un timeout de 2 s.
+
+## Escenarios de prueba
+
+`scripts/fault_scenarios.sh` automatiza cinco escenarios: levanta el sistema con 3 réplicas por nodo, corre los clientes y valida los resultados con el checker.
+
+| Escenario | Qué muestra |
+|---|---|
+| `chaos-random` | **Bajas al azar:** el chaos monkey mata un contenedor al azar cada 1 s y el líder los revive |
+| `catastrophe` | **Catástrofe:** al minuto se matan a la vez todos los contenedores salvo RabbitMQ, los Gateways, los clientes y `watchdog_1`, que los revive |
+| `leader` | **Elección de líder:** se mata al líder (`watchdog_3`) y luego a `watchdog_2`; cada nuevo líder es elegido y revive a los nodos que se matan después |
+| `client-drop` | **Caída de clientes:** se mata un cliente a mitad de la ejecución y sus archivos se borran, mientras un cliente nuevo se procesa aislado |
+| `duplication` | **Duplicación de mensajes:** el middleware publica dos veces el 25 % de los mensajes y la deduplicación absorbe todas las copias |
+| `all` | Corre los cinco seguidos con un resumen PASS/FAIL |
+
+`--chaos-after` suma el chaos monkey a cualquier escenario.
 
 ```sh
-./scripts/run_demo.sh <escenario> [opciones]
+./scripts/fault_scenarios.sh chaos-random --build
 ```
 
-La primera vez hay que agregar `--build` para construir las imágenes:
+Dataset, opciones, interfaces en vivo y validación de resultados: ver [FAULT-SCENARIOS.md](FAULT-SCENARIOS.md).
 
-```sh
-./scripts/run_demo.sh chaos-random --build
+## Estructura
+
 ```
-
-### Escenarios
-
-| Escenario | Qué muestra | Interfaz |
-|---|---|---|
-| `chaos-random` | Un Chaos Monkey mata nodos al azar y los watchdogs los reviven | `watch_failures.sh` |
-| `catastrophe` | Se matan ~43 nodos a la vez y el sistema se recupera solo | `watch_failures.sh` |
-| `leader` | Se cae el watchdog líder dos veces y se elige uno nuevo: 3 → 2 → 1 | `watch_failures.sh` |
-| `client-drop` | Se cae un cliente y su estado se borra en todas las etapas, sin afectar a los demás | `watch_abort.sh` |
-| `duplication` | Se duplican mensajes en todas las etapas y los resultados siguen siendo correctos | `watch_ps.sh` |
-| `all` | Corre los 5 escenarios seguidos y muestra PASS/FAIL | `watch_ps.sh` |
-
-### Opciones
-
-Sin opciones se usa 1 cliente, 3 réplicas por nodo y todos los parquets de `datasets/full/`.
-
-Estas sirven para todos los escenarios:
-
-| Opción | Qué hace | Default |
-|---|---|---|
-| `--subset N` | Usa solo los primeros N parquets (demo más corta) | todos |
-| `--clients N` | Cantidad de clientes. Cada uno procesa el dataset completo | 1 |
-| `--split` | Con `--clients`, reparte los parquets entre los clientes | |
-| `--data RUTA` | Otra carpeta de `datasets/`, con la ruta del contenedor (`/data/otra`) | `/data/full` |
-| `--replicas N` | Réplicas de cada nodo | 3 |
-| `--partitions N` | Particiones de Q3 y Q4 | 2 |
-| `--build` | Reconstruye las imágenes. Hace falta después de cambiar código | |
-| `--mock-images` | Usa la API de imágenes simulada (sin internet) | API real, mock si falla |
-| `--keep-up` | Deja los contenedores corriendo al terminar | |
-| `--skip-checker` | No valida los resultados | |
-
-Estas son solo para algunos escenarios:
-
-| Opción | Escenario | Qué hace | Default |
-|---|---|---|---|
-| `--kill-at SEG` | `catastrophe` | A los cuántos segundos mata todo | 60 |
-| `--dup-rate X` | `duplication` | Proporción de mensajes duplicados (0 a 1) | 0.25 |
-| `--chaos-after` | `catastrophe`, `leader`, `client-drop`, `duplication` | Arranca el Chaos Monkey cuando termina la falla principal | |
-| `--interval DUR` | `chaos-random`, o con `--chaos-after` | Cada cuánto mata un nodo el Chaos Monkey (`500ms`, `2s`) | `1s` |
-
-`client-drop` siempre usa al menos 3 clientes.
-
-Ejemplos:
-
-```sh
-# Demo corta: 5 parquets, 2 clientes que se reparten los datos
-./scripts/run_demo.sh chaos-random --subset 5 --clients 2 --split
-
-# Catástrofe a los 30 s con 3 clientes
-./scripts/run_demo.sh catastrophe --kill-at 30 --clients 3
-
-# Los 5 escenarios seguidos
-./scripts/run_demo.sh all --subset 5
-```
-
-> **Ojo con datasets chicos:** las fallas ocurren en momentos fijos (`leader` a partir de los 15 s, `client-drop` a los 40 s, `catastrophe` a los 60 s).
-> Si los clientes terminan antes, la falla pasa con todo ya procesado. Usá más parquets o bajá `--kill-at`.
-
-## 3. Interfaces en vivo
-
-Abrirlas en **otra terminal** mientras corre el escenario. Se cierran con `Ctrl+C`.
-
-```sh
-./scripts/watch_ps.sh        # estado de cada contenedor y quién es el watchdog líder
-./scripts/watch_failures.sh  # una línea por evento: caídas, reinicios y elecciones de líder
-./scripts/watch_abort.sh     # para client-drop: cómo se borra el estado del cliente caído en cada etapa
-```
-
-- `watch_ps.sh` y `watch_abort.sh` aceptan `-i 0.5` (refrescar cada 0,5 s) y `--once` (una sola foto).
-- `watch_failures.sh` acepta desde cuándo leer eventos, por ejemplo `5m` (default `2m`).
-- `watch_failures.sh` busca los contenedores solo al arrancar. Abrilo después de que aparezca `[demo] starting watchdogs`. Si el Chaos Monkey arranca después, cerralo y volvé a abrirlo.
-
-Colores: **verde** = bien, **amarillo** = en proceso (arrancando, reiniciando, eligiendo líder), **rojo** = caído o abortado. Cada línea tiene además una etiqueta (`UP`, `DOWN`, `RESTART`, `ABORT`...) con el estado exacto.
-
-## 4. Resultados y validación
-
-Cada cliente deja sus resultados en `output/client_N/` (`q1.csv` … `q5.csv` y `images/`).
-
-Al final, `run_demo.sh` los valida con [tp-wikimedia-checker](https://github.com/distrisss/tp-wikimedia-checker), que tiene que estar clonado en la raíz del repo:
-
-```sh
-git clone https://github.com/distrisss/tp-wikimedia-checker.git
-```
-
-Si no está, la demo corre igual pero no valida.
-
-## 5. Limpiar
-
-```sh
-make down
-```
-
-Baja los contenedores y borra sus volúmenes. Cada demo borra `output/` sola al arrancar.
-
-### Atajos con `make`
-
-Las opciones se pasan en `DEMO_ARGS`:
-
-```sh
-make demo-leader
-make demo-catastrophe DEMO_ARGS="--kill-at 30 --clients 2"
-make watch-ps
-make watch-failures
-make watch-abort
+src/
+  common/       protocolo, middleware, batchlog, modelo
+  client/ router/ gateway/
+  parser/ tokenizer/ split_words/ words_shared/ sum_q4/ top20_reducer/ top20_joiner/
+  count_words/ sum_q5/ avg_joiner/ filter_q5/ images_downloader/ results_q1/ results_q2/
+  watchdog/     heartbeats, elección de líder y reinicio
+  chaos_monkey/
+scripts/        fault_scenarios.sh, watch_*.sh, gen_scenario.py
 ```
