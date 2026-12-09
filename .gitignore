@@ -36,3 +36,4 @@ go.work.sum
 /*.pdf
 !/README.md
 /tp-wikimedia-checker/
+/FAULT-SCENARIOS.md
