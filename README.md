@@ -21,7 +21,9 @@ Cliente ──► Router ──► Gateway ──► Parser ─┬─► Results
                                            ├─► Images Downloader ──► Results Q2
                                            └─► Tokenizer ─┬─► Split Words ─► Words Shared × R          (Q3)
                                                           ├─► Sum Q4 ─► Top 20 Reducer × R ─► Joiner  (Q4)
-                                                          └─► Count Words ─► Sum Q5 ─► Avg Joiner ─► Filter Q5         (Q5)
+                                                          └─► Count Words ─┬─ ≤ 2020 ─► Sum Q5 ─► Avg Joiner ─┐
+                                                                           │                                  ▼ promedio
+                                                                           └─ ≥ 2021 ───────────────────► Filter Q5   (Q5)
 ```
 
 - El cliente le pide un Gateway al **Router**, que le asigna el menos ocupado. Después el cliente envía sus batches a ese **Gateway**, que le devuelve los resultados.
