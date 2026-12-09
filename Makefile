@@ -1,6 +1,6 @@
 SCENARIO ?= 1
 
-.PHONY: all up up-infra up-clients up-clientes down logs build switch gen clean ps chaos-kill watch-failures watch-ps watch-abort demo-chaos-random demo-catastrophe demo-leader demo-client-drop demo-duplication demo-all
+.PHONY: all up up-infra up-clients up-clientes down logs build switch gen clean ps chaos-kill watch-failures watch-ps watch-abort
 
 all: build
 
@@ -60,25 +60,12 @@ watch-ps:
 watch-abort:
 	@./scripts/watch_abort.sh
 
-DEMO_ARGS ?=
+SCENARIO_ARGS ?=
+FAULT_SCENARIOS := chaos-random catastrophe leader client-drop duplication all
 
-demo-chaos-random:
-	@./scripts/run_demo.sh chaos-random $(DEMO_ARGS)
-
-demo-catastrophe:
-	@./scripts/run_demo.sh catastrophe $(DEMO_ARGS)
-
-demo-leader:
-	@./scripts/run_demo.sh leader $(DEMO_ARGS)
-
-demo-client-drop:
-	@./scripts/run_demo.sh client-drop $(DEMO_ARGS)
-
-demo-duplication:
-	@./scripts/run_demo.sh duplication $(DEMO_ARGS)
-
-demo-all:
-	@./scripts/run_demo.sh all $(DEMO_ARGS)
+.PHONY: $(addprefix scenario-,$(FAULT_SCENARIOS))
+$(addprefix scenario-,$(FAULT_SCENARIOS)): scenario-%:
+	@./scripts/fault_scenarios.sh $* $(SCENARIO_ARGS)
 
 clean:
 	docker compose down -v --remove-orphans
